@@ -176,8 +176,8 @@ check() {
 }
 
 verify_runtime() {
-  rc=0
-  command -v socai-call >/dev/null 2>&1 && echo "  ✓ socai-call 在 PATH" || { echo "  ✗ socai-call 不在 PATH（装到 $BIN_DIR）"; rc=1; }
+  local rc=0
+  command -v socai-call >/dev/null 2>&1 && echo "  ✓ socai-call 在 PATH" || { echo "  ✗ socai-call 不在 PATH（装到 ${BIN_DIR}）"; rc=1; }
   check "runtime bug-memory" "$SOCAI_HOME/runtime/bug-memory.sh" || rc=1
   check "runtime run-log" "$SOCAI_HOME/runtime/run-log.sh" || rc=1
   check "gates check-test-gate" "$SOCAI_HOME/gates/check-test-gate.sh" || rc=1
@@ -208,7 +208,7 @@ verify_runtime() {
 
 verify_host() {
   host=$1
-  rc=0
+  local rc=0
   case "$host" in
     cursor)
       check "cursor skill socai" "$HOME/.agents/skills/socai/SKILL.md" || rc=1
@@ -228,7 +228,7 @@ verify_host() {
 
 do_verify() {
   echo "=== socai 安装校验 ==="
-  rc=0
+  local rc=0
   verify_runtime || rc=1
   installed=""
   if [ -f "$SOCAI_HOME/installed-hosts" ]; then
@@ -256,14 +256,14 @@ done
 
 case "$HOSTS" in
   cursor|trae|workbuddy|all) ;;
-  *) echo "未知 --host=$HOSTS（cursor|trae|workbuddy|all）" >&2; exit 2 ;;
+  *) echo "未知 --host=${HOSTS}（cursor|trae|workbuddy|all）" >&2; exit 2 ;;
 esac
 
 if [ "$VERIFY" = 1 ]; then
   do_verify
 fi
 
-echo "=== 安装 socai（source: $REPO  host=$HOSTS）==="
+echo "=== 安装 socai（source: $REPO  host=${HOSTS}）==="
 echo "--- runtime ---"
 install_runtime
 
