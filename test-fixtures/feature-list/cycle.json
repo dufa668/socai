@@ -1,0 +1,35 @@
+[
+  {
+    "id": "a",
+    "title": "环成员 a（依赖 c）",
+    "steps": ["a"],
+    "test_cmd": "node --test test/a.test.mjs",
+    "risk": "low",
+    "depends_on": ["c"],
+    "whitelist": ["src/a.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  },
+  {
+    "id": "b",
+    "title": "环成员 b（依赖 a）",
+    "steps": ["b"],
+    "test_cmd": "node --test test/b.test.mjs",
+    "risk": "low",
+    "depends_on": ["a"],
+    "whitelist": ["src/b.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  },
+  {
+    "id": "c",
+    "title": "环成员 c（依赖 b）",
+    "steps": ["c"],
+    "test_cmd": "node --test test/c.test.mjs",
+    "risk": "low",
+    "depends_on": ["b"],
+    "whitelist": ["src/c.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  }
+]

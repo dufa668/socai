@@ -1,0 +1,11 @@
+[
+  {
+    "id": "f1",
+    "title": "缺 test_cmd 的 entry",
+    "steps": ["做点事"],
+    "risk": "low",
+    "whitelist": ["src/a.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  }
+]

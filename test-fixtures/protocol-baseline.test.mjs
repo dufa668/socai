@@ -99,3 +99,23 @@ test('specs/socai/orchestration.spec.md 存在且含 baseline/merge/auto GWT 锚
   assert.match(spec, /LT_DIFF_BASE\.\.HEAD/, 'orchestration.spec.md 缺 committed-diff GWT');
   assert.match(spec, /假绿/, 'orchestration.spec.md 缺目标仓旧 gate 假绿条文');
 });
+
+// --- mechanical-loop B1: reviewer 新协议锚点（socai-verdict / 四 severity / verdict_path） ---
+// SKILL「blocker → fixer」锚点挪 mechanical-loop B4a 加（B1 只动产出方，不实现消费决策）。
+const REVIEWER_PATH = path.join(root, '.claude/agents/socai-reviewer.md');
+
+test('B1 reviewer 协议：socai-verdict 围栏 + 四 severity + verdict_path 落盘 + delta + 时限', () => {
+  const reviewer = readFileSync(REVIEWER_PATH, 'utf8');
+  assert.match(reviewer, /```socai-verdict/, 'reviewer.md 须含 socai-verdict JSON 围栏输出协议');
+  for (const sev of ['security', 'data-loss', 'crash', 'acceptance']) {
+    assert.ok(reviewer.includes(sev), `reviewer.md 缺 blocker 四 severity 词: ${sev}`);
+  }
+  assert.match(reviewer, /verdict_path/, 'reviewer.md 须含 verdict_path 落盘协议（编排者只传路径不转录）');
+  assert.match(reviewer, /heredoc/, 'verdict 落盘须走 Bash heredoc（reviewer 无 Write）');
+  assert.match(reviewer, /delta_base/, 'reviewer.md 须含 delta 模式（只审 delta_base..HEAD 增量）');
+  assert.match(reviewer, /10 分钟/, 'reviewer.md 须含 10 分钟时限');
+  assert.match(reviewer, /unsure/, '拿不准的降 concern 并标 unsure:true');
+  assert.match(reviewer, /gate-summary/, 'reviewer 须消费 <gate-summary>（gate 已绿的测试缺口不重复报）');
+  assert.match(reviewer, /file:line/, '保留 file:line 引用铁律');
+  assert.match(reviewer, /不改源码/, '保留不改源码铁律');
+});

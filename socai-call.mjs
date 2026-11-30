@@ -15,8 +15,10 @@
  *
  * 用法：
  *   node socai-call.mjs plan-review <master.md> [spec.md...] [--timeout=600]
- *   node socai-call.mjs diff-review <base> <head> [--timeout=600]
+ *   node socai-call.mjs diff-review <base> <head> [--format=json] [--timeout=600]
  *   node socai-call.mjs exec <prompt-file> [--timeout=3600]
+ * （--format=json 仅 diff-review：prompt 末尾追加「以 ```socai-verdict JSON 围栏结尾」，
+ *   报告可用 parseReviewVerdict / reportVerdict 机械解析——B1 verdict 协议，I6。）
  * 退出码：0=结果在 stdout（编排者读）/ 1=模型挂了（降级建议在 stderr）/ 2=参数/配置错
  * stdout/stderr 分离：结果走 stdout，心跳/降级日志走 stderr；编排者只读 stdout，勿 2>&1。
  *
@@ -31,6 +33,18 @@ import {
   NATIVE_SESSION_FAMILY, backendFamily, extractRiskField,
   EXTERNAL_EXECUTOR_BACKENDS,
 } from './socai-backends.mjs';
+import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
+
+/** B1 verdict 协议（I6）：re-export 供编排者/测试统一从 socai-call 取解析契约。 */
+export { parseReviewVerdict };
+
+/**
+ * B1 verdict 协议：解析报告里的 socai-verdict 围栏/裸 JSON。
+ * reportHasConcerns 的结构化继任（后者保留兼容，v2 /ma 仍用）；失败 {ok:false, reason} 不抛。
+ */
+export function reportVerdict(report) {
+  return parseReviewVerdict(report);
+}
 
 /** 无 --timeout 时的默认秒数：exec 3600，审稿命令 600。 */
 export function defaultTimeoutSec(cmd) {
@@ -168,9 +182,11 @@ export function capDiff(diffText, maxLines = 500) {
 /**
  * 拼 diff-review prompt：对抗式审一批 git diff，找 bug/边界/安全/逻辑错。
  * 与 plan-review 平行，但维度是 diff 维（不是计划维度）。
+ * @param {{jsonFormat?: boolean}} opts jsonFormat=true（--format=json）：追加「以 socai-verdict JSON
+ *   围栏结尾」的机器可读 verdict 要求（B1 契约 I6，parseReviewVerdict 消费）。默认不加（行为不变）。
  */
-export function buildDiffReviewPrompt(diffText, baseRef, headRef) {
-  return [
+export function buildDiffReviewPrompt(diffText, baseRef, headRef, { jsonFormat = false } = {}) {
+  const lines = [
     '你是 diff 审核者。对抗式审核以下 git diff，找 bug / 边界 / 安全 / 逻辑错。',
     '立场：假设有问题，找证据；禁止把「能跑」当「通过」。',
     '',
@@ -185,9 +201,19 @@ export function buildDiffReviewPrompt(diffText, baseRef, headRef) {
     '- 测试覆盖：✅ / ❌（改了行为却没测？）',
     '- 半完成 / 遗漏：✅ / ❌',
     '- verdict：APPROVE / CONCERNS（blocker 清单）',
-    '',
-    '只输出这份报告。',
-  ].join('\n');
+  ];
+  if (jsonFormat) {
+    lines.push(
+      '',
+      '## 机器可读 verdict（B1 契约 I6）',
+      '报告末尾以 ```socai-verdict JSON 围栏结尾，结构：',
+      '{"verdict":"APPROVE"|"CONCERNS","blocker":[{"id","severity","file","line","title","unsure"?}],"concern":[…],"nit":[…]}',
+      'severity 仅 security / data-loss / crash / acceptance 可入 blocker（其余会被 parser 降为 concern）；',
+      'verdict 字段须与数组一致（blocker 非空 ⇒ CONCERNS）。',
+    );
+  }
+  lines.push('', '只输出这份报告。');
+  return lines.join('\n');
 }
 
 /** 维度覆盖自检：<threshold/总维度 则追加 ⚠️ 警告 + 原文回吐（不卡死、不强解）。 */
@@ -239,6 +265,9 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const riskArg = rest.find((f) => f.startsWith('--risk='));
   const riskFlag = riskArg ? riskArg.split('=')[1] : null;
   const risk = riskFlag === 'high' || riskFlag === 'low' ? riskFlag : null;
+  // --format=json：仅 diff-review 生效——prompt 末尾追加 socai-verdict 围栏要求（B1 契约 I6）。plan-review 不变。
+  const formatArg = rest.find((f) => f.startsWith('--format='));
+  const jsonFormat = formatArg ? formatArg.split('=')[1] === 'json' : false;
 
   // exec：spawn 外部 executor backend（claude-deepseek/dsh/cursor/codex/claude-glm）跑一个 batch prompt 文件。
   // 与原生 socai-executor subagent 二选一；编排者按 roles.executor 决定是否调本命令。无 coverageWarn（执行非审核）。
@@ -320,7 +349,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
       err.write(`[socai-call] diff ${base}..${head} 为空（无改动或 ref 不存在）。\n`);
       return 2;
     }
-    prompt = buildDiffReviewPrompt(diffText, base, head);
+    prompt = buildDiffReviewPrompt(diffText, base, head, { jsonFormat });
     dims = DIFF_REVIEW_DIMS;
   }
 

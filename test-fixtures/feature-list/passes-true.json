@@ -1,0 +1,12 @@
+[
+  {
+    "id": "f1",
+    "title": "initializer 产出却已是 passes:true（篡改/翻牌过早）",
+    "steps": ["a"],
+    "test_cmd": "node --test test/a.test.mjs",
+    "risk": "low",
+    "whitelist": ["src/a.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": true
+  }
+]
