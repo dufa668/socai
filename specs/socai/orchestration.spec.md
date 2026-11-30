@@ -28,8 +28,10 @@ And 收尾只按已选 target 收口（squash 到 target，或 keep-branch 留�
 ```GWT
 Given 闸门模式 auto（非 attended）
 When 批循环自跑
-Then 跳过每批 y/n；gate+fixer 自跑；review CONCERNS 自动修一轮再审
-And 停点仅四：review BLOCKER / 本批或收尾产物验收失败 / fixer 满 3 / infra_fails≥2
+Then 跳过每批 y/n；gate+fixer 自跑；spawn fixer 的唯一触发 = verdict.blocker 非空 ∨ 任一 gate exit≠0（I5，含内置 gate tree_clean/wip_head；concern/nit 永不触发 fixer——reviewer 判 disposition fix-now|accept|defer，只 fix-now 进 carry `- [ ]`，defer 进 `- [~]`，accept 只进事件）
+And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，attempts 真源 = run jsonl 封顶 3）→ delta 重审；concern 按 disposition 落 carry 或只进事件
+And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续剩余 feature，finish 拒绝 done（--accept-unreviewed 显式接受）
+And 停点仅四：review BLOCKER 连续未清（并入 fixer 满 3：STOP fixer_exhausted）/ 本批或收尾产物验收失败 / fixer 满 3 / infra_fails≥2
 And 不停：仅因 is-high-risk 命中或 risk: high
 And attended 仍每批问 y/n
 ```
@@ -91,9 +93,9 @@ Given /socai 开工且 run-log.sh 可用
 When 编排者钉死 slug / baseline / merge / executor / reviewer
 Then 必须 `run-log.sh start`，JSONL 落到 `$SOCAI_LOG_ROOT/runs/<run_id>.jsonl`（默认 `$SOCAI_HOME/logs`，SOCAI_HOME 默认 `$HOME/.local/share/socai`）
 And 计划落盘后 `snapshot-plans --from .socai/<slug>` 拷贝 goal/00-master/NN-*.spec.md
-And 每批 gate/review/fixer/infra 各 append 一条 event：schema:2 字段集固定（type、feature、exit|verdict、next?、attempts?、rule?；socai-batch 直写 `origin:"batch"`，编排者/LLM 手写必须 `origin:"llm"`），兼容旧 batch 编号字段
+And 每批各事件 append 一条 event：schema:2 字段集固定（type、feature、exit|verdict、next?、attempts?、rule?；gate/review/fixer 由 socai-batch 直写 `origin:"batch"`，编排者/LLM 手写必须 `origin:"llm"`），兼容旧 batch 编号字段
 And 开工 recall 后 append 一条 recall event（status: ok|degraded|no-hit + hits 数）
-And review 事件必带 concerns_topics（≤5 个关键词），否则蒸馏只能看到 verdict 看不到哪里弱
+And review 事件必带 topics（≤5 个弱点主题词，review-done 直写），否则蒸馏只能看到 verdict 看不到哪里弱
 And 收尾 `finish --status done|blocked|aborted`；任何中断路径（blocked/放弃/被取代/会话将断）都必须 finish 清 current/ 指针
 And 开工 start 前 current/<slug> 已存在 → 报有烂尾 run，先 finish 或续跑
 And 日志不得 commit 进目标仓
@@ -170,6 +172,42 @@ And spawn prompt 给 delta_base 时只审 delta_base..HEAD，不重复上轮 con
 And spawn prompt 附 <gate-summary>（哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule），gate 已绿的测试缺口不重复报
 And 时限 10 分钟内交卷；拿不准的降 concern 标 unsure:true，不许凑数升 blocker
 And CLI：node review-verdict.mjs <file> → stdout 解析结果 JSON，ok exit 0 / ok:false exit 2
+```
+
+## review-done 协议（I5 blocker-only + carry disposition + I12，mechanical-loop B4a）
+
+```GWT
+Given reviewer 已按 B1 协议落盘 verdict（默认 `.socai/<slug>/.review/<feature>.json`，attended 兜底 `--verdict-json '<json>'`）
+When 编排者跑 `node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>] [--reviewer <id>]`
+Then stdout 单行 JSON 的 `next` 即决策（编排者不自己读 JSON 判）：blocker>0 → `fixer`（append fixer 事件 reason=blocker:<ids>，attempts 真源 = jsonl 含 gate 触发的 fixer 事件数，>3 → `next:"STOP"` reason=fixer_exhausted 且不再记 fixer 事件）；blocker==0 → `next`
+And concern disposition（parser 校验枚举 fix-now|accept|defer，缺省/非法 → defer + warning no-disposition|invalid-disposition）：fix-now → carry.md 记 `- [ ]`；defer → `- [~]`；accept → 只进事件不进 carry
+And carry 行格式 `- [ ]|[~] [<feature>] <id> <severity> <file:line> <title>`；`[x]` 由 sweep feature 收工划；同 feature+id 去重不重复追加
+And review 事件由 review-done 直写：`{schema:2, origin:"batch", feature, verdict, blocker/concern/nit, topics≤5（verdict 顶层 topics 优先，缺省从 finding 标题机械派生）, delta（本 run 该 feature 之前的 review 事件数，0=全量首审）, reviewer, next, attempts?}`；progress.md 镜像一行
+And reviewer 不可用（解析失败/空）不计 infra_fails 也不 STOP（I12）：第 1 次 → review 事件 verdict=unavailable + `next:"review_retry"`（全量 base..HEAD 重试，stdout 无 delta 基准）；第 2 次 → carry 追加 `⚠️ review_unavailable <feature>` + `next:"next"`（不 STOP、不触发 fixer）
+And 用法错（缺 --slug/--feature、feature 不在 feature_list、feature_list 校验失败）→ exit 2 且不记事件
+```
+
+## finish 守卫（I4：done 即真 done，mechanical-loop B4b）
+
+```GWT
+Given 编排者要收尾
+When `node socai-batch.mjs finish --slug S --status done|blocked|aborted [--reason T] [--distill=prepare|skip|done] [--accept-unreviewed]`
+Then --status done 四前置任一不满足 → exit 1 列出哪条，不收口不记 run_finish：① 所有 feature passes:true（Markdown 退路：progress 全批 done）② 每 feature ≥1 条 gate 事件且最后一条 exit=0 且 head==entry.commit（无 gate 事件 → NO_GATE_EVENT:<id>；head 不匹配 → HEAD_MISMATCH:<id>；gate 红 → GATE_RED:<id>）③ carry.md 无 `- [ ]`（`[~]` defer 合法），`⚠️ review_unavailable` 行需显式 --accept-unreviewed（accept 后 `- [ ]` 仍拒）④ 最后一条 fixer 事件之后有 gate pass（否则 FIXER_UNRESOLVED）
+And blocked|aborted 无前置但 --reason 必填（缺 → exit 2）；收口后清 current/ 指针
+And run-log.sh finish 守卫兜底（不依赖 socai-batch）：--status done 且 jsonl 有红 gate 其后同批无 pass → exit 1 `refuse: unresolved red gate`（--force 放行）；finish --json 缺 distill 键 → exit 1
+And finish stdout 单行 JSON：`next:"distill"`（required 待蒸馏）或 `next:"finish"`（已收口），必带 {distill, carry_open, unreviewed, attempts_total, features_total, features_passed}
+And run_finish 事件必带 {reason?, distill, carry_open, attempts_total, features_total, features_passed, unreviewed, lesson_assertions}
+```
+
+## distill 机械触发（三段式，mechanical-loop B4b；socai-batch 不 spawn 任何 agent）
+
+```GWT
+Given finish --status done（--distill 默认 prepare）
+When 机械判定本 run jsonl 含 gate 红 / fixer / review CONCERNS / infra 任一
+Then required → 拼 distill prompt（模板 _runtime/distill.prompt.md + run jsonl 路径 + lessons 目录）落 `.socai/<slug>/distill.prompt.md`，stdout `{"next":"distill","distill":"required","prompt":<path>}`——不收口、不记 run_finish、不 spawn：**spawn 归编排者**（原生 spawn subagent 读 prompt；外部交 socai-call exec；禁止 socai-batch 自调 exec——原生 routing 兜底会落到未配置的外部 claude 带全权限），蒸馏完编排者再 finish 收口
+And 全绿无波折 → skipped_clean 直接收口；`--distill=skip` 显式跳过记 distill=skipped；blocked|aborted 也判 distill（required 时同样落 prompt 供事后蒸馏）
+And 蒸馏完 `finish --distill=done --json '{"distill_files":[…]}'`：扫 $SOCAI_LOG_ROOT/lessons/ 新文件（清单优先，否则 mtime ≥ run_start）→ bug-memory.sh ingest 逐条（脚本缺失/失败降级记 ingest_failed，不阻塞收口）→ 计数 distill=ingested:<N> → 调 run-log.sh finish 收口
+And lesson 防回归断言机械检查（结果进 run_finish 的 lesson_assertions，违规必须出现、不阻塞）：socai-run-finish-completeness（current/ 无 >48h 无 finish 的烂尾指针，排除本次收口的 run）/ socai-dsh-rate-limit-fallback（jsonl 无同后端 60s 内连续两条 RATE_LIMIT）/ socai-plan-review-default（非 trivial run（features_total>1）有 plan-review 事件）
 ```
 
 ## feature_list 契约（I7，mechanical-loop B1）

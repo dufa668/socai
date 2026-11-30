@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * socai-batch — mechanical-loop B3：批循环机械记账（plan-next / verify）。零依赖 node 内建，不 spawn 任何 agent。
+ * socai-batch — mechanical-loop B3/B4：批循环机械记账（plan-next / verify / review-done / finish）。
+ * 零依赖 node 内建。**不 spawn 任何 agent**（铁律：finish 的 distill 只 prepare，spawn 归编排者）。
  *
- * 把「编排者 LLM 读协议做记账」换成脚本：选下一个 feature、跑 gate、判风险、写 schema:2 事件。
- * 决策永远在 stdout 单行 JSON 的 `next` 字段里（"next" | "review" | "fixer" | "none"），编排者只读它。
+ * 把「编排者 LLM 读协议做记账」换成脚本：选下一个 feature、跑 gate、判风险、消费 review verdict、
+ * 收尾守卫、写 schema:2 事件。决策永远在 stdout 单行 JSON 的 `next` 字段里，编排者只读它。
  *
  * 用法：
  *   node socai-batch.mjs plan-next --slug S [--cwd P]
@@ -22,13 +23,39 @@
  *     is-high-risk exit 2 = gate 错误（fail）；>300 行为补充信号。
  *     决策 → 自己 append gate / fixer 事件（run-log.sh，schema:2，origin:"batch"，feature 走 --json payload）。
  *
- * 退出码：0 = 跑完（决策在 stdout JSON），2 = 用法错（不记事件），1 = 内部错误。
+ *   node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]
+ *                                     [--verdict-json '<json>'] [--reviewer <id>] [--batch N] [--cwd P]
+ *     reviewer 交卷后的机械消费（B4a，I5 blocker-only）。verdict 来源：
+ *     `--verdict-file`（默认 `.socai/S/.review/<feature>.json`，reviewer 按 B1 协议 Bash 落盘）
+ *     > `--verdict-json`（attended 兜底；文件缺失或解析失败时回落）> 解析失败 → review_unavailable。
+ *     决策表：blocker>0 → fixer 事件 reason=blocker:<ids>（attempts 真源 = jsonl 含 gate 触发的，>3 → STOP
+ *     fixer_exhausted）；concern disposition（fix-now → carry `- [ ]` / defer → `- [~]` / accept → 只进事件）
+ *     → next；APPROVE → next。review_unavailable（I12）不计 infra_fails：第 1 次 → review_retry（全量），
+ *     第 2 次 → carry 追加 `⚠️ review_unavailable <feature>` + next（不 STOP）。
+ *     自己 append review 事件（schema:2：verdict/blocker/concern/nit/topics≤5/delta/reviewer）+
+ *     progress.md 镜像一行 + `.socai/S/carry.md`。stdout：{next, attempts, carry_count, reason?}。
+ *
+ *   node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]
+ *                               [--distill=prepare|skip|done] [--accept-unreviewed] [--json '{…}'] [--cwd P]
+ *     收尾守卫（B4b，I4）。done 四前置（任一不满足 → exit 1 列出哪条）：全 feature passes:true；
+ *     每 feature ≥1 条 gate 事件且最后一条 pass 且 head==entry.commit（否则 NO_GATE_EVENT/HEAD_MISMATCH）；
+ *     carry 无 `- [ ]`（`[~]` 合法；`⚠️ review_unavailable` 行需 --accept-unreviewed）；无未收敛 fixer。
+ *     blocked|aborted 无前置但 --reason 必填。distill 三段式：prepare（默认）机械判定 required/skipped_clean，
+ *     required 时拼 distill prompt 落 `.socai/S/distill.prompt.md` 并返回 next:"distill"（**不收口不 spawn**）；
+ *     done 扫 lessons 新文件 → bug-memory.sh ingest → 计数；skip 显式跳过。3 条 lesson 防回归断言机械检查
+ *     进 run_finish 的 lesson_assertions（违规必须出现、不阻塞）。最终调 run-log.sh finish --json
+ *     必带 {reason, distill, carry_open, attempts_total, features_total, features_passed, unreviewed}。
+ *
+ * 退出码：0 = 跑完（决策在 stdout JSON），2 = 用法错（不记事件），1 = 内部错误 / 前置拒绝。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
+import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,9 +63,14 @@ const USAGE = [
   '用法: node socai-batch.mjs plan-next --slug S [--cwd P]',
   '      node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]',
   '                                 [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]',
+  '      node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]',
+  '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
+  '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
+  '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
 ].join('\n');
 
 const TAIL_MAX = 20;
+const FIXER_CAP = 3;
 
 // ---------- 小工具 ----------
 
@@ -68,19 +100,40 @@ function writeJson(out, obj) {
 
 // ---------- 参数解析 ----------
 
-const FLAG_KEYS = new Set(['slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd']);
+const FLAG_KEYS = new Set([
+  'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
+  'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
+  'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
+]);
+const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
 
-/** `--key value` 成对解析；未知 flag / 缺值 → 抛用法错。 */
+/**
+ * `--key value` 成对解析；布尔 flag（--accept-unreviewed）不带值；`--key=value` 等号形式
+ * （如 --distill=prepare）也认。未知 flag / 缺值 → 抛用法错。
+ */
 export function parseFlags(rest) {
   const opts = {};
-  for (let i = 0; i < rest.length; i += 2) {
-    const key = rest[i];
-    if (!key.startsWith('--') || !FLAG_KEYS.has(key.slice(2))) {
-      throw new Error(`未知或缺值参数: ${key}`);
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = rest[i];
+    if (!raw.startsWith('--')) throw new Error(`未知或缺值参数: ${raw}`);
+    let key = raw.slice(2);
+    let val;
+    const eq = key.indexOf('=');
+    if (eq >= 0) {
+      val = key.slice(eq + 1);
+      key = key.slice(0, eq);
     }
-    const val = rest[i + 1];
-    if (val === undefined) throw new Error(`参数 ${key} 缺值`);
-    opts[key.slice(2)] = val;
+    if (!FLAG_KEYS.has(key)) throw new Error(`未知或缺值参数: ${raw}`);
+    if (BOOL_FLAGS.has(key)) {
+      opts[key] = true;
+      continue;
+    }
+    if (val === undefined) {
+      val = rest[i + 1];
+      if (val === undefined) throw new Error(`参数 --${key} 缺值`);
+      i += 1;
+    }
+    opts[key] = val;
   }
   return opts;
 }
@@ -307,6 +360,285 @@ function logEvent(type, payload, { slug, batch, cwd, env, err }) {
   if (r.status !== 0) {
     err.write(`⚠️ run-log ${type} 事件失败: ${(r.stderr || '').trim() || `exit ${r.status}`}\n`);
   }
+}
+
+// ---------- review-done / finish：jsonl 与 carry 读取 ----------
+
+/** 当前 run 的全部事件（坏行跳过；无指针/读不到 → null）。 */
+function readEvents(env, slug) {
+  const runId = readRunId(env, slug);
+  if (!runId) return null;
+  try {
+    return readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8')
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => {
+        try { return JSON.parse(l); } catch { return null; }
+      })
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+const CARRY_HEADER = '# carry — review 遗留（socai-batch review-done 维护；`[x]` 由 sweep feature 收工划）';
+
+function readCarryLines(carryPath) {
+  try {
+    return readFileSync(carryPath, 'utf8').split('\n');
+  } catch {
+    return null;
+  }
+}
+
+/** carry 条目数（`- [.]` 任意状态 + `⚠️` 行）。 */
+export function countCarryEntries(carryPath) {
+  const lines = readCarryLines(carryPath);
+  if (!lines) return 0;
+  return lines.filter((l) => /^\s*(- \[.\]|⚠️)/.test(l)).length;
+}
+
+/**
+ * carry 行（04a 格式）：`- [ ]|[~] [<feature>] <id> <severity> <file:line> <title>`。
+ * state ' ' = fix-now（`- [ ]`），'~' = defer（`- [~]`）。
+ */
+export function carryLine(state, feature, f) {
+  const loc = f.file + (Number.isFinite(f.line) ? `:${f.line}` : '');
+  return `- [${state}] [${feature}] ${f.id} ${f.severity || 'n/a'} ${loc} ${f.title}`.replace(/\s+$/, '');
+}
+
+/** carry 追加（新文件先落表头）。去重：同 feature+id 已在（任意状态）/ ⚠️ 行全等 → 跳过。 */
+function appendCarry(carryPath, adds) {
+  const existing = (readCarryLines(carryPath) || [CARRY_HEADER, '']).filter((l) => l.trim() !== '');
+  const body = [...existing];
+  let skipped = 0;
+  for (const add of adds) {
+    const m = /^- \[.\] \[(.+?)\] (\S+) /.exec(add);
+    const dup = m
+      ? body.some((l) => l.includes(`[${m[1]}] ${m[2]} `))
+      : body.some((l) => l.trim() === add.trim());
+    if (dup) {
+      skipped += 1;
+      continue;
+    }
+    body.push(add);
+  }
+  mkdirSync(path.dirname(carryPath), { recursive: true });
+  writeFileSync(carryPath, `${body.join('\n')}\n`);
+  return {
+    count: body.filter((l) => /^\s*(- \[.\]|⚠️)/.test(l)).length,
+    added: adds.length - skipped,
+    skipped,
+  };
+}
+
+/** carry 状态（finish I4 前置③用）：open=`- [ ]`（fix-now 未清）、unreviewed=`⚠️ review_unavailable`。 */
+function carryStats(carryPath) {
+  const lines = readCarryLines(carryPath);
+  if (!lines) return { exists: false, open: [], deferred: 0, unreviewed: [] };
+  return {
+    exists: true,
+    open: lines.filter((l) => /^\s*- \[ \]/.test(l)),
+    deferred: lines.filter((l) => /^\s*- \[~\]/.test(l)).length,
+    unreviewed: lines.filter((l) => /^\s*⚠️\s*review_unavailable\b/.test(l)),
+  };
+}
+
+/** progress.md 镜像一行（review-done 决策落 spine；文件缺则建）。 */
+function mirrorProgress(slugDir, line, err) {
+  try {
+    mkdirSync(slugDir, { recursive: true });
+    appendFileSync(path.join(slugDir, 'progress.md'), `${line}\n`);
+  } catch (e) {
+    err.write(`⚠️ progress.md 镜像失败: ${e.message}\n`);
+  }
+}
+
+/**
+ * reviewer 未给 topics 时从 blocker/concern 标题机械派生弱点主题词（去停用词，保序去重）。
+ * 事件层由调用方截 ≤5。
+ */
+const TOPIC_STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'is', 'are', 'be', 'not',
+  'no', 'yes', 'when', 'then', 'but', 'if', 'it', 'its', 'this', 'that', 'at', 'as', 'by', 'from',
+  'use', 'using', 'can', 'may', 'should', 'must', 'do', 'does', 'did', 'will', 'was', 'were',
+  '在', '的', '了', '是', '不', '有', '和', '与', '或', '对', '为', '被', '把', '等', '中', '上', '下',
+]);
+
+export function deriveTopics(verdict) {
+  const words = [];
+  const seen = new Set();
+  for (const f of [...(verdict.blocker || []), ...(verdict.concern || [])]) {
+    const t = String(f.title || '').toLowerCase();
+    for (const w of t.split(/[^a-z0-9一-鿿]+/)) {
+      if (w.length < 2 || /^\d+$/.test(w) || TOPIC_STOPWORDS.has(w) || seen.has(w)) continue;
+      seen.add(w);
+      words.push(w);
+      if (words.length >= 5) return words;
+    }
+  }
+  return words;
+}
+
+// ---------- review-done 主流程（B4a，I5 blocker-only + I12） ----------
+
+/**
+ * review-done：verdict 机械消费 → 决策 + review/fixer 事件 + carry + progress 镜像。
+ * 返回退出码（0=跑完，2=用法错）。
+ */
+export function runReviewDone(opts, { env, out, err }) {
+  for (const k of ['slug', 'feature']) {
+    if (!opts[k]) {
+      err.write(`${USAGE}\nreview-done: 缺 --${k}\n`);
+      return 2;
+    }
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(slugDir, 'feature_list.json');
+
+  // feature 在列表里才消费（JSON 在而 feature 不在 → 用法错；无 JSON = Markdown 降级，放行）
+  if (existsSync(flPath)) {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`review-done: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    const v = validateFeatureList(data, { initial: false });
+    if (!v.ok) {
+      for (const msg of v.errors) err.write(`error: ${msg}\n`);
+      err.write(`review-done: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
+      return 2;
+    }
+    if (!data.some((e) => e && e.id === opts.feature)) {
+      err.write(`review-done: feature "${opts.feature}" 不在 ${flPath}\n`);
+      return 2;
+    }
+  }
+
+  // verdict 来源：--verdict-file / 默认 .review/<feature>.json > --verdict-json（文件缺失或解析失败时回落）> 解析失败
+  const verdictPath = opts['verdict-file'] || path.join(slugDir, '.review', `${opts.feature}.json`);
+  let text = null;
+  let fromFile = false;
+  if (existsSync(verdictPath)) {
+    try {
+      text = readFileSync(verdictPath, 'utf8');
+      fromFile = true;
+    } catch (e) {
+      err.write(`⚠️ review-done: verdict 文件读取失败 ${verdictPath}: ${e.message}\n`);
+    }
+  } else if (opts['verdict-file']) {
+    err.write(`⚠️ review-done: --verdict-file 不存在: ${verdictPath}\n`);
+  }
+  let parsed = parseReviewVerdict(text ?? '');
+  if (!parsed.ok && (fromFile || text === null) && opts['verdict-json'] !== undefined) {
+    err.write('⚠️ review-done: verdict 文件缺失或解析失败，回落 --verdict-json（attended 兜底）\n');
+    parsed = parseReviewVerdict(opts['verdict-json']);
+  }
+
+  const events = readEvents(env, opts.slug) || [];
+  const priorReviews = events.filter((e) => e.type === 'review' && e.feature === opts.feature);
+  const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
+  const attemptsNow = countFixerEvents(env, opts.slug); // attempts 真源 = jsonl（含 gate 触发的）
+  const reviewer = opts.reviewer || null;
+  const carryPath = path.join(slugDir, 'carry.md');
+  const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
+  const warnings = [...(parsed.ok ? parsed.warnings : [])];
+
+  // --- review_unavailable（I12：不计 infra_fails，不 STOP） ---
+  if (!parsed.ok) {
+    const retry = priorReviews.filter((e) => e.verdict === 'unavailable').length + 1;
+    const first = retry === 1;
+    const next = first ? 'review_retry' : 'next';
+    let carryCount = countCarryEntries(carryPath);
+    if (!first) {
+      const r = appendCarry(carryPath, [`⚠️ review_unavailable ${opts.feature}`]);
+      carryCount = r.count;
+      err.write(`⚠️ review_unavailable ${opts.feature}（第 ${retry} 次）→ carry 记 ⚠️ 行，finish 拒 done 除 --accept-unreviewed\n`);
+    } else {
+      err.write(`⚠️ review_unavailable ${opts.feature}（第 1 次）→ review_retry，全量 base..HEAD 重试（首审无 delta 基准）\n`);
+    }
+    logEvent('review', {
+      schema: 2, origin: 'batch', feature: opts.feature, verdict: 'unavailable',
+      blocker: [], concern: [], nit: [], topics: [], delta, reviewer, next, retry,
+      reason: 'review_unavailable',
+    }, evCtx);
+    mirrorProgress(slugDir, `review ${opts.feature} verdict=unavailable retry=${retry} next=${next} (review-done)`, err);
+    writeJson(out, {
+      next, attempts: attemptsNow, carry_count: carryCount, feature: opts.feature,
+      verdict: 'unavailable', retry, reason: 'review_unavailable', delta, reviewer,
+    });
+    return 0;
+  }
+
+  // --- 决策表（I5） ---
+  const blockers = parsed.blocker;
+  const concerns = parsed.concern;
+  const topics = (parsed.topics.length > 0 ? parsed.topics : deriveTopics(parsed)).slice(0, 5);
+  let next;
+  let reason;
+  let attempts;
+  const carryAdds = [];
+  if (blockers.length > 0) {
+    attempts = attemptsNow + 1;
+    if (attempts > FIXER_CAP) {
+      next = 'STOP';
+      reason = 'fixer_exhausted';
+    } else {
+      next = 'fixer';
+      reason = `blocker:${blockers.map((b) => b.id).join(',')}`;
+    }
+  } else {
+    attempts = attemptsNow;
+    next = 'next';
+    for (const c of concerns) {
+      if (c.disposition === 'fix-now') carryAdds.push(carryLine(' ', opts.feature, c));
+      else if (c.disposition === 'defer') carryAdds.push(carryLine('~', opts.feature, c));
+      // accept → 只进事件不进 carry
+    }
+  }
+
+  let carryCount = countCarryEntries(carryPath);
+  if (carryAdds.length > 0) {
+    const r = appendCarry(carryPath, carryAdds);
+    carryCount = r.count;
+    if (r.skipped > 0) warnings.push(`carry-dedupe:${r.skipped}`);
+  }
+
+  logEvent('review', {
+    schema: 2, origin: 'batch', feature: opts.feature, verdict: parsed.verdict,
+    blocker: blockers, concern: concerns, nit: parsed.nit, topics, delta, reviewer, next,
+    ...(reason ? { reason } : {}),
+    ...(next === 'fixer' ? { attempts } : {}),
+  }, evCtx);
+  if (next === 'fixer') {
+    logEvent('fixer', { schema: 2, origin: 'batch', feature: opts.feature, reason, attempts }, evCtx);
+  }
+  mirrorProgress(
+    slugDir,
+    `review ${opts.feature} verdict=${parsed.verdict} blocker=${blockers.length} concern=${concerns.length} nit=${parsed.nit.length} next=${next}${reason ? ` (${reason})` : ''} (review-done)`,
+    err,
+  );
+  err.write(`review-done ${opts.feature}: verdict=${parsed.verdict} blocker=${blockers.length} concern=${concerns.length} → next:${next}${reason ? ` (${reason})` : ''} carry:${carryCount}\n`);
+  for (const w of warnings) err.write(`  ⚠️ ${w}\n`);
+
+  writeJson(out, {
+    next,
+    attempts,
+    carry_count: carryCount,
+    feature: opts.feature,
+    verdict: parsed.verdict,
+    ...(reason ? { reason } : {}),
+    reviewer,
+    delta,
+    blocker_count: blockers.length,
+    concern_count: concerns.length,
+    topics,
+    ...(warnings.length ? { warnings } : {}),
+  });
+  return 0;
 }
 
 // ---------- verify：内置 gate ----------
@@ -663,6 +995,412 @@ export async function runVerify(opts, { env, out, err }) {
   return 0;
 }
 
+// ---------- finish：I4 前置 / distill 三段式 / lesson 断言（B4b） ----------
+
+/** 红 gate 且其后同批无 pass 的 gate 事件（run-log finish 守卫的同口径，markdown 退路用）。 */
+function unresolvedRedGates(events) {
+  const gates = events.filter((e) => e.type === 'gate' && Number.isFinite(e.exit));
+  const reds = [];
+  gates.forEach((g, i) => {
+    if (g.exit === 0) return;
+    const cleared = gates.slice(i + 1).some((x) => x.exit === 0 && x.batch === g.batch);
+    if (!cleared) reds.push(g);
+  });
+  return reds;
+}
+
+/** distill 机械触发（04b）：jsonl 含 gate 红 / fixer / review CONCERNS / infra 任一 → required。 */
+export function distillRequired(events) {
+  return events.some((e) =>
+    (e.type === 'gate' && e.exit !== 0)
+    || e.type === 'fixer'
+    || (e.type === 'review' && e.verdict === 'CONCERNS')
+    || e.type === 'infra');
+}
+
+/** I4 done 四前置（04b）。返回违规清单（空 = 可收口）。 */
+export function donePreconditions({ features, markdownRows, events, carry, acceptUnreviewed }) {
+  const v = [];
+  // ① 全 passes（Markdown 退路：progress 全批 done）
+  if (features) {
+    const notPassed = features.filter((e) => e.passes !== true).map((e) => e.id);
+    if (notPassed.length > 0) v.push(`PASSES_FALSE: ${notPassed.join(', ')}`);
+    // ② 每 feature ≥1 gate 事件且最后一条 pass 且 head==entry.commit
+    for (const e of features) {
+      const gates = events.filter((ev) => ev.type === 'gate' && ev.feature === e.id);
+      if (gates.length === 0) {
+        v.push(`NO_GATE_EVENT:${e.id}（passes:true 但 jsonl 无该 feature 的 gate 事件）`);
+        continue;
+      }
+      const last = gates[gates.length - 1];
+      if (last.exit !== 0) v.push(`GATE_RED:${e.id}（最后一条 gate 事件 exit=${last.exit}）`);
+      if (e.commit !== last.head) {
+        v.push(`HEAD_MISMATCH:${e.id}（最后 gate head=${String(last.head || '').slice(0, 8) || '∅'} ≠ entry.commit=${String(e.commit || '').slice(0, 8) || '∅'}）`);
+      }
+    }
+  } else if (markdownRows) {
+    const pending = markdownRows.filter((r) => !r.done).map((r) => r.id);
+    if (pending.length > 0) v.push(`PASSES_FALSE (markdown): ${pending.join(', ')}`);
+    if (!events.some((e) => e.type === 'gate')) v.push('NO_GATE_EVENT (markdown): jsonl 无 gate 事件');
+    else {
+      const reds = unresolvedRedGates(events);
+      if (reds.length > 0) v.push(`GATE_RED (markdown): ${reds.length} 条红 gate 其后同批无 pass`);
+    }
+  } else {
+    v.push('NO_FEATURE_SOURCE: 无 feature_list.json 且 progress.md 无批次表');
+  }
+  // ③ carry：`- [ ]` 未清拒（`[~]` defer 合法）；`⚠️ review_unavailable` 需显式 --accept-unreviewed
+  if (carry.open.length > 0) {
+    v.push(`CARRY_OPEN: ${carry.open.length} 条 \`- [ ]\`（fix-now 未清）首条: ${carry.open[0].trim()}`);
+  }
+  if (carry.unreviewed.length > 0 && !acceptUnreviewed) {
+    v.push(`UNREVIEWED: ${carry.unreviewed.length} 条 ⚠️ review_unavailable（显式接受需 --accept-unreviewed）`);
+  }
+  // ④ 无未收敛 fixer：最后一条 fixer 之后必须有 gate pass
+  let lastFixer = -1;
+  events.forEach((e, i) => {
+    if (e.type === 'fixer') lastFixer = i;
+  });
+  if (lastFixer >= 0 && !events.slice(lastFixer + 1).some((e) => e.type === 'gate' && e.exit === 0)) {
+    v.push('FIXER_UNRESOLVED: 最后一条 fixer 事件之后无 gate pass');
+  }
+  return v;
+}
+
+/** 拼 distill prompt（模板 _runtime/distill.prompt.md + 本次 run 上下文）落 `.socai/S/distill.prompt.md`。 */
+function writeDistillPrompt(slugDir, slug, runId, env, err) {
+  const jsonlPath = path.join(logRoot(env), 'runs', `${runId}.jsonl`);
+  const lessonsDir = path.join(logRoot(env), 'lessons');
+  const template = resolveRuntime('distill.prompt.md', process.cwd(), env);
+  let body = '';
+  if (template) {
+    try {
+      body = readFileSync(template, 'utf8');
+    } catch { body = ''; }
+  }
+  if (!body) {
+    err.write('⚠️ distill.prompt.md 模板不可用，用内置最小指引\n');
+    body = [
+      '# distill — 从一次 socai run 蒸馏流程教训（四元组）',
+      '',
+      '你是蒸馏器。读 run jsonl，输出 0..N 条四元组 lesson（症状/根因/修复/防回归断言',
+      '+ frontmatter paradigm_class/trigger_keywords），每条一个 .md 落 lessons 目录；',
+      '全绿无波折 → 输出 0 条。不改任何源码。',
+      '',
+    ].join('\n');
+  }
+  const header = [
+    `# distill — run ${runId}（slug ${slug}）`,
+    '',
+    `- run jsonl：\`${jsonlPath}\``,
+    `- lessons 目录：\`${lessonsDir}\`（每条 lesson 一个 .md）`,
+    '- **本任务不 ingest**：只落 lesson 文件；ingest 由 `socai-batch finish --distill=done --json \'{"distill_files":[…]}\'` 统一执行并计数',
+    '',
+    '---',
+    '',
+  ].join('\n');
+  mkdirSync(slugDir, { recursive: true });
+  const p = path.join(slugDir, 'distill.prompt.md');
+  writeFileSync(p, `${header}${body}${body.endsWith('\n') ? '' : '\n'}`);
+  return p;
+}
+
+/** 蒸馏文件清单：--json 的 distill_files > 扫 lessons/ 新文件（mtime ≥ run_start ts，退 24h 窗口）。 */
+function resolveDistillFiles(list, rootDir, events) {
+  const lessonsDir = path.join(rootDir, 'lessons');
+  if (Array.isArray(list) && list.length > 0) {
+    return list.map((n) => (path.isAbsolute(String(n)) ? String(n) : path.join(lessonsDir, String(n))));
+  }
+  let since = Date.now() - 24 * 3600 * 1000;
+  const start = events.find((e) => e.type === 'run_start');
+  const parsedTs = start && start.ts ? Date.parse(start.ts) : Number.NaN;
+  if (Number.isFinite(parsedTs)) since = parsedTs;
+  let out = [];
+  try {
+    out = readdirSync(lessonsDir)
+      .filter((f) => f.endsWith('.md'))
+      .map((f) => path.join(lessonsDir, f))
+      .filter((p) => {
+        try { return statSync(p).mtimeMs >= since; } catch { return false; }
+      });
+  } catch { /* 无 lessons 目录 */ }
+  return out.sort();
+}
+
+/** bug-memory.sh ingest（只调用不改内部；脚本缺失/失败 → 记入 results，由调用方降级 ingest_failed）。 */
+function ingestLessons(files, cwd, env) {
+  const bugmem = resolveRuntime('bug-memory.sh', cwd, env);
+  const results = [];
+  for (const f of files) {
+    if (!bugmem) {
+      results.push({ file: path.basename(f), ok: false, error: 'bug-memory.sh 不可用' });
+      continue;
+    }
+    let r;
+    try {
+      r = spawnSync('bash', [bugmem, 'ingest', f], { cwd, encoding: 'utf8', timeout: 120_000, env });
+    } catch (e) {
+      results.push({ file: path.basename(f), ok: false, error: e.message });
+      continue;
+    }
+    const ok = r.status === 0;
+    results.push({
+      file: path.basename(f),
+      ok,
+      inserted: ok && /inserted=true/.test(r.stdout || ''),
+      ...(ok ? {} : { error: `${(r.stderr || '').trim()} ${(r.stdout || '').trim()}`.trim().slice(-200) || `exit ${r.status}` }),
+    });
+  }
+  return results;
+}
+
+/** 3 条 lesson 防回归断言机械检查（违规必须出现、不阻塞收口）。 */
+export function lessonAssertions(env, currentRunId, events, featuresTotal) {
+  const rootDir = logRoot(env);
+  const res = [];
+
+  // 1. socai-run-finish-completeness：current/ 无 >48h 无 finish 的指针（排除本次正在收口的 run）
+  const stale = [];
+  try {
+    for (const f of readdirSync(path.join(rootDir, 'current'))) {
+      const pointer = path.join(rootDir, 'current', f);
+      let rid = '';
+      try {
+        rid = readFileSync(pointer, 'utf8').trim();
+      } catch { continue; }
+      if (!rid || rid === currentRunId) continue;
+      let lastTs = null;
+      let finished = false;
+      try {
+        for (const line of readFileSync(path.join(rootDir, 'runs', `${rid}.jsonl`), 'utf8').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const e = JSON.parse(line);
+            if (e.ts) lastTs = e.ts;
+            if (e.type === 'run_finish') finished = true;
+          } catch { /* 坏行跳过 */ }
+        }
+      } catch {
+        try { lastTs = statSync(pointer).mtime.toISOString(); } catch { lastTs = null; }
+      }
+      if (finished) continue;
+      const age = lastTs ? Date.now() - Date.parse(lastTs) : Number.NaN;
+      if (Number.isFinite(age) && age > 48 * 3600 * 1000) stale.push(rid);
+    }
+  } catch { /* 无 current 目录 */ }
+  const a1 = { id: 'socai-run-finish-completeness', ok: stale.length === 0 };
+  if (stale.length > 0) a1.violations = stale;
+  res.push(a1);
+
+  // 2. socai-dsh-rate-limit-fallback：jsonl 无同后端 60s 内连续两条 RATE_LIMIT（infra 事件）
+  const rl = [];
+  let prev = null;
+  for (const e of events) {
+    if (e.type !== 'infra') continue;
+    const blob = `${e.backend || ''} ${e.reason || ''} ${e.error || ''} ${e.model || ''} ${e.message || ''}`;
+    if (!/rate.?limit|\b429\b/i.test(blob)) continue;
+    const ts = Date.parse(e.ts || '');
+    const backend = String(e.backend || e.executor || 'unknown');
+    if (prev && prev.backend === backend && Number.isFinite(ts) && Number.isFinite(prev.ts)
+      && ts >= prev.ts && ts - prev.ts <= 60_000) {
+      rl.push(`${backend}@${e.ts || '?'}`);
+    }
+    prev = { ts, backend };
+  }
+  const a2 = { id: 'socai-dsh-rate-limit-fallback', ok: rl.length === 0 };
+  if (rl.length > 0) a2.violations = rl;
+  res.push(a2);
+
+  // 3. socai-plan-review-default：非 trivial run（features_total>1）有 plan-review 事件
+  const nonTrivial = featuresTotal > 1;
+  const hasPlanReview = events.some((e) => e.type === 'plan_review'
+    || (e.type === 'review' && /plan/i.test(`${e.mode || ''} ${e.kind || ''} ${e.phase || ''} ${e.scope || ''}`)));
+  const a3 = { id: 'socai-plan-review-default', ok: !nonTrivial || hasPlanReview };
+  if (nonTrivial && !hasPlanReview) {
+    a3.violations = [`features_total=${featuresTotal}>1 但 jsonl 无 plan-review 事件`];
+  }
+  if (!nonTrivial) a3.note = 'trivial（features_total<=1）豁免';
+  res.push(a3);
+
+  return res;
+}
+
+/**
+ * finish：I4 前置 → distill 三段式（prepare 只落 prompt 不收口不 spawn）→ lesson 断言 → run-log finish。
+ * 返回退出码（0=跑完，1=前置拒绝/内部错误，2=用法错）。
+ */
+export function runFinish(opts, { env, out, err }) {
+  if (!opts.slug) {
+    err.write(`${USAGE}\nfinish: 缺 --slug\n`);
+    return 2;
+  }
+  const status = opts.status || 'done';
+  if (!['done', 'blocked', 'aborted'].includes(status)) {
+    err.write(`${USAGE}\nfinish: --status 须为 done|blocked|aborted\n`);
+    return 2;
+  }
+  if (status !== 'done' && !opts.reason) {
+    err.write(`${USAGE}\nfinish: --status ${status} 必须给 --reason\n`);
+    return 2;
+  }
+  let userJson = {};
+  if (opts.json !== undefined) {
+    try {
+      userJson = JSON.parse(opts.json);
+    } catch (e) {
+      err.write(`${USAGE}\nfinish: --json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    if (!userJson || typeof userJson !== 'object' || Array.isArray(userJson)) {
+      err.write(`${USAGE}\nfinish: --json 必须是 JSON 对象\n`);
+      return 2;
+    }
+  }
+  const distillMode = opts.distill || 'prepare';
+  if (!['prepare', 'skip', 'done'].includes(distillMode)) {
+    err.write(`${USAGE}\nfinish: --distill 须为 prepare|skip|done\n`);
+    return 2;
+  }
+
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const runId = readRunId(env, opts.slug);
+  if (!runId) {
+    err.write(`finish: 无 current/${opts.slug} 指针（run 未 start 或已 finish）\n`);
+    return 1;
+  }
+  const events = readEvents(env, opts.slug) || [];
+
+  // feature 源：feature_list.json > progress.md 批次表（Markdown 退路）
+  const flPath = path.join(slugDir, 'feature_list.json');
+  let features = null;
+  let markdownRows = null;
+  if (existsSync(flPath)) {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`finish: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    const v = validateFeatureList(data, { initial: false });
+    if (!v.ok) {
+      for (const msg of v.errors) err.write(`error: ${msg}\n`);
+      err.write(`finish: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
+      return 2;
+    }
+    features = data;
+  } else {
+    const progressPath = path.join(slugDir, 'progress.md');
+    if (existsSync(progressPath)) markdownRows = parseBatchTable(readFileSync(progressPath, 'utf8'));
+  }
+
+  const carry = carryStats(path.join(slugDir, 'carry.md'));
+  const attemptsTotal = events.filter((e) => e.type === 'fixer').length;
+  const featuresTotal = features ? features.length : (markdownRows ? markdownRows.length : 0);
+  const featuresPassed = features
+    ? features.filter((e) => e.passes === true).length
+    : (markdownRows ? markdownRows.filter((r) => r.done).length : 0);
+
+  // I4 四前置（只有 done 检查；blocked/aborted 无前置）
+  if (status === 'done') {
+    const violations = donePreconditions({
+      features, markdownRows, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
+    });
+    if (violations.length > 0) {
+      err.write(`finish: refuse --status done（I4 前置未满足，done 即真 done）:\n`);
+      for (const x of violations) err.write(`  ✗ ${x}\n`);
+      return 1;
+    }
+  }
+
+  // distill 三段式（socai-batch 不 spawn 任何 agent）
+  let distillValue;
+  let promptPath = null;
+  let distillDetail;
+  if (distillMode === 'done') {
+    const files = resolveDistillFiles(userJson.distill_files, logRoot(env), events);
+    const results = ingestLessons(files, cwd, env);
+    const okCount = results.filter((r) => r.ok).length;
+    const failCount = results.length - okCount;
+    distillValue = okCount > 0 ? `ingested:${okCount}` : (failCount > 0 ? 'ingest_failed' : 'ingested:0');
+    distillDetail = { files: results.length, inserted: results.filter((r) => r.ok && r.inserted).length, failed: failCount };
+    if (failCount > 0) err.write(`⚠️ distill: ${failCount}/${results.length} 条 ingest 失败（降级 ingest_failed 不阻塞收口）\n`);
+  } else if (distillMode === 'skip') {
+    distillValue = 'skipped';
+  } else {
+    const required = distillRequired(events);
+    distillValue = required ? 'required' : 'skipped_clean';
+    if (required) promptPath = writeDistillPrompt(slugDir, opts.slug, runId, env, err);
+  }
+
+  // prepare + required + done → 不收口：编排者 spawn 蒸馏后带 --distill=done 回来（中断由 finish-completeness 断言兜）
+  if (status === 'done' && distillMode === 'prepare' && distillValue === 'required') {
+    err.write(`finish: distill required → prompt 落 ${promptPath}（socai-batch 不 spawn，编排者蒸馏后 --distill=done 收口）\n`);
+    writeJson(out, {
+      next: 'distill',
+      distill: 'required',
+      prompt: promptPath,
+      jsonl: path.join(logRoot(env), 'runs', `${runId}.jsonl`),
+      run_id: runId,
+      carry_open: carry.open.length,
+      unreviewed: carry.unreviewed.length,
+      attempts_total: attemptsTotal,
+      features_total: featuresTotal,
+      features_passed: featuresPassed,
+    });
+    return 0;
+  }
+
+  const assertions = lessonAssertions(env, runId, events, featuresTotal);
+  const finalPayload = {
+    ...userJson,
+    ...(opts.reason ? { reason: opts.reason } : {}),
+    distill: distillValue,
+    carry_open: carry.open.length,
+    attempts_total: attemptsTotal,
+    features_total: featuresTotal,
+    features_passed: featuresPassed,
+    unreviewed: carry.unreviewed.length,
+    lesson_assertions: assertions,
+    ...(distillDetail ? { distill_detail: distillDetail } : {}),
+  };
+
+  // 最终收口：run-log.sh finish（其守卫兜底：done 红 gate 未清 / --json 缺 distill → exit 1）
+  const runLog = resolveRuntime('run-log.sh', cwd, env);
+  if (!runLog) {
+    err.write('finish: run-log.sh 不可用，run_finish 事件未记\n');
+    return 1;
+  }
+  const r = spawnSync('bash', [runLog, 'finish', '--slug', opts.slug, '--status', status, '--json', JSON.stringify(finalPayload)], {
+    cwd, encoding: 'utf8', env,
+  });
+  if (r.status !== 0) {
+    err.write(`finish: run-log finish 被拒（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
+    return 1;
+  }
+
+  err.write(`finish ${opts.slug}: status=${status} distill=${distillValue} carry_open=${carry.open.length} features=${featuresPassed}/${featuresTotal} run=${runId}\n`);
+  for (const a of assertions) {
+    if (!a.ok) err.write(`  ⚠️ lesson 断言违规 ${a.id}: ${(a.violations || []).join('; ')}\n`);
+  }
+  writeJson(out, {
+    next: 'finish',
+    status,
+    distill: distillValue,
+    run_id: runId,
+    carry_open: carry.open.length,
+    unreviewed: carry.unreviewed.length,
+    attempts_total: attemptsTotal,
+    features_total: featuresTotal,
+    features_passed: featuresPassed,
+    lesson_assertions: assertions,
+    ...(promptPath ? { prompt: promptPath } : {}),
+    ...(opts.reason ? { reason: opts.reason } : {}),
+  });
+  return 0;
+}
+
 // ---------- main ----------
 
 /**
@@ -676,7 +1414,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const err = hooks.stderr || process.stderr;
 
   const [cmd, ...rest] = argv;
-  if (cmd !== 'plan-next' && cmd !== 'verify') {
+  if (cmd !== 'plan-next' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish') {
     err.write(`${USAGE}\n`);
     return 2;
   }
@@ -688,7 +1426,9 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     return 2;
   }
   if (cmd === 'plan-next') return runPlanNext(opts, { env, out, err });
-  return runVerify(opts, { env, out, err });
+  if (cmd === 'verify') return runVerify(opts, { env, out, err });
+  if (cmd === 'review-done') return runReviewDone(opts, { env, out, err });
+  return runFinish(opts, { env, out, err });
 }
 
 // realpathSync 沿 socai-call.mjs:392 模式：经 symlink 调用（~/.local/bin/socai-batch）时

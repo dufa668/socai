@@ -3,10 +3,14 @@
  * review-verdict — review 结论的结构化解析契约（I6，mechanical-loop B1）。
  *
  * reviewer / `socai-call diff-review --format=json` 的报告末尾以 ```socai-verdict JSON 围栏收尾；
- * 本模块把它机械解析成 {ok, verdict, blocker[], concern[], nit[], warnings[]}，供
- * B3 socai-batch verify / B4a review-done 消费（B1 只定义契约，不实现消费决策）。
+ * 本模块把它机械解析成 {ok, verdict, blocker[], concern[], nit[], topics[], warnings[]}，供
+ * B3 socai-batch verify / B4a review-done 消费（B1 定义契约；消费决策由 B4a review-done 实现）。
  *
  * finding 结构：{id, severity, file, line, title, unsure?:bool}
+ *   concern 桶额外带 disposition（B4a I5）：reviewer 判 fix-now|accept|defer；
+ *   parser 只做归一化与枚举校验——缺省 → defer + warning no-disposition:<id>，
+ *   非法值 → defer + warning invalid-disposition:<id>（永不触发 fixer，消费在 review-done）。
+ * 顶层可选 topics: [字符串]（review 弱点主题词，review-done 直写事件时截 ≤5）。
  *
  * 容错解析顺序（先命中先赢；一个候选解析成功即返回）：
  *   1. ```socai-verdict 围栏
@@ -100,6 +104,10 @@ function normalizeFinding(item, bucket, index, warnings) {
     title: typeof item.title === 'string' ? item.title : '',
   };
   if (item.unsure === true) f.unsure = true;
+  // disposition 只在 concern 桶保留（B4a：blocker 不进 carry，不需要 disposition）
+  if (bucket === 'concern' && typeof item.disposition === 'string' && item.disposition.trim()) {
+    f.disposition = item.disposition.trim().toLowerCase();
+  }
   return f;
 }
 
@@ -163,12 +171,31 @@ function normalizeVerdict(obj) {
     warnings.push(`verdict-mismatch:${declared}->${computed}`);
   }
 
+  // disposition 枚举校验（B4a I5）：只对最终 concern 桶（含降级项）；缺省/非法 → defer + warning
+  const DISPOSITIONS = new Set(['fix-now', 'accept', 'defer']);
+  const finalConcern = [...downgraded, ...concern];
+  for (const f of finalConcern) {
+    if (!f.disposition) {
+      f.disposition = 'defer';
+      warnings.push(`no-disposition:${f.id}`);
+    } else if (!DISPOSITIONS.has(f.disposition)) {
+      f.disposition = 'defer';
+      warnings.push(`invalid-disposition:${f.id}`);
+    }
+  }
+
+  // 顶层可选 topics（review 弱点主题词，review-done 写事件时截 ≤5；reviewer 未给时由消费方派生）
+  const topics = Array.isArray(obj.topics)
+    ? obj.topics.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim())
+    : [];
+
   return {
     ok: true,
     verdict: computed,
     blocker: finalBlocker,
-    concern: [...downgraded, ...concern],
+    concern: finalConcern,
     nit,
+    topics,
     warnings,
   };
 }

@@ -53,7 +53,7 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
 
 ## 核心约定
 - 一次 `/socai` = 一个目标 = 一条新分支 `socai/<slug>` = 末尾按开工选定的 **merge target** 收口（见步骤 0，不默认回 main）。
-- **闸门模式**：`attended`（默认，每批停问 y/n）/ `auto`（放手：yes 闸门全跳，gate+fixer 自跑，review CONCERNS 自动修一轮再审——CI/后台用）。
+- **闸门模式**：`attended`（默认，每批停问 y/n）/ `auto`（放手：yes 闸门全跳，gate+fixer 自跑，review 只 blocker 触发 fixer、concern 按 disposition 进 carry——CI/后台用）。
   - **auto 停点仅四**：review **BLOCKER** / 本批或收尾**产物验收失败** / **fixer 满 3** / **infra_fails≥2**。
   - **不停：仅因** `is-high-risk` 命中或 `risk: high`（高风险照常自跑，只多 spawn reviewer）。
   - **auto = 无人值守（长时间挂起，人不在）**：除四停点外**禁止任何形式提问/等确认**——不问「要不要 commit / 进下一批 / 选哪个 baseline / 要不要合支 / 审计划还是审结果」。所有决策点一律走推荐路线（见下），所做假设记 `progress.md`。
@@ -115,10 +115,9 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
    - 开工后：`bash "$RUNLOG" start --slug <slug> --target-repo "$PWD" --goal "..." --mode auto|attended --baseline ... --merge ... --executor ... --reviewer ... --host cursor|trae|workbuddy|claude-code --model-orchestrator ... --model-executor ... --model-reviewer ...`
      stdout 一行 `run_id`；编排者只记 progress，不 Read 日志内容。
    - 计划写完：`bash "$RUNLOG" snapshot-plans --slug <slug> --from .socai/<slug>`（含 `*.prompt.md`）
-   - 每批：`event --type batch_start|spawn|gate|review|fixer|infra --batch N --json '{...}'`
+   - 每批：编排者只手记 `event --type batch_start|spawn|infra --batch N --json '{...}'`；gate / review / fixer 事件由 socai-batch（verify / review-done）直写（schema:2，origin:"batch"，review 事件带 topics ≤5——蒸馏要能看到哪里弱，编排者不再手拼 review JSON）
    - 开工 recall 后必记：`event --type recall --json '{"status":"ok|degraded|no-hit","hits":N}'`——recall 覆盖率是进化核心指标，不记等于没做
-   - review 事件必带 concerns 主题词：`--json '{"verdict":"...","concerns_topics":["≤5 个关键词"]}'`——否则蒸馏只能看到 verdict，看不到哪里弱
-   - 收尾：`bash "$RUNLOG" finish --run-id "$run_id" --status done|blocked|aborted --json '{...}'`（不传 slug 也必须清 `current/` 指针；**任何中断路径——blocked / 放弃 / 被取代 / 会话将断——都必须 finish**，开工 start 前若 `current/<slug>` 已存在 → 报有烂尾 run，先 finish 或续跑）
+   - 收尾走 socai-batch（内部调 run-log.sh finish）：`node socai-batch.mjs finish --slug <slug> --status done|blocked|aborted [--reason T] [--distill=prepare|skip|done] [--accept-unreviewed]`；直调 `bash "$RUNLOG" finish --json '{...}'` 时 **--json 必带 distill 键**（缺 → exit 1），且 `--status done` 有红 gate 其后同批无 pass → exit 1 refuse（`--force` 放行）。不传 slug 也必须清 `current/` 指针；**任何中断路径——blocked / 放弃 / 被取代 / 会话将断——都必须 finish**，开工 start 前若 `current/<slug>` 已存在 → 报有烂尾 run，先 finish 或续跑
    - `check-test-gate.sh` 的 argv 是**测试命令**（如 `"pnpm --filter @lexi/agent test stream-response"`），**不是** spec.md 路径。
    - 目标仓 gate 若未实现 `LT_DIFF_BASE..HEAD`，已 commit 后会假绿——优先用 `$SOCAI_HOME/gates/`，或先对齐仓内副本。
 
@@ -175,16 +174,20 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
    - `next:"fixer"`（reason=`gate:<name>`，attempts 从 jsonl 数、吃封顶 3）→ 进 3；`next:"review"`（高风险：路径/关键词/`>300` 行）→ 进 4（`delta_base` 已给）；`next:"next"` → 进 5。
    - gate / fixer 事件（schema:2，含 feature、head sha、attempts）由 socai-batch 自己写 run-log——编排者不手拼 JSON。
    - **wip 收口规则不变**：HEAD 仍是 `wip(batch):` 时不得开下一批（机械判定已移交 `wip_head`，本条文保留给 LLM 理解）。
-3. **gate 失败 → fixer 循环**：再按同模式 spawn executor（cursor-host 仍带同一 `model`；外部带失败进 prompt / `socai-call exec`）→ 重跑 gate。**attempts 口径**（记 `.socai/<slug>/progress.md`）：
-   | 事件 | `batch<N>.attempts` | 说明 |
-   |------|---------------------|------|
-   | gate / review 红 → fixer | +1 | 吃封顶 3 |
-   | 写手认输或测红放弃 | +1 | 同上 |
-   | timeout / 空 stderr 的 CLI 死（infra） | **不计** attempt | 同批 `infra_fails` +1；累计 **2** → 停+喊人 |
-   到 3 还不过 → 停 + 喊人（escalation，不裸奔、不无限重试、不修 A 破 B 螺旋）。
-4. **高风险 diff → 跨模型 review**：编排者跑 `bash $SOCAI_HOME/runtime/is-high-risk.sh $batch_base HEAD`（项目仓有则用 `.claude/skills/socai/_runtime/is-high-risk.sh`；机械 grep diff **内容** 命中关键词 → exit 0）；**或** `git diff --stat $batch_base HEAD` 显示 >300 行大 diff（补充信号）。任一命中 → 按「宿主 spawn」表 spawn socai-reviewer，它跑 `socai-call diff-review $batch_base HEAD`（强模型审；异模型才不是 theater，同模型是）。trivial → 跳过。
-   - **交互类 UI 产物**（选择/表单/多步流程——见 0.1 触发）即使 diff 小也 spawn socai-reviewer：常识/范式漏检不在行数信号里，靠 reviewer 固化清单兜底。
-   - review CONCERNS + blocker → 回 executor（同模式）修 → 再 review（也吃 fixer 封顶 3）。
+3. **gate / review 决策全走 socai-batch（I5 blocker-only，编排者不自己读 JSON 判）**：`next:"fixer"`（reason=`gate:<name>` 或 `blocker:<ids>`；attempts 真源 = run jsonl 的 fixer 事件数，封顶 3，超 → `next:"STOP"` reason=`fixer_exhausted` 停+喊人）→ 同模式 spawn executor 修，修完重跑 verify / 重审；`next:"review"`（is-high-risk 命中或 >300 行；交互类 UI 产物见 0.1 即使 diff 小也 spawn）→ 按「宿主 spawn」表 spawn socai-reviewer（它跑 `socai-call diff-review` 并按 B1 协议把 verdict Bash 落盘到 `.socai/<slug>/.review/<feature>.json`）→ 编排者跑：
+   ```
+   node socai-batch.mjs review-done --slug <slug> --feature <id> [--reviewer <id>] [--batch N]
+   ```
+   attended 无 verdict 文件时加 `--verdict-json '<json>'` 兜底。决策表（review-done 机械判定，stdout 单行 JSON）：
+   | verdict | next | carry.md |
+   |---|---|---|
+   | blocker>0 | `fixer`（attempts 真源 jsonl 封顶 3 → `STOP fixer_exhausted`） | — |
+   | concern disposition=fix-now | `next` | `- [ ]`（finish 前须清） |
+   | concern disposition=defer | `next` | `- [~]`（合法遗留） |
+   | concern accept / APPROVE | `next` | 不进 carry |
+   - **review_unavailable 不计 infra_fails 也不停（I12）**：第 1 次 → `next:"review_retry"`（全量 base..HEAD 重试，首审无 delta 基准）；第 2 次 → `next:"next"` + carry 记 `⚠️ review_unavailable <feature>`（finish 拒 done，需 `--accept-unreviewed`）。
+   - timeout / 空 stderr 的 CLI 死（infra）不计 attempt：同批 `infra_fails` +1，累计 **2** → 停+喊人。
+4. **auto 推荐路线**（决策点用户未指定时直接采用，不问）：carry 有 `- [ ]` → 收尾前加 sweep feature 清零再 finish（加 entry 必重新快照 orig，I8；sweep 的 reviewer prompt 注明「仅 blocker，concern 一律 disposition」）；`⚠️` 行存在且 reviewer 仍不可用 → `socai-batch finish --status blocked --reason "unreviewed:<N>"`（**不**自动 `--accept-unreviewed`）。
 5. 写 `.socai/<slug>/progress.md`（更新：done 批次 / 当前批 / 在等什么；本批收口后清 `batch_base=`）。
 6. attended → yes 闸门；非末批 → **先确认 HEAD 不是 `wip(batch):`**，再回 2 出下一批（可能需先 /lt-plan 补子 plan）。
 
@@ -193,12 +196,11 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
   `bash $SOCAI_HOME/runtime/check-artifact.sh <子plan>`（项目仓有则用 `.claude/skills/socai/_runtime/check-artifact.sh`；无字段 → exit 0 跳过；协议全文见 B05 / `specs/socai/orchestration.spec.md` 收尾产物测量节）。
   - `kind=app-size`：量 mount 后安装 `.app`（`du -sm`）≤ `max`；找不到 `.app`/`.dmg` → 非 0 fail-loud，**禁止**用 staging / `du resources` / `--check` 数字顶替（desktop-slim 257M 假绿教训）。
   - 非 0 → 停：回 fixer 或喊人。auto 停点之「产物验收失败」即此命令非 0。
-- **distill（自进化闭环，finish 前必评估）**：从本 run jsonl 提炼教训入库，让下一次 recall 有货。
-  - **机械触发**（满足任一 → 必须蒸馏 ≥1 条）：本 run jsonl 含 gate 红（`fail>0` / `result=fail`）/ `fixer` 事件 / review `CONCERNS` / `infra` 事件 / 假绿标（`false_green`）。全绿无波折 → 豁免。
-  - **做法**：编排者读**自己的** run jsonl（`$SOCAI_LOG_ROOT/runs/<run_id>.jsonl`——自己的日志，不触零渗漏铁律；>200 行可 spawn subagent 按 `_runtime/distill.prompt.md` 蒸馏）→ 每条教训写四元组（症状/根因/修复/防回归断言）+ frontmatter（`paradigm_class` / `trigger_keywords`）→ 落 `$SOCAI_LOG_ROOT/lessons/<主题kebab>.md`（默认 `~/.local/share/socai/logs/lessons/`）→ `bash "$BUGMEM" ingest <file>`（`inserted=false` = 已有同内容，正常）。
-  - **质量机械校验**（不满足不 ingest）：四段齐全非空；防回归断言含可执行命令或明确禁止句式；`trigger_keywords` ≥3 且含本 run 实际出现过的词。
-  - **疑点不许断言**：根因未核实 → 根因段写「待核 + 可能方向」，修复段只立规则，禁止把猜测写成事实（093013 样本）。
-  - `finish --json` 必带 `distill=ingested:<N>|skipped_clean`，run 自描述。
+- **distill（自进化闭环，由 socai-batch finish 机械触发，不靠自觉）**：
+  - **prepare**：`node socai-batch.mjs finish --slug <slug> --status done`（默认 `--distill=prepare`）机械判定 required / skipped_clean——required = 本 run jsonl 含 gate 红 / `fixer` 事件 / review `CONCERNS` / `infra` 事件任一。required 时它拼 distill prompt（模板 `_runtime/distill.prompt.md` + run jsonl 路径）落 `.socai/<slug>/distill.prompt.md` 并在 stdout 给 `{"next":"distill","prompt":<path>}`，**不收口、不 spawn**——**spawn 归编排者**：原生模式 spawn subagent 读 prompt 蒸馏；外部模式交 `socai-call exec`（禁止让 socai-batch 自调 exec——原生 routing 兜底会落到未配置的外部 claude 带全权限）。全绿无波折 → `skipped_clean` 直接收口。
+  - **蒸馏**：spawn 的蒸馏器只落 lesson 文件（每条四元组：症状/根因/修复/防回归断言 + frontmatter `paradigm_class` / `trigger_keywords`）到 `$SOCAI_LOG_ROOT/lessons/<主题kebab>.md`，**不自己 ingest**。质量机械校验（不满足不产出）：四段齐全非空；防回归断言含可执行命令或明确禁止句式；`trigger_keywords` ≥3 且含本 run 实际出现过的词；根因未核实 → 写「待核 + 可能方向」，禁止把猜测写成事实。
+  - **done（收口）**：蒸馏完跑 `node socai-batch.mjs finish --slug <slug> --status done --distill=done --json '{"distill_files":["<lesson 文件名>"]}'` → socai-batch 扫 lessons 新文件 → `bug-memory.sh ingest` 逐条（不可用降级 `ingest_failed` 不阻塞）→ 计数 → 调 run-log.sh finish，run_finish 必带 `distill=ingested:<N>|skipped_clean`（`inserted=false` = 已有同内容，正常）。要显式跳过 → `--distill=skip`。
+  - **finish 拒绝撒谎**（done 即真 done）：carry 有 `- [ ]` / `⚠️ review_unavailable` 行（除非 `--accept-unreviewed`）/ feature 无 gate 事件或 head≠entry.commit（`NO_GATE_EVENT` / `HEAD_MISMATCH`）/ fixer 未收敛 → exit 1 列出哪条；3 条 lesson 防回归断言（finish-completeness 48h 指针 / 60s 双 RATE_LIMIT / plan-review）进 `lesson_assertions`，违规必出现、不阻塞。
 - 全批 done + gate 过 + 用户最终 review（auto 模式跳过人工确认，直接收口）→ 按 progress 里的 **merge target** 收口：
   - `merge=main` / `merge=integration:<branch>` → **squash-merge** `socai/<slug>` 到该支：
     ```

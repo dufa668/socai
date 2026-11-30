@@ -40,13 +40,15 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
  ├─ 0. 切分支 socai/<slug>，写 goal.md + 00-master.md（批次拆分 + 验收点）        [yes]
  ├─ 1. 出方案（trivial 跳过；否则 spawn 调研 subagent）                            [yes]
  └─ 2. 每批 N = 1..K：
-      ├─ spawn socai-executor(batch spec) → test-first 写码 + commit + 回摘要         ← 编排者不读源码
-      ├─ Bash 跑 gate：test / commit-msg / hack-count（specs/ 在 → spec-sync）
-      ├─ gate 挂 → spawn fixer（带失败）→ 重跑，封顶 3 轮 → 还不行喊人
-      ├─ 高风险 diff（auth/schema/contract/大 diff）→ spawn socai-reviewer
-      │                                         → socai-call diff-review（强模型审）
-      └─ 写 progress.md                                                             [yes，非末批回 2]
- └─ 3. 全批过 → squash-merge socai/<slug> 回 main（一个 commit）+ 删分支
+      ├─ socai-batch plan-next → 下一 feature（stdout 单行 JSON）
+      ├─ spawn socai-executor(batch spec) → test-first 写码 + commit + 回摘要      ← 编排者不读源码
+      ├─ socai-batch verify → 机械 gate + tamper + risk → next: fixer|review|next
+      ├─ next=fixer → spawn executor 修（attempts 真源 = run jsonl，封顶 3 → 喊人）
+      ├─ next=review → spawn socai-reviewer（跨模型）→ socai-batch review-done
+      │      → blocker→fixer ｜ concern→carry（disposition: fix-now/defer/accept）｜ APPROVE→next
+      └─ 写 progress.md                                                            [yes，非末批回 2]
+ └─ 3. socai-batch finish（I4 守卫：passes / gate head / carry / fixer；distill prepare
+      → 编排者 spawn 蒸馏 → --distill=done 收口）→ 按 merge target 收口 + 删分支
 ```
 
 跑 10 批，编排者上下文还是扁平的——每批只吸收 socai-executor 的 ~6 行摘要 + gate 的命令输出，不背源码、不背测试全文。
@@ -102,7 +104,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 | `.claude/agents/socai-executor.md` | 执行 subagent 类型：一批 = test-first + 一 commit + 回摘要 |
 | `.claude/agents/socai-reviewer.md` | review subagent 类型：跨模型审 diff / plan（走 socai-call） |
 | `socai-call.mjs`（`~/.local/bin/socai-call`） | 多模型薄壳：`plan-review` + `diff-review`（审）+ `exec`（外部 executor spawn） |
-| `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账：`plan-next`（下一 feature，只读）+ `verify`（gate/tamper/risk → `next` 决策 + schema:2 事件） |
+| `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账（不 spawn 任何 agent）：`plan-next`（下一 feature，只读）+ `verify`（gate/tamper/risk → `next` 决策）+ `review-done`（verdict 机械消费：blocker→fixer / concern→carry）+ `finish`（I4 守卫 + distill prepare/done + lesson 断言），事件 schema:2 直写 run jsonl |
 | `.claude/skills/lt-execute/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
 
 ## 三条设计原理
@@ -113,15 +115,17 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 ## attempts / infra 口径（auto 长跑）
 
-开批时 progress 记 `batch_base=<sha>`；看-diff 的门与 `diff-review` 用它当底，不用 `HEAD~1`（有 `wip(batch):` 时尤其）。
+开批时 progress 记 `batch_base=<sha>`；看-diff 的门与 `diff-review` 用它当底，不用 `HEAD~1`（有 `wip(batch):` 时尤其）。**attempts 真源 = run jsonl 的 fixer 事件数**（socai-batch verify / review-done 自动计数，不靠编排者记 progress）；fixer 的唯一触发 = **gate 红**（`reason=gate:<name>`，含内置 tree_clean/wip_head）或 **review blocker**（`reason=blocker:<ids>`）——concern/nit 永不触发 fixer（concern 由 reviewer 判 disposition 进 carry）。
 
-| 事件 | `batch<N>.attempts` | 其它 |
-|------|---------------------|------|
-| gate / review 红 → fixer | +1（封顶 3） | — |
-| 写手认输或测红放弃 | +1 | — |
+| 事件 | attempts（封顶 3） | 其它 |
+|------|--------------------|------|
+| gate 红 → fixer | +1 | fixer 事件 `reason=gate:<name>` |
+| review blocker → fixer | +1 | `reason=blocker:<ids>`；concern 按 disposition 落 carry（fix-now → `- [ ]`） |
+| 写手认输或测红放弃 | +1 | 同上 |
 | timeout / 空 stderr 的 CLI 死 | **不计** | 同批 `infra_fails` +1；累计 **2** → 停+喊人 |
+| reviewer 不可用 | **不计** | 不计 infra_fails（I12）：重试 1 次 → carry 记 `⚠️ review_unavailable`；finish 拒 done，需 `--accept-unreviewed` |
 
-`socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。
+`socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。收尾 `socai-batch finish` 守卫拒绝撒谎：carry 有 `- [ ]` / `⚠️` 行 / feature 无 gate 事件或 head≠entry.commit / fixer 未收敛 → exit 1；`run-log.sh finish` 兜底（红 gate 未清同批无 pass 拒、`--json` 缺 distill 键拒）。
 
 ## 现状 / 边界（诚实）
 

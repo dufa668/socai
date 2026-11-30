@@ -101,7 +101,7 @@ test('specs/socai/orchestration.spec.md 存在且含 baseline/merge/auto GWT 锚
 });
 
 // --- mechanical-loop B1: reviewer 新协议锚点（socai-verdict / 四 severity / verdict_path） ---
-// SKILL「blocker → fixer」锚点挪 mechanical-loop B4a 加（B1 只动产出方，不实现消费决策）。
+// SKILL「blocker → fixer」消费侧锚点已由 mechanical-loop B4a 落地（见下方 B4a/B4b 节）。
 const REVIEWER_PATH = path.join(root, '.claude/agents/socai-reviewer.md');
 
 test('B1 reviewer 协议：socai-verdict 围栏 + 四 severity + verdict_path 落盘 + delta + 时限', () => {
@@ -118,4 +118,53 @@ test('B1 reviewer 协议：socai-verdict 围栏 + 四 severity + verdict_path �
   assert.match(reviewer, /gate-summary/, 'reviewer 须消费 <gate-summary>（gate 已绿的测试缺口不重复报）');
   assert.match(reviewer, /file:line/, '保留 file:line 引用铁律');
   assert.match(reviewer, /不改源码/, '保留不改源码铁律');
+});
+
+// --- mechanical-loop B4a: review-done（blocker-only + carry disposition）协议锚点 ---
+
+test('B4a: SKILL 不再含「review CONCERNS 自动修一轮再审」，改为 blocker-only；orchestration.spec 同步', () => {
+  assert.ok(!SKILL.includes('review CONCERNS 自动修一轮再审'), 'SKILL 仍含旧句「review CONCERNS 自动修一轮再审」');
+  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.ok(!spec.includes('review CONCERNS 自动修一轮再审'), 'orchestration.spec 仍含旧句');
+  assert.match(spec, /blocker 才修/, 'orchestration.spec 缺「blocker 才修」表述');
+  assert.match(spec, /disposition/, 'orchestration.spec 缺 concern disposition 条文');
+  assert.match(spec, /永不触发 fixer/, 'orchestration.spec 缺 concern/nit 永不触发 fixer 条文');
+});
+
+test('B4a: SKILL 含 review-done 动词 + disposition 三值 + review_unavailable 重试条文', () => {
+  assert.match(SKILL, /socai-batch\.mjs review-done/, 'SKILL 缺 review-done 动词');
+  assert.match(SKILL, /disposition/, 'SKILL 缺 disposition 决策表');
+  for (const d of ['fix-now', 'defer', 'accept']) {
+    assert.match(SKILL, new RegExp(d), `SKILL 缺 disposition 三值之一: ${d}`);
+  }
+  assert.match(SKILL, /review_retry/, 'SKILL 缺 review_retry 全量重试条文（I12 第 1 次）');
+  assert.match(SKILL, /review_unavailable/, 'SKILL 缺 review_unavailable 条文');
+  assert.match(SKILL, /fixer_exhausted/, 'SKILL 缺 fixer_exhausted STOP 条文');
+});
+
+// --- mechanical-loop B4b: finish 守卫 + distill 三段式协议锚点 ---
+
+test('B4b: SKILL 含 finish 动词 + --accept-unreviewed + --distill=prepare + distill prompt 指针', () => {
+  assert.match(SKILL, /socai-batch\.mjs finish/, 'SKILL 缺 finish 动词');
+  assert.match(SKILL, /--accept-unreviewed/, 'SKILL 缺 --accept-unreviewed 锚点');
+  assert.match(SKILL, /--distill=prepare/, 'SKILL 缺 --distill=prepare 锚点');
+  assert.match(SKILL, /--distill=done/, 'SKILL 缺 --distill=done 收口锚点');
+  assert.match(SKILL, /distill\.prompt\.md/, 'SKILL 缺 distill prompt 模板指针');
+  assert.match(SKILL, /NO_GATE_EVENT/, 'SKILL 缺 finish NO_GATE_EVENT 守卫条文');
+  assert.match(SKILL, /不收口、不 spawn|不 spawn 任何 agent/, 'SKILL 缺 socai-batch 不 spawn 铁律锚点');
+});
+
+test('B4b: orchestration.spec 含 finish 守卫 GWT + distill 机械触发 GWT + lesson 断言', () => {
+  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.match(spec, /NO_GATE_EVENT/, 'spec 缺 NO_GATE_EVENT');
+  assert.match(spec, /HEAD_MISMATCH/, 'spec 缺 HEAD_MISMATCH');
+  assert.match(spec, /FIXER_UNRESOLVED/, 'spec 缺 FIXER_UNRESOLVED');
+  assert.match(spec, /--accept-unreviewed/, 'spec 缺 --accept-unreviewed');
+  assert.match(spec, /refuse: unresolved red gate/, 'spec 缺 run-log finish 守卫文案');
+  assert.match(spec, /--distill=done/, 'spec 缺 distill 三段式收口');
+  assert.match(spec, /lesson_assertions/, 'spec 缺 lesson_assertions');
+  for (const id of ['socai-run-finish-completeness', 'socai-dsh-rate-limit-fallback', 'socai-plan-review-default']) {
+    assert.match(spec, new RegExp(id), `spec 缺 lesson 断言 id: ${id}`);
+  }
+  assert.match(spec, /carry\.md/, 'spec 缺 carry.md 条文');
 });

@@ -11,7 +11,9 @@
 #                     [--key value]...
 #   run-log.sh snapshot-plans [--run-id ID] --from DIR
 #       拷贝 goal/00-master/NN-*.spec.md 到 logs/snapshots/<run_id>/plans/
-#   run-log.sh finish [--run-id ID] [--status done|blocked|aborted] [--json '{...}']
+#   run-log.sh finish [--run-id ID] [--status done|blocked|aborted] [--json '{...}'] [--force]
+#       --json 必带 distill 键（缺 → exit 1）；--status done 且 jsonl 有红 gate 其后同批无 pass → exit 1
+#       refuse（--force 放行）。守卫是兜底，正常收口走 socai-batch finish（I4 前置更严）。
 #
 # 默认根：SOCAI_LOG_ROOT 或 $SOCAI_HOME/logs（SOCAI_HOME 默认 ~/.local/share/socai）
 set -euo pipefail
@@ -78,6 +80,7 @@ BATCH=""
 JSON="{}"
 STATUS="done"
 FROM=""
+FORCE=0
 EXTRA=()
 
 while [[ $# -gt 0 ]]; do
@@ -89,7 +92,8 @@ while [[ $# -gt 0 ]]; do
     --json) JSON="${2:-}"; shift 2 ;;
     --status) STATUS="${2:-}"; shift 2 ;;
     --from) FROM="${2:-}"; shift 2 ;;
-    --target-repo|--goal|--mode|--baseline|--merge|--executor|--reviewer|--host|--model-orchestrator|--model-executor|--model-reviewer)
+    --force) FORCE=1; shift ;;
+    --target-repo|--goal|--mode|--baseline|--merge|--executor|--reviewer|--host|--model-orchestrator|--model-executor|--model-reviewer|--reason)
       EXTRA+=("$1" "${2:-}")
       shift 2
       ;;
@@ -209,6 +213,62 @@ print(json.dumps({
     ;;
   finish)
     id="$(resolve_run_id)"
+    jsonl_path="$RUNS/$id.jsonl"
+    # 守卫（兜底，不依赖 socai-batch）①：--status done 且 jsonl 有红 gate 其后同批无 pass → exit 1 refuse
+    if [[ "$STATUS" == "done" && -f "$jsonl_path" ]]; then
+      unresolved="$(python3 -c '
+import json, sys
+path = sys.argv[1]
+gates = []
+try:
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except Exception:
+                continue
+            if e.get("type") == "gate" and isinstance(e.get("exit"), (int, float)):
+                gates.append(e)
+except FileNotFoundError:
+    raise SystemExit(0)
+bad = []
+for i, e in enumerate(gates):
+    if e.get("exit") == 0:
+        continue
+    batch = e.get("batch")
+    if any(g.get("exit") == 0 and g.get("batch") == batch for g in gates[i + 1:]):
+        continue
+    feat = str(e.get("feature") or "?")
+    head = str(e.get("head") or "")[:8]
+    bad.append(f"{feat} batch={batch} head={head}")
+print("\n".join(bad))
+' "$jsonl_path")"
+      if [[ -n "$unresolved" && "$FORCE" != "1" ]]; then
+        echo "run-log: refuse: unresolved red gate (finish --json 需同批后续 pass；确认要收口用 --force):" >&2
+        printf '%s\n' "$unresolved" | sed 's/^/  ✗ /' >&2
+        exit 1
+      fi
+    fi
+    # 守卫 ②：finish --json 必带 distill 键（run 自描述 distill=ingested:<N>|skipped_clean|…）
+    if ! python3 -c '
+import json, sys
+try:
+    obj = json.loads(sys.argv[1])
+except Exception as exc:
+    print(f"run-log: refuse: --json 不是合法 JSON: {exc}", file=sys.stderr)
+    raise SystemExit(1)
+if not isinstance(obj, dict):
+    print("run-log: refuse: --json 必须是 JSON 对象", file=sys.stderr)
+    raise SystemExit(1)
+if "distill" not in obj:
+    print("run-log: refuse: finish --json 缺 distill 键（distill=ingested:<N>|skipped_clean|required|skipped）", file=sys.stderr)
+    raise SystemExit(1)
+' "$JSON"; then
+      exit 1
+    fi
     extras="$(extra_json)"
     obj="$(python3 -c '
 import json, sys

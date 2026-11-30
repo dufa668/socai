@@ -191,9 +191,9 @@ And 族定义：claude-glm / claude-deepseek / dsh / cursor / codex / kimi / cla
 ```
 
 ```GWT
-Given reviewer 交卷（mechanical-loop B1 产出方协议；verdict 的消费决策——blocker-only / carry disposition——挪 B4a）
+Given reviewer 交卷（mechanical-loop B1 产出方协议；verdict 消费已由 B4a review-done 落地：blocker 才修——concern/nit 永不触发 fixer，concern 按 disposition fix-now|accept|defer 进 carry）
 When diff review 完成（或 diff-review --format=json）
-Then 报告末尾必有 `socai-verdict` JSON 围栏（verdict + blocker/concern/nit，finding 带 file:line；severity 四类白名单由 parseReviewVerdict 机械升降级，I6）
+Then 报告末尾必有 `socai-verdict` JSON 围栏（verdict + blocker/concern/nit，finding 带 file:line；severity 四类白名单由 parseReviewVerdict 机械升降级，I6；concern 带 disposition，缺省 defer）
 And spawn prompt 给 verdict_path 时 reviewer 先用 Bash heredoc 原样落盘，再输出围栏（编排者只传路径、不转录 JSON）
 And spawn prompt 给 delta_base 时只审 delta_base..HEAD 增量，不重复上轮 concern；附 <gate-summary> 时 gate 已绿的测试缺口不重复报
 And 10 分钟内交卷，拿不准的降 concern 标 unsure:true，不许凑数升 blocker

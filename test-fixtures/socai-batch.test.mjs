@@ -718,3 +718,597 @@ test('协议锚点：SKILL.md 步骤 2.2 走 socai-batch verify；orchestration.
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(spec, /socai-batch 协议/, 'orchestration.spec.md 缺 socai-batch 协议节');
 });
+
+// ---------- review-done（mechanical-loop B4a：I5 blocker-only + carry disposition + I12） ----------
+
+const BLOCKER_VERDICT = JSON.stringify({
+  verdict: 'CONCERNS',
+  blocker: [{ id: 'b1', severity: 'crash', file: 'a.ts', line: 1, title: 'boom' }],
+  concern: [],
+  nit: [],
+});
+
+function cleanup(...dirs) {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+}
+
+function carryPathOf(dir, slug) {
+  return path.join(dir, '.socai', slug, 'carry.md');
+}
+
+test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts 真源 jsonl 含 gate 触发的）；第 4 次 → STOP fixer_exhausted', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd1', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd1');
+  const args = ['review-done', '--slug', 'rd1', '--feature', 'fix-answer', '--verdict-json', BLOCKER_VERDICT];
+  try {
+    const r1 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(r1.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'fixer');
+    assert.equal(j1.reason, 'blocker:b1');
+    assert.equal(j1.attempts, 1);
+    assert.equal(j1.carry_count, 0);
+    assert.equal(existsSync(carryPathOf(dir, 'rd1')), false, 'blocker 不进 carry（I5）');
+    const ev1 = readEvents(logRoot, runId);
+    const review1 = ev1.filter((e) => e.type === 'review').pop();
+    assert.equal(review1.schema, 2, 'review 事件 schema:2（I3）');
+    assert.equal(review1.origin, 'batch');
+    assert.equal(review1.verdict, 'CONCERNS');
+    assert.equal(review1.feature, 'fix-answer');
+    assert.equal(review1.next, 'fixer');
+    assert.equal(review1.delta, 0, 'delta=0 = 全量首审');
+    assert.ok(Array.isArray(review1.blocker) && review1.blocker[0].id === 'b1');
+    assert.ok(Array.isArray(review1.topics) && review1.topics.length <= 5);
+    const fixer1 = ev1.filter((e) => e.type === 'fixer').pop();
+    assert.equal(fixer1.reason, 'blocker:b1', 'I5：fixer 事件 reason 必须 gate:<name>|blocker:<id>');
+    assert.equal(fixer1.attempts, 1);
+    assert.equal(fixer1.feature, 'fix-answer');
+    assert.equal(fixer1.origin, 'batch');
+
+    // 第 2/3 次 attempts 从 jsonl 数；第 4 次 → STOP，不再记 fixer 事件
+    const r2 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r2.stdout).attempts, 2, 'attempts 真源 = jsonl（含 gate 触发的 fixer）');
+    const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r3.stdout).attempts, 3);
+    const r4 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r4.status, 0, r4.stderr);
+    const j4 = JSON.parse(r4.stdout);
+    assert.equal(j4.next, 'STOP');
+    assert.equal(j4.reason, 'fixer_exhausted');
+    assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, '封顶 3，第 4 次不记 fixer 事件');
+    const progress = readFileSync(path.join(dir, '.socai', 'rd1', 'progress.md'), 'utf8');
+    assert.match(progress, /review fix-answer verdict=CONCERNS blocker=1 concern=0 nit=0 next=fixer/, 'progress.md 镜像一行');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: concern disposition — accept 不进 carry / defer → [~] / fix-now → [ ] / 缺省与非法 → defer+warning；concern 永不触发 fixer', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd2', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd2');
+  const verdict = JSON.stringify({
+    verdict: 'CONCERNS',
+    blocker: [],
+    concern: [
+      { id: 'c1', severity: 'acceptance', disposition: 'accept', file: 'a.ts', line: 1, title: '接受不改' },
+      { id: 'c2', severity: 'crash', disposition: 'defer', file: 'b.ts', line: 2, title: '晚点修' },
+      { id: 'c3', severity: 'data-loss', disposition: 'fix-now', file: 'c.ts', line: 3, title: '必须修' },
+      { id: 'c4', severity: 'crash', file: 'd.ts', line: 4, title: '没写 disposition' },
+      { id: 'c5', severity: 'crash', disposition: 'whatever', file: 'e.ts', line: 5, title: '乱写 disposition' },
+    ],
+    nit: [],
+  });
+  try {
+    const r = runBatch(['review-done', '--slug', 'rd2', '--feature', 'fix-answer', '--verdict-json', verdict], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next', 'concern/nit 永不触发 fixer（I5）');
+    assert.equal(j.carry_count, 4, 'defer/fix-now/缺省/非法 各一行；accept 不进 carry');
+    const carry = readFileSync(carryPathOf(dir, 'rd2'), 'utf8');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c2 crash b\.ts:2 晚点修$/m, 'defer → `- [~]`');
+    assert.match(carry, /^- \[ \] \[fix-answer\] c3 data-loss c\.ts:3 必须修$/m, 'fix-now → `- [ ]`');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c4 crash d\.ts:4 没写 disposition$/m, '缺 disposition → defer');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c5 crash e\.ts:5 乱写 disposition$/m, '非法 disposition → defer');
+    assert.doesNotMatch(carry, /c1 /, 'accept 只进事件不进 carry');
+    assert.ok(j.warnings.includes('no-disposition:c4'), `warnings=${JSON.stringify(j.warnings)}`);
+    assert.ok(j.warnings.includes('invalid-disposition:c5'));
+    const evs = readEvents(logRoot, runId);
+    assert.equal(evs.filter((e) => e.type === 'fixer').length, 0, '无 fixer 事件');
+    const review = evs.filter((e) => e.type === 'review').pop();
+    assert.equal(review.concern.length, 5, 'concern 全量进事件');
+    assert.equal(review.concern[0].disposition, 'accept');
+    assert.ok(review.topics.length > 0 && review.topics.length <= 5, 'topics ≤5');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: APPROVE → next；topics 取 verdict 顶层截 ≤5；缺 topics 从标题派生；progress 镜像', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd3', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd3');
+  try {
+    const v1 = JSON.stringify({
+      verdict: 'APPROVE', blocker: [], concern: [], nit: [],
+      topics: ['t1', 't2', 't3', 't4', 't5', 't6'],
+    });
+    const r1 = runBatch(['review-done', '--slug', 'rd3', '--feature', 'fix-answer', '--verdict-json', v1], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'next');
+    assert.equal(j1.verdict, 'APPROVE');
+    assert.deepEqual(j1.topics, ['t1', 't2', 't3', 't4', 't5'], 'topics 截 ≤5');
+    assert.equal(existsSync(carryPathOf(dir, 'rd3')), false, 'APPROVE 不建 carry.md');
+    const review1 = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.deepEqual(review1.topics, ['t1', 't2', 't3', 't4', 't5']);
+
+    // reviewer 未给 topics → 从 blocker/concern 标题机械派生
+    const v2 = JSON.stringify({
+      verdict: 'CONCERNS', blocker: [],
+      concern: [{ id: 'c1', severity: 'crash', disposition: 'accept', file: 'x.ts', line: 1, title: 'sqlite FTS5 tokenizer breaks CJK search' }],
+      nit: [],
+    });
+    const r2 = runBatch(['review-done', '--slug', 'rd3', '--feature', 'fix-answer', '--verdict-json', v2], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    const review2 = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.equal(review2.delta, 1, '同一 feature 第 2 次 review → delta=1（delta 重审）');
+    assert.ok(review2.topics.length <= 5);
+    assert.equal(review2.topics[0], 'sqlite', `topics 派生自标题: ${JSON.stringify(review2.topics)}`);
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next');
+    const progress = readFileSync(path.join(dir, '.socai', 'rd3', 'progress.md'), 'utf8');
+    assert.match(progress, /review fix-answer verdict=APPROVE .* next=next \(review-done\)/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: verdict 文件协议 — 默认 .review/<feature>.json；--verdict-file 显式；垃圾文件回落 --verdict-json', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd4', { orig: [ENTRY] });
+  startRun(logRoot, 'rd4');
+  const reviewDir = path.join(dir, '.socai', 'rd4', '.review');
+  mkdirSync(reviewDir, { recursive: true });
+  try {
+    const approve = JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [] });
+    // reviewer 按 B1 协议 Bash heredoc 落盘的围栏文件（默认路径，无需 --verdict-file）
+    writeFileSync(path.join(reviewDir, 'fix-answer.json'), `分析如下。\n\n\`\`\`socai-verdict\n${approve}\n\`\`\`\n`);
+    const r1 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer'], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(JSON.parse(r1.stdout).verdict, 'APPROVE', '默认读 .review/<feature>.json');
+
+    // 显式 --verdict-file 优先
+    const blockerFile = JSON.stringify({
+      verdict: 'CONCERNS',
+      blocker: [{ id: 'b9', severity: 'security', file: 'z.ts', line: 9, title: 'inj' }],
+      concern: [], nit: [],
+    });
+    writeFileSync(path.join(reviewDir, 'other.json'), blockerFile);
+    const r2 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer', '--verdict-file', path.join(reviewDir, 'other.json')], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(JSON.parse(r2.stdout).verdict, 'CONCERNS', '显式 --verdict-file 生效');
+
+    // 文件是垃圾 → 回落 --verdict-json（attended 兜底）
+    writeFileSync(path.join(reviewDir, 'fix-answer.json'), 'garbage, no json here');
+    const r3 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer', '--verdict-json', approve], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(JSON.parse(r3.stdout).verdict, 'APPROVE', '垃圾文件回落 --verdict-json');
+    assert.match(r3.stderr, /回落 --verdict-json/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: 垃圾 verdict 第 1 次 → review_retry（全量，无 delta 基准）；第 2 次 → next + ⚠️ 行 + unavailable 事件，不计 infra_fails', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd5', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd5');
+  const args = ['review-done', '--slug', 'rd5', '--feature', 'fix-answer', '--verdict-json', '纯 prose，模型忘了吐围栏'];
+  try {
+    const r1 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'review_retry', '第 1 次 → 全量重试');
+    assert.equal(j1.retry, 1);
+    assert.equal(j1.reason, 'review_unavailable');
+    assert.equal(j1.carry_count, 0);
+    assert.equal(existsSync(carryPathOf(dir, 'rd5')), false, '第 1 次不写 carry');
+    assert.equal('delta_base' in j1, false, 'review_retry 全量（首审没有 delta 基准）');
+
+    const r2 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next', '第 2 次 → 继续（不 STOP）');
+    assert.equal(j2.retry, 2);
+    assert.equal(j2.carry_count, 1);
+    assert.match(readFileSync(carryPathOf(dir, 'rd5'), 'utf8'), /^⚠️ review_unavailable fix-answer$/m, 'carry 追加 ⚠️ 行（feature id）');
+    const evs = readEvents(logRoot, runId);
+    assert.ok(evs.some((e) => e.type === 'review' && e.verdict === 'unavailable' && e.next === 'next'), 'unavailable 事件');
+    assert.equal(evs.some((e) => e.type === 'infra'), false, 'reviewer 不可用不计 infra_fails（I12）');
+    assert.equal(evs.some((e) => e.type === 'fixer'), false, 'reviewer 不可用不触发 fixer');
+
+    const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r3.stdout).carry_count, 1, '⚠️ 行去重不重复追加');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: 用法错 → exit 2 且不记事件', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd6', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd6');
+  const env = { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } };
+  try {
+    assert.equal(runBatch(['review-done', '--feature', 'fix-answer'], env).status, 2, '缺 --slug');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6'], env).status, 2, '缺 --feature');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'nope'], env).status, 2, 'feature 不在列表');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'fix-answer', '--wat', '1'], env).status, 2, '未知 flag');
+    writeFileSync(path.join(dir, '.socai', 'rd6', 'feature_list.json'), 'broken');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'fix-answer'], env).status, 2, 'feature_list 坏 JSON');
+    assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法错不得记事件');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+// ---------- finish（mechanical-loop B4b：I4 前置 + distill 三段式 + lesson 断言） ----------
+
+function addEvent(logRoot, slug, type, payload, batch) {
+  const args = ['event', '--slug', slug, '--type', type];
+  if (batch !== undefined) args.push('--batch', String(batch));
+  args.push('--json', JSON.stringify(payload));
+  execFileSync('bash', [RUN_LOG, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+  });
+}
+
+const doneEntry = (id, commit) => ({
+  id,
+  title: `feature ${id}`,
+  steps: ['s'],
+  test_cmd: 'true',
+  risk: 'low',
+  passes: true,
+  ...(commit ? { commit } : {}),
+});
+
+function mkDoneRun(slug, { entries, gates, carry = null } = {}) {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, slug, { entries });
+  const runId = startRun(logRoot, slug);
+  for (const g of gates || []) addEvent(logRoot, slug, 'gate', g, 1);
+  if (carry) {
+    mkdirSync(path.join(dir, '.socai', slug), { recursive: true });
+    writeFileSync(carryPathOf(dir, slug), carry);
+  }
+  return { dir, logRoot, runId };
+}
+
+test('finish: 全 passes + gate 全 pass（head==entry.commit）+ carry 空 → exit 0 + run_finish 必带 distill 等字段', () => {
+  const { dir, logRoot, runId } = mkDoneRun('fn1', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { schema: 2, origin: 'batch', feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { schema: 2, origin: 'batch', feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  addEvent(logRoot, 'fn1', 'plan_review', { mode: 'plan', verdict: 'APPROVE' }, 0); // 非 trivial run（features_total>1）须有 plan-review
+  try {
+    const r = runBatch(['finish', '--slug', 'fn1', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.distill, 'skipped_clean', '全绿无波折 → skipped_clean 直接收口');
+    assert.equal(j.features_total, 2);
+    assert.equal(j.features_passed, 2);
+    assert.equal(j.carry_open, 0);
+    assert.equal(j.unreviewed, 0);
+    assert.equal(j.attempts_total, 0);
+    const evs = readEvents(logRoot, runId);
+    const fin = evs.at(-1);
+    assert.equal(fin.type, 'run_finish');
+    assert.equal(fin.status, 'done');
+    assert.equal(fin.distill, 'skipped_clean');
+    assert.equal(fin.carry_open, 0);
+    assert.equal(fin.attempts_total, 0);
+    assert.equal(fin.features_total, 2);
+    assert.equal(fin.features_passed, 2);
+    assert.equal(fin.unreviewed, 0);
+    assert.ok(Array.isArray(fin.lesson_assertions) && fin.lesson_assertions.length === 3, 'run_finish 必带 lesson_assertions');
+    for (const a of fin.lesson_assertions) assert.equal(a.ok, true, `${a.id} 应绿: ${JSON.stringify(a)}`);
+    assert.equal(existsSync(path.join(logRoot, 'current', 'fn1')), false, 'run-log finish 清 current/ 指针');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: NO_GATE_EVENT（passes:true 无 gate 事件）/ HEAD_MISMATCH（head≠entry.commit）/ GATE_RED → exit 1 列出哪条', () => {
+  const a = mkDoneRun('fn2', { entries: [doneEntry('f1', 'aaaa1111')], gates: [] });
+  const b = mkDoneRun('fn3', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'ffff0000', exit: 0 }],
+  });
+  const c = mkDoneRun('fn4', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'aaaa1111', exit: 1 }],
+  });
+  try {
+    const ra = runBatch(['finish', '--slug', 'fn2', '--status', 'done'], { cwd: a.dir, env: { SOCAI_LOG_ROOT: a.logRoot } });
+    assert.equal(ra.status, 1, 'passes:true 无 gate 事件须拒');
+    assert.match(ra.stderr, /NO_GATE_EVENT:f1/);
+    const rb = runBatch(['finish', '--slug', 'fn3', '--status', 'done'], { cwd: b.dir, env: { SOCAI_LOG_ROOT: b.logRoot } });
+    assert.equal(rb.status, 1, 'head 不匹配须拒');
+    assert.match(rb.stderr, /HEAD_MISMATCH:f1/);
+    const rc = runBatch(['finish', '--slug', 'fn4', '--status', 'done'], { cwd: c.dir, env: { SOCAI_LOG_ROOT: c.logRoot } });
+    assert.equal(rc.status, 1, '最后一条 gate 红须拒');
+    assert.match(rc.stderr, /GATE_RED:f1/);
+  } finally {
+    cleanup(a.dir, a.logRoot, b.dir, b.logRoot, c.dir, c.logRoot);
+  }
+});
+
+test('finish: carry 守卫 — `- [ ]` 拒 / `- [~]` 过 / `⚠️` 行需 --accept-unreviewed（accept 后 `- [ ]` 仍拒）', () => {
+  const gates = [{ feature: 'f1', head: 'aaaa1111', exit: 0 }];
+  const entries = [doneEntry('f1', 'aaaa1111')];
+  const open = mkDoneRun('fn5', { entries, gates, carry: '- [ ] [fn5] c1 crash a.ts:1 未清\n' });
+  const deferred = mkDoneRun('fn6', { entries, gates, carry: '- [~] [fn6] c2 crash b.ts:2 合法遗留\n' });
+  const unreviewed = mkDoneRun('fn7', { entries, gates, carry: '⚠️ review_unavailable fn7\n' });
+  try {
+    const rOpen = runBatch(['finish', '--slug', 'fn5', '--status', 'done'], { cwd: open.dir, env: { SOCAI_LOG_ROOT: open.logRoot } });
+    assert.equal(rOpen.status, 1, 'carry 有 `- [ ]` 须拒');
+    assert.match(rOpen.stderr, /CARRY_OPEN/);
+    const rDefer = runBatch(['finish', '--slug', 'fn6', '--status', 'done'], { cwd: deferred.dir, env: { SOCAI_LOG_ROOT: deferred.logRoot } });
+    assert.equal(rDefer.status, 0, rDefer.stderr, '`- [~]` defer 合法');
+    const rUn1 = runBatch(['finish', '--slug', 'fn7', '--status', 'done'], { cwd: unreviewed.dir, env: { SOCAI_LOG_ROOT: unreviewed.logRoot } });
+    assert.equal(rUn1.status, 1, '⚠️ review_unavailable 须拒');
+    assert.match(rUn1.stderr, /UNREVIEWED/);
+    const rUn2 = runBatch(['finish', '--slug', 'fn7', '--status', 'done', '--accept-unreviewed'], { cwd: unreviewed.dir, env: { SOCAI_LOG_ROOT: unreviewed.logRoot } });
+    assert.equal(rUn2.status, 0, rUn2.stderr, '--accept-unreviewed 显式接受');
+    assert.equal(JSON.parse(rUn2.stdout).unreviewed, 1, 'unreviewed 诚实记账');
+    // accept 过了 ⚠️ 但 `- [ ]` 仍拒
+    writeFileSync(carryPathOf(open.dir, 'fn5'), '⚠️ review_unavailable fn5\n- [ ] [fn5] c1 crash a.ts:1 未清\n');
+    const rBoth = runBatch(['finish', '--slug', 'fn5', '--status', 'done', '--accept-unreviewed'], { cwd: open.dir, env: { SOCAI_LOG_ROOT: open.logRoot } });
+    assert.equal(rBoth.status, 1, '--accept-unreviewed 只豁免 ⚠️，不豁免 `- [ ]`');
+    assert.match(rBoth.stderr, /CARRY_OPEN/);
+  } finally {
+    cleanup(open.dir, open.logRoot, deferred.dir, deferred.logRoot, unreviewed.dir, unreviewed.logRoot);
+  }
+});
+
+test('finish: FIXER_UNRESOLVED — 最后一条 fixer 后无 gate pass → 拒；补 gate pass → 过', () => {
+  const { dir, logRoot, runId } = mkDoneRun('fn8', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'aaaa1111', exit: 0 }],
+  });
+  try {
+    addEvent(logRoot, 'fn8', 'fixer', { feature: 'f1', reason: 'gate:test_gate', attempts: 1 }, 1);
+    const r = runBatch(['finish', '--slug', 'fn8', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 1, 'fixer 后无 gate pass 须拒');
+    assert.match(r.stderr, /FIXER_UNRESOLVED/);
+    addEvent(logRoot, 'fn8', 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+    const r2 = runBatch(['finish', '--slug', 'fn8', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r2.status, 0, r2.stderr, 'fixer 已被 gate pass 收敛（有 fixer 事件 → 蒸馏 owed，显式 skip 跳过）');
+    assert.equal(JSON.parse(r2.stdout).attempts_total, 1);
+    assert.equal(readEvents(logRoot, runId).at(-1).type, 'run_finish');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: distill=prepare（默认）— required 四触发各一例 → 只落 prompt 不收口不记事件；蒸馏完 --distill=done 收口', () => {
+  const triggers = [
+    ['gate 红', ['gate', { feature: 'f1', head: '0000ff00', exit: 1 }]],
+    ['fixer', ['fixer', { feature: 'f1', reason: 'gate:test_gate', attempts: 1 }]],
+    ['review CONCERNS', ['review', { feature: 'f1', verdict: 'CONCERNS', blocker: [], concern: [], nit: [], topics: [] }]],
+    ['infra', ['infra', { backend: 'dsh', reason: 'RATE_LIMIT 429' }]],
+  ];
+  const made = [];
+  try {
+    for (const [label, [type, payload]] of triggers) {
+      const { dir, logRoot, runId } = mkDoneRun(`fnp-${type}`, {
+        entries: [doneEntry('f1', 'aaaa1111')],
+        gates: [{ feature: 'f1', head: 'aaaa1111', exit: 0 }],
+      });
+      made.push({ dir, logRoot });
+      // 触发事件在前、gate pass 在后 → I4 前置仍全过，distill 仍判 required
+      addEvent(logRoot, `fnp-${type}`, type, payload, 1);
+      addEvent(logRoot, `fnp-${type}`, 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+      const slug = `fnp-${type}`;
+      const r = runBatch(['finish', '--slug', slug, '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+      assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+      const j = JSON.parse(r.stdout);
+      assert.equal(j.next, 'distill', `${label}: required → next:"distill"`);
+      assert.equal(j.distill, 'required', `${label}: 机械判 required`);
+      assert.equal(existsSync(j.prompt), true, `${label}: prompt 落盘`);
+      const prompt = readFileSync(j.prompt, 'utf8');
+      assert.match(prompt, /runs\/.*\.jsonl/, 'prompt 带 run jsonl 路径');
+      assert.match(prompt, /症状/, 'prompt 含蒸馏模板四元组指引');
+      assert.match(prompt, /本任务不 ingest/, 'prompt 注明 ingest 归 finish --distill=done');
+      assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'run_finish'), false, `${label}: prepare 不收口`);
+      assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'spawn'), false, 'socai-batch 不 spawn 任何 agent（铁律）');
+      assert.equal(existsSync(path.join(logRoot, 'current', slug)), true, 'prepare-required 不清指针（编排者蒸馏后回来收口）');
+
+      // 编排者蒸馏完 → --distill=done 收口
+      const r2 = runBatch(['finish', '--slug', slug, '--status', 'done', '--distill=done', '--json', '{"distill_files":[]}'], {
+        cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+      });
+      assert.equal(r2.status, 0, r2.stderr);
+      const j2 = JSON.parse(r2.stdout);
+      assert.equal(j2.next, 'finish');
+      assert.equal(j2.distill, 'ingested:0', '空清单无 lessons → ingested:0');
+      assert.equal(readEvents(logRoot, runId).at(-1).type, 'run_finish');
+      assert.equal(existsSync(path.join(logRoot, 'current', slug)), false);
+    }
+  } finally {
+    for (const m of made) cleanup(m.dir, m.logRoot);
+  }
+});
+
+test('finish: --distill=done — bug-memory.sh ingest 计数 ingested:N / 失败降级 ingest_failed 不阻塞收口', () => {
+  const mk = (scriptBody) => {
+    const dir = mkTmp('socai-batch-fin-');
+    const rt = path.join(dir, '.claude', 'skills', 'socai', '_runtime');
+    mkdirSync(rt, { recursive: true });
+    writeFileSync(path.join(rt, 'bug-memory.sh'), scriptBody);
+    chmodSync(path.join(rt, 'bug-memory.sh'), 0o755);
+    const logRoot = mkTmp('socai-batch-log-');
+    writeFeatureList(dir, 'fnd', { entries: [doneEntry('f1', 'aaaa1111')] });
+    startRun(logRoot, 'fnd');
+    addEvent(logRoot, 'fnd', 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+    mkdirSync(path.join(logRoot, 'lessons'), { recursive: true });
+    writeFileSync(path.join(logRoot, 'lessons', 'a.md'), '---\nparadigm_class: socai-orchestration\n---\n症状：x\n');
+    writeFileSync(path.join(logRoot, 'lessons', 'b.md'), '---\nparadigm_class: socai-orchestration\n---\n症状：y\n');
+    return { dir, logRoot };
+  };
+  const okCase = mk('#!/usr/bin/env bash\ncase "$2" in *a.md) echo "inserted=true";; *) echo "inserted=false";; esac\nexit 0\n');
+  const failCase = mk('#!/usr/bin/env bash\necho "ingest failed" >&2\nexit 1\n');
+  try {
+    const r = runBatch(['finish', '--slug', 'fnd', '--status', 'done', '--distill=done', '--json', '{"distill_files":["a.md","b.md"]}'], {
+      cwd: okCase.dir, env: { SOCAI_LOG_ROOT: okCase.logRoot },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.distill, 'ingested:2', 'ingest exit 0 → 计数 2');
+    const fin = readEvents(okCase.logRoot, j.run_id).at(-1);
+    assert.equal(fin.distill, 'ingested:2');
+    assert.deepEqual(fin.distill_detail, { files: 2, inserted: 1, failed: 0 }, 'inserted=true 1 条 + inserted=false（去重）1 条');
+
+    const rf = runBatch(['finish', '--slug', 'fnd', '--status', 'done', '--distill=done', '--json', '{"distill_files":["a.md"]}'], {
+      cwd: failCase.dir, env: { SOCAI_LOG_ROOT: failCase.logRoot },
+    });
+    assert.equal(rf.status, 0, rf.stderr, 'ingest 失败降级不阻塞收口');
+    assert.equal(JSON.parse(rf.stdout).distill, 'ingest_failed');
+    assert.equal(readEvents(failCase.logRoot, JSON.parse(rf.stdout).run_id).at(-1).distill, 'ingest_failed');
+  } finally {
+    cleanup(okCase.dir, okCase.logRoot, failCase.dir, failCase.logRoot);
+  }
+});
+
+test('finish: lesson 断言红 — stale 指针 >48h 无 finish / 同后端 60s 内连续两条 RATE_LIMIT / 非 trivial 无 plan-review', () => {
+  const { dir, logRoot } = mkDoneRun('fnl', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  try {
+    // 伪造 >48h 无 finish 的烂尾 run（current 指针 + jsonl，ts 动态回拨 72h）
+    const staleId = '20240101T000000Z-stale-fixture';
+    const staleTs = new Date(Date.now() - 72 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    writeFileSync(path.join(logRoot, 'runs', `${staleId}.jsonl`), `${JSON.stringify({ ts: staleTs, run_id: staleId, slug: 'stale', type: 'run_start' })}\n`);
+    writeFileSync(path.join(logRoot, 'current', 'stale'), `${staleId}\n`);
+    // 同后端 60s 内连续两条 RATE_LIMIT（infra 事件；显式 ts 注入，不依赖 Wall-clock 测速）
+    const rlBase = Date.now() - 5 * 60 * 1000;
+    const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    addEvent(logRoot, 'fnl', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429', ts: iso(rlBase) }, 1);
+    addEvent(logRoot, 'fnl', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429', ts: iso(rlBase + 30_000) }, 1);
+    const r = runBatch(['finish', '--slug', 'fnl', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr, '断言违规不阻塞收口');
+    const fin = readEvents(logRoot, JSON.parse(r.stdout).run_id).at(-1);
+    const byId = Object.fromEntries(fin.lesson_assertions.map((a) => [a.id, a]));
+    assert.equal(byId['socai-run-finish-completeness'].ok, false, 'stale 指针须红');
+    assert.ok(byId['socai-run-finish-completeness'].violations.includes(staleId));
+    assert.equal(byId['socai-dsh-rate-limit-fallback'].ok, false, '60s 内连续两条 RATE_LIMIT 须红');
+    assert.equal(byId['socai-plan-review-default'].ok, false, 'features_total>1 无 plan-review 须红');
+    for (const v of (r.stderr.match(/⚠️ lesson 断言违规.*/g) || [])) assert.match(v, /lesson 断言违规/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: lesson 断言绿 — 无 stale 指针 / 单条 RATE_LIMIT / 非 trivial 有 plan-review 事件', () => {
+  const { dir, logRoot } = mkDoneRun('fng', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  try {
+    addEvent(logRoot, 'fng', 'plan_review', { mode: 'plan', verdict: 'APPROVE' }, 0);
+    addEvent(logRoot, 'fng', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429' }, 1);
+    const r = runBatch(['finish', '--slug', 'fng', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const fin = readEvents(logRoot, JSON.parse(r.stdout).run_id).at(-1);
+    for (const a of fin.lesson_assertions) {
+      assert.equal(a.ok, true, `${a.id} 应绿: ${JSON.stringify(a)}`);
+    }
+    assert.equal(fin.distill, 'skipped', '--distill=skip 显式跳过');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: blocked/aborted — 无前置但 --reason 必填；blocked 收口清指针', () => {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'fnb', { entries: [{ ...ENTRY }] }); // passes:false —— blocked 不查前置
+  const runId = startRun(logRoot, 'fnb');
+  const dir2 = mkTmp('socai-batch-fin-');
+  const logRoot2 = mkTmp('socai-batch-log-');
+  writeFeatureList(dir2, 'fna', { entries: [{ ...ENTRY }] });
+  const runId2 = startRun(logRoot2, 'fna');
+  try {
+    const noReason = runBatch(['finish', '--slug', 'fnb', '--status', 'blocked'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(noReason.status, 2, 'blocked 缺 --reason 是用法错');
+    const r = runBatch(['finish', '--slug', 'fnb', '--status', 'blocked', '--reason', 'unreviewed:1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.status, 'blocked');
+    assert.equal(j.reason, 'unreviewed:1');
+    const fin = readEvents(logRoot, runId).at(-1);
+    assert.equal(fin.type, 'run_finish');
+    assert.equal(fin.status, 'blocked');
+    assert.equal(fin.distill, 'skipped_clean', '无波折的 blocked 也带 distill 字段');
+    assert.equal(existsSync(path.join(logRoot, 'current', 'fnb')), false);
+    const r2 = runBatch(['finish', '--slug', 'fna', '--status', 'aborted', '--reason', 'superseded'], { cwd: dir2, env: { SOCAI_LOG_ROOT: logRoot2 } });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(readEvents(logRoot2, runId2).at(-1).status, 'aborted');
+  } finally {
+    cleanup(dir, logRoot, dir2, logRoot2);
+  }
+});
+
+test('finish: 用法/状态错 — 无 current 指针 → exit 1；--json 坏 JSON / --distill 非法值 / 缺 --slug / --status 非法 → exit 2', () => {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'fnu', { entries: [doneEntry('f1', 'aaaa1111')] });
+  const runId = startRun(logRoot, 'fnu');
+  const env = { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } };
+  try {
+    assert.equal(runBatch(['finish', '--slug', 'no-such-run'], env).status, 1, '无 current 指针 → exit 1');
+    assert.match(runBatch(['finish', '--slug', 'no-such-run'], env).stderr, /current\/no-such-run/);
+    assert.equal(runBatch(['finish'], env).status, 2, '缺 --slug');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--status', 'wat'], env).status, 2, '非法 status');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--distill=nope'], env).status, 2, '非法 distill 值');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--json', 'not json'], env).status, 2, '坏 --json');
+    assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法/状态错不记事件');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
