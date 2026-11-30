@@ -98,7 +98,9 @@ function mkRedGreenRepo({ extraIgnore = '' } = {}) {
   const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
   writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
   git(dir, ['add', '-A']);
-  git(dir, ['commit', '-q', '-m', 'feat: answer 42']);
+  // B7 起 verify 扫 base..HEAD 的 commit body（非治理 commit）查 trailer——fixture 的 feature commit
+  // 按 executor 收工纪律带 `Test-Cmd:`（无 e2e_cmd → `E2E: n/a`）。
+  git(dir, ['commit', '-q', '-m', 'feat: answer 42', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
   return { dir, base };
 }
 
@@ -126,13 +128,13 @@ function writeFeatureList(dir, slug, { entries = [ENTRY], orig = null, mutate = 
 
 // ---------- plan-next ----------
 
-test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；只读不写任何文件', () => {
+test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 feature-<id>.prompt.md 且只写它', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
   const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
   writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
     { id: 'a', ...base, passes: true },
-    { id: 'b', ...base, depends_on: ['a'], passes: false },
+    { id: 'b', ...base, depends_on: ['a'], passes: false, tags: ['smoke', 'b7'] },
     { id: 'c', ...base, passes: false },
   ]));
   const before = snapDir(dir);
@@ -146,7 +148,53 @@ test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；只�
     assert.equal(j.remaining, 2);
     assert.equal(j.feature.id, 'b');
     assert.deepEqual(j.feature.depends_on, ['a']);
-    assert.equal(snapDir(dir), before, 'plan-next 不得写任何文件');
+    // B7 唯一写行为：spawn prompt 文件（首行 risk: / 次行 tags:，外部模式 extractRiskField 只认 ^risk: 行）
+    assert.match(j.spawn_prompt_path, /feature-b\.prompt\.md$/, 'stdout 带 spawn_prompt_path');
+    const added = snapDir(dir).split('|').filter((x) => !before.split('|').includes(x));
+    assert.equal(added.length, 1, `只许新增 prompt 文件一个，实际: ${added.join(', ')}`);
+    assert.ok(added[0].startsWith('.socai/s1/feature-b.prompt.md'), `新增的须是 prompt 文件: ${added[0]}`);
+    const prompt = readFileSync(j.spawn_prompt_path, 'utf8');
+    const pl = prompt.split('\n');
+    assert.match(pl[0], /^risk: low$/, 'prompt 首行必须 risk: low（extractRiskField 只认 ^risk: 行）');
+    assert.match(pl[1], /^tags: smoke, b7$/, 'prompt 次行必须 tags:');
+    assert.match(prompt, /# feature b — T/, 'prompt 含 entry id + title');
+    assert.match(prompt, /- steps:/, 'prompt 含 steps');
+    assert.match(prompt, /- test_cmd: `true`/, 'prompt 含 test_cmd');
+    assert.match(prompt, /repo-notes\.md/, 'prompt 含 repo-notes 路径');
+    assert.match(prompt, /init\.sh/, 'prompt 含 init.sh 路径');
+    assert.match(prompt, /socai\/s1/, 'prompt 含分支');
+    assert.match(prompt, /<gate-summary>/, 'prompt 含 <gate-summary> 占位');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: bug-memory.md 范式保底检索命中 → paradigm_review:true 进 prompt 与 stdout；无命中不标', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
+  writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
+    { id: 'a', ...base, passes: false },
+  ]));
+  try {
+    const hit = [
+      '## 范式保底检索（control-paradigm，绕 CJK 分词缺陷）',
+      'symptom: 选对却标红（coffee-quiz）',
+      'fix: mustNotExist 对抗断言',
+      '',
+    ].join('\n');
+    writeFileSync(path.join(dir, '.socai', 's1', 'bug-memory.md'), hit);
+    const r1 = runBatch(['plan-next', '--slug', 's1', '--cwd', dir]);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.paradigm_review, true, '命中 → stdout paradigm_review:true');
+    assert.match(readFileSync(j1.spawn_prompt_path, 'utf8'), /paradigm_review: true/, 'prompt 带 paradigm_review 行');
+
+    const miss = '## 范式保底检索（control-paradigm，绕 CJK 分词缺陷）\n（control-paradigm 无命中）\n';
+    writeFileSync(path.join(dir, '.socai', 's1', 'bug-memory.md'), miss);
+    const r2 = runBatch(['plan-next', '--slug', 's1', '--cwd', dir]);
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal('paradigm_review' in j2, false, '无命中不标');
+    assert.doesNotMatch(readFileSync(j2.spawn_prompt_path, 'utf8'), /paradigm_review/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -311,17 +359,18 @@ test('verify: 目标仓 specs/ 存在 → spec-sync 真跑（真 gate + LT_DIFF_
   writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
   writeFileSync(path.join(dir, 'specs', 'foo.spec.md'), '# foo\n');
   git(dir, ['add', '-A']);
-  git(dir, ['commit', '-q', '-m', 'feat: answer 42 + sync spec']);
+  git(dir, ['commit', '-q', '-m', 'feat: answer 42 + sync spec', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
   const logRoot = mkTmp('socai-batch-log-');
   const home = mkTmp('socai-batch-home-');
   cpSync(REAL_GATES, path.join(home, 'gates'), { recursive: true });
   const entryWith = (specSync) => [
     { ...ENTRY, whitelist: ['app/feature.js', 'specs/foo.spec.md'], spec_sync: specSync },
   ];
+  const flipped = (specSync) => entryWith(specSync).map((e) => ({ ...e, passes: true, commit: 'spec0000' }));
   try {
-    // 声明的 spec 在 diff 里 → 真 spec-sync 绿
+    // 声明的 spec 在 diff 里 → 真 spec-sync 绿（B7：executor 已收工 → passes 已翻）
     writeFeatureList(dir, 'ss1', {
-      entries: entryWith({ specs: ['specs/foo.spec.md'] }),
+      entries: flipped({ specs: ['specs/foo.spec.md'] }),
       orig: entryWith({ specs: ['specs/foo.spec.md'] }),
     });
     const ok = runBatch(
@@ -414,8 +463,9 @@ test('verify: diff 触 high-risk 路径规则（auth/）→ next:review + rule=p
   writeFileSync(path.join(dir, 'auth', 'x.ts'), 'export const x = 1;\n');
   writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
   git(dir, ['add', '-A']);
-  git(dir, ['commit', '-q', '-m', 'feat: touch auth']);
-  writeFeatureList(dir, 'run3', { orig: [ENTRY] });
+  git(dir, ['commit', '-q', '-m', 'feat: touch auth', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+  // B7：verify 预期 executor 已收工三件套（commit + trailer + 翻 passes）——高风险在 verify 之后判
+  writeFeatureList(dir, 'run3', { orig: [ENTRY], mutate: (es) => { es[0].passes = true; es[0].commit = 'auth0000'; } });
   const logRoot = mkTmp('socai-batch-log-');
   const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
   try {
@@ -702,6 +752,169 @@ test('verify: 用法错 → exit 2 且不记事件', () => {
     assert.equal(runBatch(ok, env).status, 2, 'feature_list 坏 JSON');
 
     assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法错不得记事件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------- verify B7 扩：e2e trailer / 翻 passes / isChoiceApp（executor 收工三件套的机械面） ----------
+
+/** B7 fixture：base → feature commit（可控 trailer）→（可选）plans/ 治理 commit（无 feature trailer）。 */
+function mkB7Repo({ withGov = false, featureTrailers = ['Test-Cmd: node check.js', 'E2E: pass node e2e.sh'] } = {}) {
+  const dir = mkTmp('socai-batch-b7-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  writeFileSync(path.join(dir, 'check.js'), 'process.exit(0);\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  // artifact 产物（executor 已 commit，否则 untracked dist/ 会卡 tree_clean）
+  mkdirSync(path.join(dir, 'dist'), { recursive: true });
+  writeFileSync(path.join(dir, 'dist', 'quiz.html'), '<div data-i="1" class="opt picked-ok">A</div>\n');
+  writeFileSync(path.join(dir, 'dist', 'panel.html'), '<div class="panel">静态面板</div>\n');
+  git(dir, ['add', '-A']);
+  const args = ['commit', '-q', '-m', 'feat: answer 42'];
+  for (const t of featureTrailers) args.push('-m', t);
+  git(dir, args);
+  if (withGov) {
+    mkdirSync(path.join(dir, 'plans'), { recursive: true });
+    writeFileSync(path.join(dir, 'plans', 'notes.md'), '# gov\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'docs: governance plans update', '-m', 'E2E: pass node e2e.sh', '-m', 'Test-Cmd: node check.js']);
+  }
+  return { dir, base };
+}
+
+const B7_ORIG = { ...ENTRY, e2e_cmd: 'node e2e.sh' }; // executor 收工前：passes:false、无 commit
+const b7Home = () => mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+/** 写「executor 已收工」的 feature_list：current 翻 passes/commit，orig 留收工前基线（I8）。 */
+function writeFlipped(dir, slug, entry = B7_ORIG, mutate = (es) => { es[0].passes = true; es[0].commit = 'b7000000'; }) {
+  writeFeatureList(dir, slug, { entries: [structuredClone(entry)], orig: [structuredClone(entry)], mutate });
+}
+
+test('verify B7: e2e_cmd + range 内有 Test-Cmd:/E2E: pass → next（编排者治理 commit 在后不假红）', () => {
+  const { dir, base } = mkB7Repo({ withGov: true });
+  writeFlipped(dir, 'b7a');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7a', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next', `trailer 在 feature commit（非 HEAD）也能扫到: ${JSON.stringify(j.gates)}`);
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING') === undefined);
+    assert.ok(j.gates.find((g) => g.name === 'TRAILER_MISSING') === undefined);
+    assert.ok(j.gates.find((g) => g.name === 'PASSES_NOT_FLIPPED') === undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: e2e_cmd 存在而 range 缺 E2E: pass → E2E_MISSING；trailer 只在治理 commit → 仍缺（排除治理 commit）', () => {
+  // feature commit 只有 Test-Cmd；E2E: pass 只出现在后面的 plans/ 治理 commit body —— 不算数
+  const { dir, base } = mkB7Repo({ withGov: true, featureTrailers: ['Test-Cmd: node check.js'] });
+  writeFlipped(dir, 'b7b');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7b', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:E2E_MISSING');
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING' && g.exit === 1), JSON.stringify(j.gates));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: 无 Test-Cmd: trailer → TRAILER_MISSING（entry 存在即查，不看 e2e_cmd 有无）', () => {
+  const { dir, base } = mkB7Repo({ featureTrailers: ['E2E: pass node e2e.sh'] });
+  writeFlipped(dir, 'b7c');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7c', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:TRAILER_MISSING');
+    // e2e_cmd 存在且 E2E: pass 在 → 只缺 Test-Cmd 一条
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING') === undefined, 'E2E: pass 在 → 不缺');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: entry 传了而 passes 仍 false → PASSES_NOT_FLIPPED；test_gate 红时不遮真因', () => {
+  const { dir, base } = mkB7Repo();
+  writeFlipped(dir, 'b7d', B7_ORIG, () => {}); // current 不翻（executor 没收工就跑 verify）
+  const logRoot = mkTmp('socai-batch-log-');
+  const homeGreen = b7Home();
+  const homeRed = mkFakeHome({ 'check-test-gate.sh': '#!/usr/bin/env bash\necho "forced red" >&2\nexit 1\n' });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7d', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: homeGreen } },
+    );
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:PASSES_NOT_FLIPPED', 'trailer 齐、gate 绿，只差翻 passes');
+    assert.ok(j.gates.find((g) => g.name === 'PASSES_NOT_FLIPPED' && g.exit === 1));
+
+    // test_gate 红在先 → fail-fast 保持 gate:test_gate，不被 PASSES_NOT_FLIPPED 遮
+    const r2 = runBatch(
+      ['verify', '--slug', 'b7d', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: homeRed } },
+    );
+    assert.equal(JSON.parse(r2.stdout).reason, 'gate:test_gate', 'fail-fast：真因优先');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(homeGreen, { recursive: true, force: true });
+    rmSync(homeRed, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: entry.artifact → isChoiceApp 观测 risk.paradigm（choice / n/a），不 fail', () => {
+  const { dir, base } = mkB7Repo();
+  const entryChoice = { ...B7_ORIG, artifact: 'dist/quiz.html' };
+  const entryPlain = { ...B7_ORIG, artifact: 'dist/panel.html' };
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  const arg = (slug) => ['verify', '--slug', slug, '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'];
+  try {
+    writeFlipped(dir, 'b7e', entryChoice);
+    const r1 = runBatch(arg('b7e'), { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'next', '范式观测只记信号不 fail');
+    assert.equal(j1.risk.paradigm, 'choice', `选择类产物 → choice: ${JSON.stringify(j1.risk)}`);
+
+    writeFlipped(dir, 'b7f', entryPlain);
+    const r2 = runBatch(arg('b7f'), { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next');
+    assert.equal(j2.risk.paradigm, 'n/a', `非选择类 UI → n/a: ${JSON.stringify(j2.risk)}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });

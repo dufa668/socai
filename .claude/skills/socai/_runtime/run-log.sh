@@ -193,7 +193,7 @@ print(json.dumps(obj, ensure_ascii=False))
       while IFS= read -r -d '' f; do
         cp "$f" "$dest/"
         count=$((count + 1))
-      done < <(find "$FROM" -maxdepth 1 \( -name 'goal.md' -o -name '00-master.md' -o -name '[0-9][0-9]-*.spec.md' -o -name 'progress.md' -o -name '*.prompt.md' -o -name 'batch-*.prompt.md' \) -print0)
+      done < <(find "$FROM" -maxdepth 1 \( -name 'goal.md' -o -name '00-master.md' -o -name '[0-9][0-9]-*.spec.md' -o -name 'progress.md' -o -name '*.prompt.md' -o -name 'batch-*.prompt.md' -o -name 'feature_list*.json' -o -name 'init.sh' -o -name 'repo-notes.md' \) -print0)
     fi
     extras="$(extra_json)"
     obj="$(python3 -c '

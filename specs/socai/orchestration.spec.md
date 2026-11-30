@@ -92,7 +92,7 @@ Then exit 0（跳过），不阻塞收口
 Given /socai 开工且 run-log.sh 可用
 When 编排者钉死 slug / baseline / merge / executor / reviewer
 Then 必须 `run-log.sh start`，JSONL 落到 `$SOCAI_LOG_ROOT/runs/<run_id>.jsonl`（默认 `$SOCAI_HOME/logs`，SOCAI_HOME 默认 `$HOME/.local/share/socai`）
-And 计划落盘后 `snapshot-plans --from .socai/<slug>` 拷贝 goal/00-master/NN-*.spec.md
+And 计划落盘后 `snapshot-plans --from .socai/<slug>` 拷贝 goal/00-master/NN-*.spec.md/progress/*.prompt.md + initializer 五件套（feature_list*.json / init.sh / repo-notes.md）
 And 每批各事件 append 一条 event：schema:2 字段集固定（type、feature、exit|verdict、next?、attempts?、rule?；gate/review/fixer 由 socai-batch 直写 `origin:"batch"`，编排者/LLM 手写必须 `origin:"llm"`），兼容旧 batch 编号字段
 And 开工 recall 后 append 一条 recall event（status: ok|degraded|no-hit + hits 数）
 And review 事件必带 topics（≤5 个弱点主题词，review-done 直写），否则蒸馏只能看到 verdict 看不到哪里弱
@@ -156,6 +156,59 @@ And diff cap：`>400` 行或 `>8` 文件 → warning `DIFF_TOO_LARGE`（只观�
 And is-high-risk `<batch_base> HEAD --explain`：exit 0 = 高风险（解析 `rule=`）、exit 1 = 低风险、exit 2 = gate 错误（fail）；`>300` 行为补充信号 → `risk:{high, rule?, lines, files}`
 And gate/fixer 事件由 socai-batch 自己 append（`feature` 走 `--json` payload）：gate 事件 `{schema:2, origin:"batch", feature, head:<sha>, exit, gates:[{name,exit,ms,tail≤20行}], risk, tamper, next, reason?, attempts?}`；fixer 事件 `{reason:"gate:<name>", attempts}`——attempts 真源 = jsonl 已有 fixer 事件数 + 1（吃封顶 3）
 And 用法错（缺 --slug/--base/--feature、NO_TEST_CMD、feature 不在 JSON）→ exit 2 且不记事件
+```
+
+## initializer 产物（五件套，mechanical-loop B6）
+
+```GWT
+Given 编排者（或 spawn 的方案 subagent，均不碰源码；可读 plans/ 当输入）开工且目标非 trivial
+When initializer 产五件套到 .socai/<slug>/
+Then ① feature_list.json（B1 schema）：一 entry = 一个可独立验证的行为，预期 diff ≤300 行 / ≤8 文件（超了拆）；test_cmd 定向（消除 TEST_CMD_BROAD 警告）；能建真环境验证的加 e2e_cmd；UI 选择类产物填 artifact；数组序即 depends_on（无依赖可并行，拓扑要对）；risk:"high" + paths 标险；非 trivial entry（risk:high）whitelist 与 spec_sync 必填
+And ② feature_list.orig.json：产出即快照（I8 tamper 基线）；修订 plan（/lt-plan 后）→ 编排者重新快照，progress 记 plan_revised=N；编排者加 sweep / 任何 entry → 同样必须重新快照
+And ③ init.sh：幂等——起依赖（若有）→ 跑冒烟（启动 + 一个基础 e2e），exit code 反映健康；executor 每次开工跑（B7 消费）
+And ④ repo-notes.md：≤60 行种子——目录地图（路由/契约/测试在哪）/ 怎么跑测 / 已知坑（bug-memory 命中提炼）/ 不变量；executor 开工必读、收工追加
+And ⑤ 00-master.md 只留意图（目标 / 拓扑 / Invariants / 非目标 / 根因），不在 00-master 含批次清单（清单在 feature_list.json）
+```
+
+```GWT
+Given 五件套写完
+When 进 executor 之前
+Then 必须跑 `node feature-list.mjs .socai/<slug>/feature_list.json`，validator 非 0 不得进 executor（BLOCKER 级，auto 也不得跳）
+And auto 模式下非 trivial 目标无合法 JSON → STOP，不降级 markdown（Markdown 退路只服务 B6 前旧 run 续跑与 lt-plan 产物）
+And NN-<topic>.spec.md 降为可选：仅 risk:high 且 steps 写不下时写，路径放 entry 的 spec_path
+And run-log.sh snapshot-plans 的 find 含 feature_list*.json / init.sh / repo-notes.md
+```
+
+## 每批核心循环（四动词：plan-next → spawn executor → verify → review-done，mechanical-loop B7）
+
+```GWT
+Given feature_list.json 已过 validator 门
+When 编排者跑每批循环
+Then 四动词机械推进：plan-next（选下一条 + 写 spawn prompt）→ spawn executor（开工仪式）→ verify（gate）→ review-done（verdict 消费）；决策只读 stdout 单行 JSON 的 next
+And plan-next 写 .socai/<slug>/feature-<id>.prompt.md（spawn_prompt_path）：首行 `risk: high|low`、次行 `tags: …`（外部模式 socai-backends extractRiskField 只认 ^risk: 行，JSON entry 的 risk 选不到 executor_high_risk，review #16①），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + `<gate-summary>` 占位 + paradigm_review（bug-memory.md 范式保底检索命中 → true）；只写这一个 prompt 文件、不碰其他；仍不 spawn 任何 agent
+```
+
+```GWT
+Given executor 收到 spawn prompt（feature entry + 分支 + 仓目录 + repo-notes.md/init.sh 路径 + 可选 spec_path）
+When executor 开工仪式（替代旧 <restate>）
+Then 按序：pwd → git log --oneline -10 → 读 repo-notes.md → bash init.sh → 复述 ≤5 行（feature id + test_cmd + e2e_cmd + 白名单）→ 动手
+And init.sh 非 0 → 立即停，回报 `BLOCKER env: init.sh exit N <输出尾部>`，不动手改任何源码（基础环境没确认好就在新 feature 上叠 bug 是最贵的浪费）
+```
+
+```GWT
+Given executor 收工
+When commit 前后
+Then commit 前真跑 test_cmd（全绿）与 e2e_cmd（若有），commit message 末尾 trailer `Test-Cmd: <test_cmd>` + `E2E: pass <e2e_cmd>`（无 e2e_cmd 记 `E2E: n/a`）
+And 然后把 feature_list.json 该 entry 改 `passes:true, commit:<sha>`——只改 passes 与 commit 两个字段（I12 补：verify 对比 feature_list.orig.json，passes/commit 外任何键改动 = FEATURE_LIST_TAMPERED，禁止改 steps/test_cmd/e2e_cmd/risk/paths/whitelist）
+And 收工向 repo-notes.md 追加 ≤10 行（下一个 executor 需要的：文件地图新发现 / 坑 / 能跑的测试命令）；>150 行时压缩最旧条目再追加
+And 返回 ≤6 行摘要 + 一行 `E2E: pass <cmd>` | `E2E: n/a`
+```
+
+```GWT
+Given executor 已 commit 并翻 passes
+When 编排者跑 verify --slug S --base <batch_base> --feature <id>
+Then 在 gate 序列 / is-high-risk 之后机械查（fail-fast 不遮真因）：扫 `git log <batch_base>..HEAD --format=%B` 非 plans/.socai/ 治理 commit 的 body——查 range 不查 -1（编排者治理 commit 在后即假红，review #16②）：缺 `Test-Cmd:` → fail TRAILER_MISSING；entry.e2e_cmd 存在而缺 `E2E: pass` → fail E2E_MISSING；entry.passes 仍 false → fail PASSES_NOT_FLIPPED
+And entry.artifact 存在 → 产物 html 跑 isChoiceApp（lint-smoke.mjs；plan-next 时产物还不存在，故挪 verify，review #16③）：选择类 UI → risk.paradigm="choice"，非选择类 → "n/a"；只记信号不 fail
 ```
 
 ## review verdict 协议（I6，mechanical-loop B1；消费决策 blocker-only 挪 B4a）

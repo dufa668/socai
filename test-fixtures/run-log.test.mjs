@@ -76,6 +76,29 @@ test('run-log: start writes jsonl + current pointer; event/snapshot/finish appen
   assert.equal(lines.some((e) => e.type === 'note' && e.gate === 'hack-count'), true);
 });
 
+test('run-log: snapshot-plans 含 B6 initializer 三类新文件（feature_list*.json / init.sh / repo-notes.md）→ 计数 +3', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-b6-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  const id = run(['start', '--slug', 'b6-snap'], env).trim();
+  const from = path.join(root, 'fake-socai-b6');
+  mkdirSync(from);
+  const files = ['goal.md', 'feature_list.json', 'feature_list.orig.json', 'init.sh', 'repo-notes.md'];
+  for (const f of files) writeFileSync(path.join(from, f), '# x\n');
+  writeFileSync(path.join(from, 'NOT-SNAPPED.txt'), 'skip\n');
+  run(['snapshot-plans', '--slug', 'b6-snap', '--from', from], env);
+  const dest = path.join(root, 'snapshots', id, 'plans');
+  for (const f of files) {
+    assert.ok(existsSync(path.join(dest, f)), `snapshot 应含 ${f}`);
+  }
+  assert.equal(existsSync(path.join(dest, 'NOT-SNAPPED.txt')), false, '白名单外文件不拷');
+  const snap = readFileSync(path.join(root, 'runs', `${id}.jsonl`), 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+    .find((e) => e.type === 'plan_snapshot');
+  assert.equal(snap.files, 5, 'goal + feature_list 两份 + init.sh + repo-notes = 5');
+});
+
 test('run-log finish 守卫: 红 gate 其后同批无 pass → exit 1 refuse；同批补 pass 放行；--force 放行；缺 distill 键 → exit 1', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-guard-'));
   const env = { SOCAI_LOG_ROOT: root };

@@ -1,5 +1,7 @@
-// protocol-baseline.test.mjs — capability-hardening B01: 开工协议锚点（baseline / merge target / auto 停点 / batch_base 收口）
-// 协议批：对 SKILL.md 与 specs/socai/orchestration.spec.md 做字符串锚点校验，机械验条文，不验模型是否遵守。
+// protocol-baseline.test.mjs — capability-hardening B01 + mechanical-loop B6/B7:
+// 开工协议锚点（baseline / merge target / auto 停点）+ initializer 五件套 + SKILL 瘦身 ≤100 行
+// + executor 开工仪式 / e2e trailer / 翻 passes。
+// 协议批：对 SKILL.md、executor.md 与 specs/ 做字符串锚点校验，机械验条文，不验模型是否遵守。
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -10,6 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const SKILL_PATH = path.join(root, '.claude/skills/socai/SKILL.md');
 const ORCH_SPEC_PATH = path.join(root, 'specs/socai/orchestration.spec.md');
+const MAV3_SPEC_PATH = path.join(root, 'specs/ma-v3-architecture.spec.md');
+const EXECUTOR_PATH = path.join(root, '.claude/agents/socai-executor.md');
 
 const SKILL = readFileSync(SKILL_PATH, 'utf8');
 
@@ -167,4 +171,84 @@ test('B4b: orchestration.spec 含 finish 守卫 GWT + distill 机械触发 GWT +
     assert.match(spec, new RegExp(id), `spec 缺 lesson 断言 id: ${id}`);
   }
   assert.match(spec, /carry\.md/, 'spec 缺 carry.md 条文');
+});
+
+// --- mechanical-loop B6: initializer 五件套（feature_list / orig 快照 / init.sh / repo-notes / 00-master 只留意图） ---
+
+test('B6: SKILL initializer 五件套锚点 + validator 门（非 0 不得进 executor，auto 不跳）', () => {
+  for (const a of ['feature_list.json', 'feature_list.orig.json', 'init.sh', 'repo-notes.md']) {
+    assert.ok(SKILL.includes(a), `SKILL 缺 initializer 产物锚点: ${a}`);
+  }
+  assert.match(SKILL, /不在 00-master 含批次清单/, 'SKILL 缺「00-master 只留意图」条文');
+  assert.match(SKILL, /validator 非 0 不得进 executor/, 'SKILL 缺 validator 门条文（BLOCKER 级）');
+  assert.match(SKILL, /STOP，不降级 markdown|不降级 markdown/, 'SKILL 缺 auto 非 trivial 无 JSON → STOP 条文');
+  assert.match(SKILL, /≤300 行/, 'SKILL 缺粒度 ≤300 行上限');
+  assert.match(SKILL, /≤8 文件/, 'SKILL 缺粒度 ≤8 文件上限');
+  assert.match(SKILL, /重新快照/, 'SKILL 缺修订 / 加 sweep / entry 改动重快照 orig 条文（I8）');
+  assert.match(SKILL, /spec_path/, 'NN-spec 可选路径锚点（路径放 entry.spec_path）');
+  assert.match(SKILL, /whitelist\+spec_sync 必填|whitelist 与 spec_sync 必填/, 'SKILL 缺非 trivial entry 必填条文');
+  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.match(spec, /initializer 产物/, 'orchestration.spec 缺 initializer 产物节');
+  assert.match(spec, /feature_list\.orig\.json/, 'spec 缺 orig 快照 GWT');
+  assert.match(spec, /init\.sh/, 'spec 缺 init.sh GWT');
+  assert.match(spec, /repo-notes/, 'spec 缺 repo-notes GWT');
+});
+
+// --- mechanical-loop B7: SKILL 瘦身 ≤100 行 + 循环四动词 + executor 开工仪式 ---
+
+test('B7: SKILL.md 行数 ≤100（瘦身硬上限，test 读文件）', () => {
+  const lines = SKILL.replace(/\n$/, '').split('\n').length;
+  assert.ok(lines <= 100, `SKILL.md 行数 ${lines} > 100（B7 瘦身后须 ≤100）`);
+});
+
+test('B7: SKILL 循环四动词 + verify 新 gate 锚点 + recall 事件描述（B8 report 要读）+ guide 指针', () => {
+  assert.match(SKILL, /socai-batch\.mjs plan-next/, 'SKILL 缺 plan-next 动词');
+  assert.match(SKILL, /socai-batch\.mjs verify/, 'SKILL 缺 verify 动词');
+  assert.match(SKILL, /socai-batch\.mjs review-done/, 'SKILL 缺 review-done 动词');
+  assert.match(SKILL, /socai-batch\.mjs finish/, 'SKILL 缺 finish 动词');
+  assert.match(SKILL, /E2E_MISSING/, 'SKILL 缺 E2E_MISSING gate 锚点');
+  assert.match(SKILL, /TRAILER_MISSING/, 'SKILL 缺 TRAILER_MISSING gate 锚点');
+  assert.match(SKILL, /PASSES_NOT_FLIPPED/, 'SKILL 缺 PASSES_NOT_FLIPPED gate 锚点');
+  assert.match(SKILL, /--type recall/, 'SKILL 「留」清单显式含 recall 事件描述（B8 report 要读）');
+  assert.match(SKILL, /docs\/socai-guide\.md/, 'SKILL 缺瘦身细则指针（gate 清单 / attempts / batch_base / distill 闸 / isChoiceApp 命令移 guide）');
+});
+
+test('B7: executor.md 开工仪式 + init.sh 冒烟 + trailer + 翻 passes 锚点', () => {
+  const executor = readFileSync(EXECUTOR_PATH, 'utf8');
+  assert.match(executor, /开工仪式/, 'executor.md 缺开工仪式节');
+  assert.match(executor, /init\.sh/, 'executor.md 缺 init.sh 冒烟');
+  assert.match(executor, /repo-notes\.md/, 'executor.md 缺 repo-notes.md');
+  assert.match(executor, /BLOCKER env/, 'init.sh 非 0 → 停回报 BLOCKER env');
+  assert.match(executor, /E2E: pass/, 'executor.md 缺 E2E: pass trailer');
+  assert.match(executor, /E2E: n\/a/, 'executor.md 缺 E2E: n/a 兜底');
+  assert.match(executor, /Test-Cmd:/, 'executor.md 缺 Test-Cmd: trailer');
+  assert.match(executor, /只改 passes 与 commit/, 'executor.md 缺「只改 passes 与 commit」条文（I8）');
+  assert.match(executor, /≤5 行/, '开工复述 ≤5 行');
+  assert.match(executor, /≤6 行/, '返回摘要 ≤6 行');
+  assert.match(executor, /≤10 行/, 'repo-notes 追加 ≤10 行');
+  assert.match(executor, /150 行/, 'repo-notes >150 行压缩最旧');
+  assert.match(executor, /git log --oneline -10/, '开工仪式 git log 步');
+  assert.match(executor, /test-first|test-first/i, '保留 test-first 纪律');
+  assert.match(executor, /wip\(batch\):/, '保留 wip 规则');
+  assert.match(executor, /switch\/merge\/push|绝不 switch/, '保留不 switch/merge/push 纪律');
+});
+
+test('B7: orchestration.spec 循环四动词节 + executor 收工 GWT（init.sh 停 / trailer / repo-notes 追加 / I12 补）', () => {
+  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.match(spec, /四动词/, 'spec 缺循环四动词节');
+  assert.match(spec, /E2E_MISSING/, 'spec 缺 E2E_MISSING');
+  assert.match(spec, /TRAILER_MISSING/, 'spec 缺 TRAILER_MISSING');
+  assert.match(spec, /PASSES_NOT_FLIPPED/, 'spec 缺 PASSES_NOT_FLIPPED');
+  assert.match(spec, /init\.sh/, 'spec 缺开工仪式 init.sh GWT');
+  assert.match(spec, /repo-notes/, 'spec 缺 repo-notes 追加纪律');
+  assert.match(spec, /Test-Cmd:/, 'spec 缺翻 passes 必带 trailer GWT');
+  assert.match(spec, /spawn_prompt|feature-<id>\.prompt\.md/, 'spec 缺 plan-next spawn prompt GWT');
+});
+
+test('B7: ma-v3 spec 执行层改「commit + 翻 passes」；持久层改 00-master（意图）+ feature_list（执行单元）', () => {
+  const spec = readFileSync(MAV3_SPEC_PATH, 'utf8');
+  assert.ok(!spec.includes('commit 到 socai/<slug> 分支 + 更新 .socai/<slug>/progress'), 'ma-v3 spec 仍含旧句「commit + 更新 progress」');
+  assert.match(spec, /翻 feature_list|翻 passes/, 'ma-v3 spec 执行层缺「commit + 翻 passes」');
+  assert.match(spec, /feature_list\.json/, 'ma-v3 spec 持久层缺 feature_list.json（执行单元）');
+  assert.match(spec, /00-master/, 'ma-v3 spec 持久层缺 00-master（意图）');
 });

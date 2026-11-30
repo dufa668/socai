@@ -9,14 +9,24 @@
  * 用法：
  *   node socai-batch.mjs plan-next --slug S [--cwd P]
  *     读 `.socai/S/feature_list.json`（B1 validator，initial:false）选第一条 passes:false 且
- *     depends_on 全 passes:true 的 entry；无 JSON 而 progress.md 有批次表 → Markdown 退路（债 #1）。
- *     只读，不写任何文件（prompt 文件是 B7 的事）。stdout 单行 JSON：
- *       {next:"<id>", source:"json"|"markdown", feature:{…}, remaining:N} / {next:"none", remaining:N}
+ *     depends_on 全 passes:true 的 entry；无 JSON 而 progress.md 有批次表 → Markdown 退路（债 #1，只读）。
+ *     B7 起有唯一写行为：json 命中时写 `.socai/S/feature-<id>.prompt.md`（首行 `risk:` / 次行 `tags:`，
+ *     外部模式 extractRiskField 只认 ^risk: 行），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 +
+ *     `<gate-summary>` 占位 + paradigm_review（bug-memory 范式命中时）——spawn 直接引用，编排者不再拼 prompt。
+ *     **仍不 spawn 任何 agent**。stdout 单行 JSON：
+ *       {next:"<id>", source:"json", feature:{…}, remaining:N, spawn_prompt_path, paradigm_review?}
+ *       / {next:"none", remaining:N} / {next:"<id>", source:"markdown", …}（退路不写 prompt）
  *
  *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
  *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
  *     前置即 gate：tree_clean / wip_head（WIP、脏树不是 exit 2 死路，是 gate:<name> → fixer 吃封顶 3）。
  *     tamper 先于一切 eval（I8：对比 feature_list.orig.json，除 passes|commit 外字段）。
+ *     B7 追加（gate 序列之后，fail-fast 不遮真因）：entry 存在时扫 `git log $base..HEAD --format=%B`
+ *     非 plans/.socai/ 治理 commit 的 body——缺 `Test-Cmd:` trailer → fail `TRAILER_MISSING`；
+ *     entry.e2e_cmd 存在而缺 `E2E: pass` → fail `E2E_MISSING`（查 range 不查 -1，编排者治理 commit
+ *     在后即假红，review #16②）；entry.passes 仍 false → fail `PASSES_NOT_FLIPPED`。
+ *     entry.artifact 存在 → 产物 html 跑 isChoiceApp（lint-smoke.mjs，只记信号不 fail）：
+ *     选择类 UI → `risk.paradigm="choice"`，非选择类 → `"n/a"`（review #16③：plan-next 时产物还不存在）。
  *     从 entry 合成临时 spec `.socai/S/.verify/<id>.spec.md` 喂 lt-execute gate（I2：只调用不改 gate）。
  *     gate 目录解析：`$SOCAI_HOME/gates/` 优先；用仓内副本前 grep LT_DIFF_BASE（旧 vendored gate 对
  *     已 commit diff 假绿，lesson socai-whitelist-committed-diff），否则记 gate_skipped:<name> 跳过。
@@ -53,7 +63,7 @@ import {
   appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 
@@ -165,6 +175,76 @@ export function parseBatchTable(text) {
   return rows;
 }
 
+/**
+ * bug-memory.md 范式强检（机械信号，B7）：`## 范式保底检索` 段存在且含实质命中行
+ * （非标题、非「（…无命中）」「（…跳过）」占位）→ true。文件缺失 / 无该段 → false。
+ */
+export function paradigmHit(bugMemPath) {
+  let text;
+  try {
+    text = readFileSync(bugMemPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const idx = text.lastIndexOf('## 范式保底检索');
+  if (idx < 0) return false;
+  return text.slice(idx).split('\n').slice(1).some((line) => {
+    const t = line.trim();
+    if (!t || t.startsWith('##')) return false;
+    return !/（[^）]*无命中[^）]*）/.test(t) && !/（[^）]*跳过[^）]*）/.test(t);
+  });
+}
+
+/**
+ * spawn prompt（B7）：编排者 spawn executor 时直接引用的文件内容。
+ * **首行 `risk: high|low`、次行 `tags: …`**——外部模式 socai-backends.mjs 的 extractRiskField
+ * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
+ * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + `<gate-summary>` 占位。
+ */
+export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = {}) {
+  const e = entry || {};
+  const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
+  const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
+  const lines = [
+    `risk: ${e.risk || 'low'}`,
+    `tags: ${tags}`,
+    '',
+    `# feature ${e.id} — ${e.title || ''}`,
+    '',
+    '## entry 全文（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
+    ...(Array.isArray(e.steps) && e.steps.length
+      ? ['- steps:'].concat(e.steps.map((s) => `  - ${s}`))
+      : ['- steps:（无）']),
+    `- test_cmd: \`${testCmd}\``,
+    ...(e.e2e_cmd ? [`- e2e_cmd: \`${e.e2e_cmd}\``] : ['- e2e_cmd: （无 → commit trailer 记 `E2E: n/a`）']),
+    ...(Array.isArray(e.paths) && e.paths.length ? [`- paths: ${e.paths.join(', ')}`] : []),
+    ...(Array.isArray(e.whitelist) && e.whitelist.length ? [`- whitelist: ${e.whitelist.join(', ')}`] : []),
+    ...(e.spec_sync ? [`- spec_sync: ${JSON.stringify(e.spec_sync)}`] : []),
+    ...(e.contract ? [`- contract: ${e.contract}`] : []),
+    ...(e.artifact ? [`- artifact: ${e.artifact}`] : []),
+    ...(e.spec_path ? [`- spec_path: ${e.spec_path}`] : []),
+    ...(paradigmReview ? ['- paradigm_review: true（bug-memory.md 范式保底检索命中 → 开工必读其教训段，防控件范式类复发）'] : []),
+    '',
+    '## 环境输入（开工仪式见 .claude/agents/socai-executor.md）',
+    `- 仓目录: ${cwd}`,
+    `- 分支: socai/${slug}`,
+    `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
+    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
+    '',
+    '## 验收命令（commit 前真跑，全绿才许 commit）',
+    `- test_cmd: \`${testCmd}\`（commit trailer \`Test-Cmd: ${testCmd}\`）`,
+    ...(e.e2e_cmd
+      ? [`- e2e_cmd: \`${e.e2e_cmd}\`（commit trailer \`E2E: pass ${e.e2e_cmd}\`）`]
+      : ['- e2e_cmd: 无（commit trailer 记 `E2E: n/a`）']),
+    '',
+    '<gate-summary>',
+    '（占位：编排者 verify 后按需补——哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule）',
+    '</gate-summary>',
+    '',
+  ];
+  return lines.join('\n');
+}
+
 function runPlanNext(opts, { env, out, err }) {
   if (!opts.slug) {
     err.write(`${USAGE}\nplan-next: 缺 --slug\n`);
@@ -195,7 +275,24 @@ function runPlanNext(opts, { env, out, err }) {
       writeJson(out, { next: 'none', source: 'json', remaining });
       return 0;
     }
-    writeJson(out, { next: next.id, source: 'json', feature: next, remaining });
+    // B7 唯一写行为：spawn prompt 落盘（markdown 退路不写——没有 entry 全文可给）
+    const paradigmReview = paradigmHit(path.join(dir, 'bug-memory.md'));
+    const promptPath = path.join(dir, `feature-${next.id}.prompt.md`);
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(promptPath, buildSpawnPrompt(opts.slug, next, { cwd, paradigmReview }));
+    } catch (e) {
+      err.write(`plan-next: spawn prompt 写入失败 ${promptPath}: ${e.message}\n`);
+      return 1;
+    }
+    writeJson(out, {
+      next: next.id,
+      source: 'json',
+      feature: next,
+      remaining,
+      spawn_prompt_path: promptPath,
+      ...(paradigmReview ? { paradigm_review: true } : {}),
+    });
     return 0;
   }
 
@@ -725,6 +822,7 @@ export async function runVerify(opts, { env, out, err }) {
   const warnings = [];
   let fail = null; // 首个失败 gate 的 name（fail-fast）
   let tamper = 'skipped_no_orig';
+  let commits = null; // base..HEAD（sha/subject/governance；B7 trailer 扫描复用）
 
   const record = (g) => gates.push(g);
   const failGate = (name, exit, tail) => {
@@ -742,7 +840,7 @@ export async function runVerify(opts, { env, out, err }) {
   if (dirty.length > 0) fail = 'tree_clean';
 
   if (!fail) {
-    const commits = commitsSince(cwd, opts.base);
+    commits = commitsSince(cwd, opts.base);
     if (commits === null) {
       err.write(`verify: git log ${opts.base}..HEAD 失败（base 无效？）\n`);
       return 2;
@@ -932,6 +1030,61 @@ export async function runVerify(opts, { env, out, err }) {
       } // exit 1 = 低风险
     }
     if (!fail && lines > 300) risk.high = true;
+  }
+
+  // --- e2e trailer / passes 翻转（B7，executor 收工三件套的机械面）---
+  // 扫 `git log $base..HEAD --format=%B` 非 plans/.socai/ 治理 commit 的 body——查 range 不查 -1
+  // （编排者治理 commit 在后即假红，review #16②）。排在 gate 序列 / is-high-risk 之后：fail-fast
+  // 不遮真因（test_gate 红时 executor 还没到翻 passes 那步）。
+  if (!fail && entry) {
+    const featureShas = (commits || []).filter((c) => !c.governance).map((c) => c.sha);
+    const blob = featureShas
+      .map((sha) => (git(['log', '-1', '--format=%B', sha], cwd).stdout || ''))
+      .join('\n');
+    const scope = `${opts.base.slice(0, 8)}..HEAD 非 governance commit ×${featureShas.length}`;
+    if (!/^Test-Cmd:/m.test(blob)) {
+      failGate('TRAILER_MISSING', 1, [
+        `范围 ${scope} 的 commit body 无 \`Test-Cmd:\` trailer（executor 翻 passes 必带，I8/I12）`,
+      ]);
+    }
+    if (entry.e2e_cmd && !/^E2E: pass\b/m.test(blob)) {
+      failGate('E2E_MISSING', 1, [
+        `范围 ${scope} 无 \`E2E: pass\` trailer（entry.e2e_cmd=${entry.e2e_cmd}；无 e2e 时应记 \`E2E: n/a\`）`,
+      ]);
+    }
+    if (entry.passes !== true) {
+      failGate('PASSES_NOT_FLIPPED', 1, [
+        'entry.passes 仍 false（executor 收工须改 passes:true + commit:<sha>，只许这两个字段，I8）',
+      ]);
+    }
+  }
+
+  // --- 范式观测（B7，review #16③）：entry.artifact 产物 html 跑 isChoiceApp——只记信号不 fail ---
+  if (!fail && entry && entry.artifact) {
+    const artifactPath = path.isAbsolute(entry.artifact) ? entry.artifact : path.join(cwd, entry.artifact);
+    let html = null;
+    try {
+      html = readFileSync(artifactPath, 'utf8');
+    } catch {
+      warnings.push(`paradigm: artifact 不可读 ${entry.artifact}`);
+      err.write(`⚠️ paradigm: artifact 文件不可读 ${artifactPath}（不 fail）\n`);
+    }
+    if (html !== null) {
+      const lintMjs = resolveRuntime('lint-smoke.mjs', cwd, env);
+      if (!lintMjs) {
+        warnings.push('paradigm: lint-smoke.mjs 不可用');
+        err.write('⚠️ paradigm: lint-smoke.mjs 不可用，范式观测跳过（不 fail）\n');
+      } else {
+        try {
+          // 同 SKILL 0.1 用法：import isChoiceApp，只输出布尔，不把 HTML 内容带进任何对话
+          const { isChoiceApp } = await import(pathToFileURL(lintMjs).href);
+          risk.paradigm = isChoiceApp(html) ? 'choice' : 'n/a';
+        } catch (e) {
+          warnings.push(`paradigm: isChoiceApp 失败 ${e.message}`);
+          err.write(`⚠️ paradigm: isChoiceApp 失败（不 fail）: ${e.message}\n`);
+        }
+      }
+    }
   }
 
   // --- 决策 + 事件 ---

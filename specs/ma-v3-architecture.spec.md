@@ -29,9 +29,9 @@ And 任一批的代码细节不在主 context（grep 主 transcript 不含该批
 ```
 
 ```GWT
-Given executor subagent 完成一批
+Given executor subagent 完成一个 feature
 When 它返回前
-Then 它必须先 commit 到 socai/<slug> 分支 + 更新 .socai/<slug>/progress
+Then 它必须先 commit 到 socai/<slug> 分支（message 末尾 trailer `Test-Cmd: <test_cmd>` + `E2E: pass <cmd>`|`E2E: n/a`）+ 翻 feature_list.json 该 entry `passes:true, commit:<sha>`（只改这两个字段，I8）+ repo-notes.md 追加 ≤10 行
 Otherwise 状态丢失（subagent context 被丢弃）— 这是 spine 的强制项，不是建议
 ```
 
@@ -60,9 +60,10 @@ And progress.md 记 executor=dsh
 
 ### 持久层：spine（durable + resumable）
 
-中间产物路径：`.socai/<slug>/`（相对 cwd，`.gitignore` 不进 git）。两层 plan 结构（对齐 lt-plan）：
-- **总纲** `00-master.md` — 短 ~100-200 行：目标 + 批次清单 + 依赖；**不含每批详情**。
-- **子 plan** `NN-<topic>.spec.md` — 每批一份 ~100-300 行；**executor 只读本批 spec**。
+中间产物路径：`.socai/<slug>/`（相对 cwd，`.gitignore` 不进 git）。initializer 产物结构（mechanical-loop B6，对齐 Anthropic harness）：
+- **总纲** `00-master.md` — 只留意图（目标 / 拓扑 / Invariants / 非目标 / 根因）；**不在 00-master 含批次清单**。
+- **执行单元** `feature_list.json`（+ `feature_list.orig.json` 快照，I8）— 每条 entry 一个可独立验证行为（预期 diff ≤300 行 / ≤8 文件）；executor 只读本批 entry。
+- **可选 NN-spec** `NN-<topic>.spec.md` — 仅 risk:high 且 steps 写不下时写，路径放 entry.spec_path；executor 只读本批。
 
 ```GWT
 Given 任务跑到第 N 批时会话中断（context 满 / 进程死 / 人为关窗）
