@@ -1,0 +1,15 @@
+**/auth/**
+**/migrations/**
+**/*.sql
+**/security/**
+**/.github/workflows/**
+**/publish*
+**/release*
+**/*.pem
+**/.env*
+**/*auth*
+**/*login*
+**/*session*
+**/*token*
+**/*credential*
+**/contracts/**

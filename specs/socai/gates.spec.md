@@ -70,7 +70,9 @@ And token 不在白名单（如 exempt=bogus）→ 拒（exit 1）
 And 字段混在正文里（非独占行）→ 拒（exit 1）
 ```
 
-## is-high-risk 词边界（is-high-risk.sh）
+## is-high-risk 词边界 + 路径规则 + `--explain`（is-high-risk.sh）
+
+> 机械校验：`node --test test-fixtures/is-high-risk.test.mjs`。
 
 ```GWT
 Given diff 仅新增 `status=PASSED` / `assertPassed` / `passed:`（含子串 sse）
@@ -83,6 +85,42 @@ Given diff 含真 SSE（EventSource / text/event-stream / 独立词 sse）
 When is-high-risk.sh 校验
 Then exit 0（高风险）
 And 含符号的模式（tauri::）保持子串匹配，不加词边界
+```
+
+```GWT
+Given diff 只改 src/auth/login.ts（内容不含任何关键词）
+When is-high-risk.sh 校验
+Then exit 0（高风险），stdout 首行 `rule=path:**/auth/** file=src/auth/login.ts`
+And 路径规则先于关键词：先对 `git diff --name-only` 逐文件匹配 high-risk-paths.txt（project-local 覆盖优先），命中即返回
+```
+
+```GWT
+Given diff 改 src/lib/util.ts 且内容含独立词 token（该文件不在任何路径规则）
+When is-high-risk.sh 校验
+Then exit 1（泛词 stream/token/contract 已从基线删；cookie|session 保留在关键词里）
+And 删掉的泛词由文件名 glob 兜底：diff 新增 src/contracts/api.ts（内容无关键词）→ exit 0 `rule=path:**/contracts/**`
+```
+
+```GWT
+Given diff 新增 .env.example
+When is-high-risk.sh 校验
+Then exit 0，stdout `rule=path:**/.env* file=.env.example`
+And glob→ERE 转换：`**/x/**`→`(^|/)x/`；`**/*.ext`→`(^|/)[^/]*\.ext$`；`**/name*`→`(^|/)name[^/]*$`（段内 `*`→`[^/]*`）；无 `**` 按字面全路径
+```
+
+```GWT
+Given 一批 diff 命中（路径规则或关键词）
+When is-high-risk.sh 输出
+Then stdout 首行必为 `rule=path:<glob> file=<f>` 或 `rule=kw:<word>`（供 report 记命中率）
+And 多个关键词同中时 rule= 报最长（最具体）者，同长取关键词文件序在前
+And `--explain` 被接受且无行为差异（rule= 行默认就打）
+```
+
+```GWT
+Given 调用缺参 / 只给一个参数 / cwd 非 git 仓库
+When is-high-risk.sh 校验
+Then exit 2（用法 / infra 错，B3 不把 2 当低风险）
+And 同 ref 空 diff → 仍 exit 1 + stderr（低风险语义不变）
 ```
 
 ## check-artifact.sh（acceptance.artifact app-size 收尾测量，B05）
