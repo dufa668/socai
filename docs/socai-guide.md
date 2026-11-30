@@ -56,6 +56,8 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 跑 10 批，编排者上下文还是扁平的——每批只吸收 socai-executor 的 ~6 行摘要 + gate 的命令输出，不背源码、不背测试全文。
 
+跑完收口后 `node socai-batch.mjs report --last 1` 从执行日志实算 9 指标出表（总时长 / review / fixer / 人工介入，jsonl 只读，`--json` 出单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏。
+
 **Executor 模式（三选一）**：
 - **原生**：未配 `roles.executor` → 宿主会话模型 spawn `socai-executor`。
 - **Cursor 宿主（cursor-host）**：`backend:"cursor"` **且** 编排者在 Cursor IDE 里 → Task spawn `socai-executor` + 显式 `model`（来自 config，未配用会话默认）。**不**跑 `socai-call exec` / `cursor-agent`（避开 CLI ~20–30s 冷启动）。

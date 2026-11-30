@@ -56,6 +56,21 @@
  *     进 run_finish 的 lesson_assertions（违规必须出现、不阻塞）。最终调 run-log.sh finish --json
  *     必带 {reason, distill, carry_open, attempts_total, features_total, features_passed, unreviewed}。
  *
+ *   node socai-batch.mjs report [--run <id> | --all | --last N] [--json]
+ *     eval 度量（B8）：读 $SOCAI_LOG_ROOT/runs/*.jsonl 算 9 指标出表，对照 docs/socai-eval-baseline.md。
+ *     **jsonl 只读**；schema:1 旧事件内存归一后参与计算（scripts_check→result、fixer attempt/round→attempts、
+ *     缺 feature 用 batch:N、concerns_topics→topics、run-3 多键 gate test_gate/hack_count/commit_msg 各自 pass、
+ *     spawn 用 role:reviewer|executor）——输出 `schema:"1→2"`。指标：total_min（run_start→run_finish，
+ *     >2h 事件 gap 拆 gap_min 不计工时；无 run_finish 或 aborted → unfinished:true）、exec_min（executor spawn
+ *     → 下一条 gate/review；run 无 spawn 事件回退 batch_start→下一条 gate/review，标 exec_fallback）、
+ *     review_min/rounds（gate/fixer/reviewer-spawn → 连续 review 类事件含 review 类 infra，止于最后一条；
+ *     verdict unavailable 单列不计轮）、fixer_min/rounds（fixer → 下一条 gate）、human_stops（run_finish
+ *     blocked|aborted=1、done=0、无 run_finish=1，附 stop_reason）、final_gate_green（组=feature 缺省 batch，
+ *     组内红 gate 其后同组无 pass → false，I4 口径泛化）、distill（run_finish.distill 归一）、recall（status,hits）、
+ *     review_trigger_rate（review_required:true 的 gate / 全部 gate）。输出：人读表 → stderr（恒）；
+ *     --json → stdout 单行 {runs:[…], count}；同时覆盖写 $SOCAI_LOG_ROOT/REPORT.md。默认 --all；
+ *     --run 匹配 run_id 全等或唯一前缀。
+ *
  * 退出码：0 = 跑完（决策在 stdout JSON），2 = 用法错（不记事件），1 = 内部错误 / 前置拒绝。
  */
 import { spawnSync } from 'node:child_process';
@@ -77,6 +92,7 @@ const USAGE = [
   '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
   '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
   '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
+  '      node socai-batch.mjs report [--run <id> | --all | --last N] [--json]',
 ].join('\n');
 
 const TAIL_MAX = 20;
@@ -114,14 +130,17 @@ const FLAG_KEYS = new Set([
   'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
+  'run', 'all', 'last', // report (B8)
 ]);
 const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
 
 /**
- * `--key value` 成对解析；布尔 flag（--accept-unreviewed）不带值；`--key=value` 等号形式
- * （如 --distill=prepare）也认。未知 flag / 缺值 → 抛用法错。
+ * `--key value` 成对解析；布尔 flag（--accept-unreviewed；report 的 --json/--all 经 extraBool 注入，
+ * 不与 finish 取值的 --json 冲突）不带值；`--key=value` 等号形式（如 --distill=prepare）也认。
+ * 未知 flag / 缺值 → 抛用法错。
  */
-export function parseFlags(rest) {
+export function parseFlags(rest, extraBool = []) {
+  const boolFlags = extraBool.length > 0 ? new Set([...BOOL_FLAGS, ...extraBool]) : BOOL_FLAGS;
   const opts = {};
   for (let i = 0; i < rest.length; i += 1) {
     const raw = rest[i];
@@ -134,7 +153,7 @@ export function parseFlags(rest) {
       key = key.slice(0, eq);
     }
     if (!FLAG_KEYS.has(key)) throw new Error(`未知或缺值参数: ${raw}`);
-    if (BOOL_FLAGS.has(key)) {
+    if (boolFlags.has(key)) {
       opts[key] = true;
       continue;
     }
@@ -1554,6 +1573,331 @@ export function runFinish(opts, { env, out, err }) {
   return 0;
 }
 
+// ---------- report：9 指标从 jsonl 出表（B8，eval 基线对照；jsonl 只读） ----------
+
+const GAP_SPLIT_MIN = 120; // 事件 gap > 2h → 拆 gap_min 不计工时（run 2 的三天中断不算工作时长）
+const REVIEW_INFRA_RE = /review/i; // infra where 命中 → review 类 infra（diff-review / final_diff_review）
+const RUN3_GATE_KEYS = ['test_gate', 'hack_count', 'commit_msg']; // run-3 形状 gate 的布尔键；spec_sync 是自由文本
+
+/**
+ * schema:1→2 内存归一（**不改写 jsonl**，只归一参与计算的副本）：
+ * scripts_check→result、fixer attempt/round→attempts（review 的 round 是审轮不是 attempts，不动）、
+ * 缺 feature 用 `batch:N`、concerns_topics→topics。schema:2 事件原样透传。
+ */
+export function normalizeReportEvents(events) {
+  return events.map((e) => {
+    const n = { ...e };
+    if (n.result === undefined && n.scripts_check !== undefined) n.result = n.scripts_check;
+    if (n.type === 'fixer' && n.attempts === undefined) {
+      const a = n.attempt !== undefined ? n.attempt : n.round;
+      if (a !== undefined) n.attempts = a;
+    }
+    if (n.feature === undefined && n.batch !== undefined) n.feature = `batch:${n.batch}`;
+    if (n.topics === undefined && n.concerns_topics !== undefined) n.topics = n.concerns_topics;
+    return n;
+  });
+}
+
+/** gate 三态（report）：'pass'|'red'|'neutral'。优先级 exit → result(scripts_check 已归一) → run-3 多键；判不了 → neutral（skipped/N/A 不红也不绿）。 */
+export function gateState(e) {
+  if (Number.isFinite(e.exit)) return e.exit === 0 ? 'pass' : 'red';
+  if (typeof e.result === 'string') {
+    if (e.result === 'pass') return 'pass';
+    if (/^fail/i.test(e.result.trim())) return 'red';
+    return 'neutral';
+  }
+  const keys = RUN3_GATE_KEYS.filter((k) => e[k] !== undefined);
+  if (keys.length === 0) return 'neutral';
+  const redish = (v) => typeof v === 'string' && /^fail/i.test(v.trim());
+  if (keys.some((k) => redish(e[k])) || redish(e.spec_sync)) return 'red';
+  return keys.every((k) => e[k] === 'pass') ? 'pass' : 'neutral';
+}
+
+/**
+ * final_gate_green（I4 口径泛化到 schema:1）：组 = feature（归一后 schema:1 为 batch:N），组内红 gate
+ * 其后同组无 pass → false（unresolvedRedGates 同款）；无 gate 事件 → null（n/a）。
+ */
+export function finalGateGreen(events) {
+  const gates = events.filter((e) => e.type === 'gate');
+  if (gates.length === 0) return null;
+  const groups = new Map();
+  for (const g of gates) {
+    const k = g.feature !== undefined ? g.feature : '_';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(g);
+  }
+  for (const gs of groups.values()) {
+    const unresolved = gs.some((g, i) => gateState(g) === 'red'
+      && !gs.slice(i + 1).some((x) => gateState(x) === 'pass'));
+    if (unresolved) return false;
+  }
+  return true;
+}
+
+/** spawn 角色：role:reviewer|executor（run-3 形状）；无 role 的 schema:1 spawn（executor:socai-call）→ 执行者。 */
+function spawnRole(e) {
+  if (e.role === 'reviewer' || e.role === 'executor') return e.role;
+  if (typeof e.role === 'string' && REVIEW_INFRA_RE.test(e.role)) return 'reviewer';
+  return 'executor';
+}
+
+function distillLabel(finish) {
+  const d = finish ? finish.distill : undefined;
+  if (typeof d !== 'string' || d === '') return 'missing';
+  if (/^ingested:\d+/.test(d)) return d;
+  if (d === 'skipped_clean' || d === 'skipped' || d === 'required') return d;
+  const m = /^ingest_failed[:\s]*(.*)$/.exec(d);
+  return `failed:${m ? (m[1] || 'unknown') : d}`;
+}
+
+/** 单条 run 的 9 指标（rawEvents 为该 run jsonl 的原始事件数组，坏行已在读入时剔除）。 */
+export function computeRunMetrics(rawEvents) {
+  const events = normalizeReportEvents(rawEvents);
+  events.forEach((e, i) => { e.__i = i; });
+  const ts = (e) => Date.parse(e.ts);
+  const start = events.find((e) => e.type === 'run_start');
+  const finishes = events.filter((e) => e.type === 'run_finish');
+  const finish = finishes.length > 0 ? finishes[finishes.length - 1] : null; // 重复 run_finish 取最后一条
+
+  // total / gap：相邻事件间隔 >2h 拆出（中断不计工时）
+  let totalMs = 0;
+  let gapMs = 0;
+  for (let i = 1; i < events.length; i += 1) {
+    const d = ts(events[i]) - ts(events[i - 1]);
+    if (!Number.isFinite(d) || d <= 0) continue;
+    if (d > GAP_SPLIT_MIN * 60000) gapMs += d;
+    else totalMs += d;
+  }
+
+  // exec：executor spawn → 下一条 gate/review；run 无 spawn 事件 → batch_start → 下一条 gate/review（口径降级，标 exec_fallback）
+  const spawns = events.filter((e) => e.type === 'spawn');
+  let execMs = 0;
+  const nextGateOrReview = (from) => events.find((x) => x.__i > from.__i && (x.type === 'gate' || x.type === 'review'));
+  if (spawns.length > 0) {
+    for (const s of spawns) {
+      if (spawnRole(s) !== 'executor') continue; // reviewer spawn 的窗口归 review
+      const nx = nextGateOrReview(s);
+      if (nx) execMs += ts(nx) - ts(s);
+    }
+  } else {
+    for (const b of events) {
+      if (b.type !== 'batch_start') continue;
+      const nx = nextGateOrReview(b);
+      if (nx) execMs += ts(nx) - ts(b);
+    }
+  }
+
+  // review 轮数 / unavailable 单列
+  let reviewRounds = 0;
+  let reviewUnavailable = 0;
+  const topicSet = new Set();
+  for (const r of events) {
+    if (r.type !== 'review') continue;
+    for (const t of Array.isArray(r.topics) ? r.topics : []) topicSet.add(String(t));
+    if (r.verdict === undefined || r.verdict === 'started') continue;
+    if (r.verdict === 'unavailable') { reviewUnavailable += 1; continue; }
+    reviewRounds += 1;
+  }
+
+  // review 时长：gate/fixer/reviewer-spawn → 连续 review 类事件（review + review 类 infra），止于最后一条
+  // review 类事件——infra-only 的 review 阶段（reviewer 空输出无 verdict，run 1 的 47.7min）也必须计入
+  const isReviewish = (e) => e.type === 'review' || (e.type === 'infra' && REVIEW_INFRA_RE.test(String(e.where || '')));
+  let reviewMs = 0;
+  for (let i = 0; i < events.length; i += 1) {
+    const e = events[i];
+    const trigger = e.type === 'gate' || e.type === 'fixer' || (e.type === 'spawn' && spawnRole(e) === 'reviewer');
+    if (!trigger) continue;
+    let last = null;
+    for (let j = i + 1; j < events.length && isReviewish(events[j]); j += 1) last = events[j];
+    if (last) reviewMs += ts(last) - ts(e);
+  }
+
+  // fixer：fixer → 下一条 gate（无后续 gate = 未收敛，不计时长）
+  let fixerMs = 0;
+  let fixerRounds = 0;
+  for (const e of events) {
+    if (e.type !== 'fixer') continue;
+    fixerRounds += 1;
+    const nextGate = events.find((x) => x.__i > e.__i && x.type === 'gate');
+    if (nextGate) fixerMs += ts(nextGate) - ts(e);
+  }
+
+  const gates = events.filter((e) => e.type === 'gate');
+  const status = finish ? finish.status : null;
+  const r1 = (ms) => Math.round((ms / 60000) * 10) / 10;
+  const declared = start ? start.schema : undefined;
+  const hasSchema2 = rawEvents.some((e) => e.origin !== undefined || (e.type !== 'run_start' && e.feature !== undefined));
+  return {
+    run_id: start ? start.run_id : (events[0] ? events[0].run_id : null),
+    slug: start ? start.slug : null,
+    repo: start && start.target_repo ? path.basename(String(start.target_repo)) : null,
+    schema: declared === 2 || (declared === undefined && hasSchema2) ? '2' : (hasSchema2 ? '1+2' : '1→2'),
+    events: events.length,
+    unfinished: !finish || status === 'aborted',
+    total_min: r1(totalMs),
+    gap_min: r1(gapMs),
+    exec_min: r1(execMs),
+    exec_fallback: spawns.length === 0,
+    review_min: r1(reviewMs),
+    review_rounds: reviewRounds,
+    review_unavailable: reviewUnavailable,
+    fixer_min: r1(fixerMs),
+    fixer_rounds: fixerRounds,
+    human_stops: finish ? (status === 'blocked' || status === 'aborted' ? 1 : 0) : 1,
+    stop_status: status,
+    stop_reason: finish ? (finish.reason ?? null) : 'missing run_finish',
+    final_gate_green: finalGateGreen(events),
+    distill: distillLabel(finish),
+    recall: (() => {
+      const rc = events.find((e) => e.type === 'recall');
+      return rc ? `${rc.status ?? 'unknown'},${rc.hits ?? 0}` : 'missing';
+    })(),
+    review_trigger_rate: gates.length > 0
+      ? `${gates.filter((g) => g.review_required === true).length}/${gates.length}`
+      : 'n/a',
+    weak_topics: [...topicSet].slice(0, 8),
+  };
+}
+
+const COLS = [
+  ['run_id', 44], ['schema', 5], ['total', 7], ['gap', 7], ['exec', 7],
+  ['review', 7], ['轮/un', 6], ['fixer', 7], ['轮', 3], ['stop', 4], ['gate', 4], ['trig', 5],
+];
+
+function fmtMin(v) { return Number.isFinite(v) ? v.toFixed(1) : String(v); }
+
+function gateMark(v) { return v === true ? '✓' : v === false ? '✗' : 'n/a'; }
+
+function reportRows(runs) {
+  return runs.map((r) => [
+    String(r.run_id ?? '(unknown)').slice(0, 44),
+    r.schema,
+    fmtMin(r.total_min),
+    fmtMin(r.gap_min),
+    fmtMin(r.exec_min),
+    fmtMin(r.review_min),
+    `${r.review_rounds}/${r.review_unavailable}`,
+    fmtMin(r.fixer_min),
+    String(r.fixer_rounds),
+    String(r.human_stops),
+    gateMark(r.final_gate_green),
+    r.review_trigger_rate,
+  ]);
+}
+
+function reportTableLines(runs) {
+  const header = COLS.map(([h, w]) => h.padEnd(w)).join('  ');
+  const lines = reportRows(runs).map((row) => row.map((c, i) => String(c).padEnd(COLS[i][1])).join('  ').replace(/\s+$/, ''));
+  return [`    ${header}`, ...lines.map((l) => `    ${l}`)];
+}
+
+function reportMarkdown(runs, meta) {
+  const cols = ['run_id', 'schema', 'repo', 'unfinished', 'total_min', 'gap_min', 'exec_min', 'exec_fallback',
+    'review_min', 'review_rounds', 'review_unavailable', 'fixer_min', 'fixer_rounds', 'human_stops',
+    'stop_status', 'final_gate_green', 'distill', 'recall', 'review_trigger_rate'];
+  const md = [
+    '# socai eval report',
+    '',
+    `- 生成: ${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}（\`node socai-batch.mjs report${meta.howArg}\`）`,
+    `- 日志根: \`${meta.root}\`（jsonl 只读；本文件覆盖写）`,
+    `- run 数: ${runs.length}（候选 ${meta.files} 个 jsonl）`,
+    '',
+    `| ${cols.join(' | ')} | weak_topics(≤8) |`,
+    `|${cols.map(() => '---').join('|')}|---|`,
+    ...runs.map((r) => `| ${cols.map((c) => (c === 'final_gate_green' ? gateMark(r[c]) : String(r[c] ?? ''))).join(' | ')} | ${(r.weak_topics || []).join(',')} |`),
+    '',
+    '## 口径（08 spec 修订版公式，schema:1→2 归一后计算）',
+    '',
+    '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
+    '- exec_min：Σ（executor spawn → 下一条 gate/review）；**run 无 spawn 事件 → 回退 batch_start → 下一条 gate/review**（`exec_fallback:true`，schema:1 旧 run 因此低估）；reviewer spawn 的窗口归 review',
+    '- review_min：Σ（gate/fixer/reviewer-spawn → 连续 review 类事件，**含 review 类 infra**（infra where 命中 review），止于最后一条 review 类事件）；review_rounds = 有 verdict 的 review 事件（`started`/`unavailable` 不计）；`review_unavailable` 单列',
+    '- fixer_min：Σ（fixer → 下一条 gate；无后续 gate = 未收敛不计）；fixer_rounds = fixer 事件数',
+    '- human_stops：run_finish `blocked|aborted`=1、`done`=0、无 run_finish=1；stop_reason 见下',
+    '- final_gate_green：组 = feature（schema:1 归一为 batch:N），组内红 gate 其后同组无 pass → false（I4 口径泛化）；gate 三态：exit → result(scripts_check) → run-3 多键（test_gate/hack_count/commit_msg 全 pass 才绿；spec_sync 仅 fail 记红；skipped/N/A 中性）',
+    '- distill：run_finish.distill 归一（ingested:N | skipped_clean | failed:<r> | missing）；recall：开工 recall 事件 `status,hits`',
+    '- review_trigger_rate：`review_required:true` 的 gate 事件 / 全部 gate 事件',
+    '',
+    '## 停止原因',
+    '',
+    ...(runs.filter((r) => r.stop_reason).map((r) => `- \`${r.run_id}\`（${r.stop_status ?? 'no-finish'}）：${r.stop_reason}`)),
+    '',
+  ];
+  return md.join('\n');
+}
+
+/** report 主流程：选 run → 逐条算 → 人读表 stderr + REPORT.md 覆盖写 +（--json）stdout 单行。 */
+export function runReport(opts, { env, out, err }) {
+  const root = logRoot(env);
+  const runsDir = path.join(root, 'runs');
+  const files = existsSync(runsDir)
+    ? readdirSync(runsDir).filter((f) => f.endsWith('.jsonl')).sort()
+    : [];
+  const how = [
+    opts.run !== undefined ? 'run' : null,
+    opts.all === true ? 'all' : null,
+    opts.last !== undefined ? 'last' : null,
+  ].filter(Boolean);
+  if (how.length > 1) {
+    err.write(`${USAGE}\nreport: --run / --all / --last 只能给一个\n`);
+    return 2;
+  }
+  let selected = files; // 默认 --all
+  if (opts.run !== undefined) {
+    selected = files.filter((f) => f.replace(/\.jsonl$/, '') === opts.run || f.startsWith(opts.run));
+    if (selected.length === 0) {
+      err.write(`report: 无匹配 --run ${opts.run}（${runsDir} 共 ${files.length} 个 jsonl）\n`);
+      return 2;
+    }
+    if (selected.length > 1) {
+      err.write(`report: --run ${opts.run} 前缀歧义，命中 ${selected.length} 条，请给全 run_id\n`);
+      return 2;
+    }
+  } else if (opts.last !== undefined) {
+    const n = Number(opts.last);
+    if (!Number.isInteger(n) || n <= 0) {
+      err.write(`${USAGE}\nreport: --last 须为正整数\n`);
+      return 2;
+    }
+    selected = files.slice(-n);
+  }
+
+  const runs = [];
+  for (const f of selected) {
+    let evs;
+    try {
+      evs = readFileSync(path.join(runsDir, f), 'utf8')
+        .split('\n')
+        .filter((l) => l.trim())
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(Boolean);
+    } catch (e) {
+      err.write(`⚠️ report: 读 ${f} 失败，跳过: ${e.message}\n`);
+      continue;
+    }
+    if (evs.length === 0) {
+      err.write(`⚠️ report: ${f} 无可解析事件，跳过\n`);
+      continue;
+    }
+    runs.push(computeRunMetrics(evs));
+  }
+
+  const howArg = opts.run !== undefined ? ` --run ${opts.run}` : (opts.last !== undefined ? ` --last ${opts.last}` : ' --all');
+  err.write(`socai report — ${runs.length}/${files.length} run（jsonl 只读；*未完见 unfinished；口径详见 REPORT.md）\n`);
+  for (const line of reportTableLines(runs)) err.write(`${line}\n`);
+  err.write(`    gap_min = >2h 中断拆出不计工时；轮/un = review_rounds/review_unavailable；trig = review_trigger_rate\n`);
+
+  const reportPath = path.join(root, 'REPORT.md');
+  try {
+    mkdirSync(root, { recursive: true });
+    writeFileSync(reportPath, reportMarkdown(runs, { root, files: files.length, howArg }));
+    err.write(`report: REPORT.md → ${reportPath}\n`);
+  } catch (e) {
+    err.write(`⚠️ report: REPORT.md 写失败: ${e.message}\n`);
+  }
+  if (opts.json === true) writeJson(out, { runs, count: runs.length });
+  return 0;
+}
+
 // ---------- main ----------
 
 /**
@@ -1567,13 +1911,14 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const err = hooks.stderr || process.stderr;
 
   const [cmd, ...rest] = argv;
-  if (cmd !== 'plan-next' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish') {
+  if (cmd !== 'plan-next' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report') {
     err.write(`${USAGE}\n`);
     return 2;
   }
   let opts;
   try {
-    opts = parseFlags(rest);
+    // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : []);
   } catch (e) {
     err.write(`${USAGE}\n${e.message}\n`);
     return 2;
@@ -1581,6 +1926,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   if (cmd === 'plan-next') return runPlanNext(opts, { env, out, err });
   if (cmd === 'verify') return runVerify(opts, { env, out, err });
   if (cmd === 'review-done') return runReviewDone(opts, { env, out, err });
+  if (cmd === 'report') return runReport(opts, { env, out, err });
   return runFinish(opts, { env, out, err });
 }
 

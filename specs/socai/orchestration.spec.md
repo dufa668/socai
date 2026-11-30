@@ -101,6 +101,32 @@ And 开工 start 前 current/<slug> 已存在 → 报有烂尾 run，先 finish 
 And 日志不得 commit 进目标仓
 ```
 
+```GWT
+Given runs/ 下已有 jsonl（schema:1 旧事件与 schema:2 并存）
+When `socai-batch report [--run <id> | --all | --last N] [--json]`
+Then 从 jsonl 实算 9 指标出表（total/gap、exec、review/轮、fixer/轮、human_stops、final_gate_green、distill、recall、review_trigger_rate），schema:1 旧字段映射后参与计算（scripts_check→result、attempt/round→attempts、缺 feature 用 batch、concerns_topics→topics、run-3 多键 gate、spawn role:reviewer|executor），输出标 `schema:"1→2"`
+And 人读表恒到 stderr；`--json` 到 stdout 单行 `{runs:[…], count}`；同时覆盖写 `$SOCAI_LOG_ROOT/REPORT.md`
+And jsonl 只读（report 不 append / 不改写任何事件）
+And >2h 的事件 gap 拆 `gap_min` 不计工时；`unfinished` = 无 run_finish 或 status:aborted；无 spawn 事件的 run exec 回退 batch_start→首条 gate 并标 `exec_fallback`
+```
+
+```GWT
+Given jsonl 里只有本机无法解析的坏行
+When report 逐条读
+Then 坏行跳过不崩，剩余可解析事件照常出指标；runs/ 为空 → exit 0 提示无事可报
+```
+
+## 评估基线（改前改后必跑 report 对照，mechanical-loop B8）
+
+```GWT
+Given 改 prompt / gate / 流程（含 SKILL、executor/reviewer 协议、socai-batch 口径）前后
+When 想知道「改完了没有 / 改好没有」
+Then 各跑一条真实 run 并 `socai-batch report --last 1 --json`，对照 `docs/socai-eval-baseline.md`（总时长、review/轮、fixer/轮、人工介入）
+And 基线数字只能来自 report 对真实 jsonl 的实算，禁止手抄推算占位
+And 实测与基线冲突 → 以实测为准更新基线文档，不回头改代码或推算
+And `unfinished:true`（aborted / 无 run_finish）的 run 不进时长对照；`exec_fallback:true` 的 run 的 exec 列不可比
+```
+
 ## 收尾蒸馏（distill，自进化闭环）
 
 ```GWT

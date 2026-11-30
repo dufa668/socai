@@ -2,6 +2,7 @@
 // 跑法：node --test test-fixtures/socai-batch.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -1523,5 +1524,236 @@ test('finish: 用法/状态错 — 无 current 指针 → exit 1；--json 坏 JS
     assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法/状态错不记事件');
   } finally {
     cleanup(dir, logRoot);
+  }
+});
+
+// ---------- report（B8）：9 指标从 jsonl 出表，schema:1→2 映射，对照 eval 基线 ----------
+
+const REPORT_FIXTURES = path.join(here, 'report');
+
+/** report fixture 日志根：test-fixtures/report/*.jsonl（真实 3 条 run 脱敏复制，文件名 = run_id）拷进 tmp/runs。 */
+function mkReportRoot(prefix) {
+  const root = mkTmp(prefix);
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  for (const f of readdirSync(REPORT_FIXTURES)) {
+    if (f.endsWith('.jsonl')) cpSync(path.join(REPORT_FIXTURES, f), path.join(root, 'runs', f));
+  }
+  return root;
+}
+
+function runReport(args, logRoot, cwd) {
+  return runBatch(['report', ...args], { cwd, env: { SOCAI_LOG_ROOT: logRoot } });
+}
+
+/** 目录快照（相对路径 + 字节内容哈希），验「只写 REPORT.md、jsonl 只读」。 */
+function snapHash(d) {
+  const out = [];
+  const walk = (p, rel) => {
+    for (const f of readdirSync(p, { withFileTypes: true })) {
+      const rr = rel ? `${rel}/${f.name}` : f.name;
+      if (f.isDirectory()) walk(path.join(p, f.name), rr);
+      else out.push(`${rr}:${createHash('sha256').update(readFileSync(path.join(p, f.name))).digest('hex').slice(0, 12)}`);
+    }
+  };
+  walk(d, '');
+  return out.sort().join('|');
+}
+
+test('report: run 1 fixture 基线数字 — total 300±2 / exec 131±3 / review 122±5 / fixer 41±2（与 00-master 手算一致）；--json 单行可 parse', () => {
+  const root = mkReportRoot('socai-report-');
+  try {
+    const r = runReport(['--run', '20261119T031536Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.count, 1);
+    const m = j.runs[0];
+    assert.equal(m.run_id, '20261119T031536Z-pg-service-migration');
+    assert.equal(m.schema, '1→2', 'schema:1 旧事件 → 标 1→2 映射');
+    assert.ok(Math.abs(m.total_min - 300) <= 2, `total_min=${m.total_min} 应 300±2`);
+    assert.ok(Math.abs(m.exec_min - 131) <= 3, `exec_min=${m.exec_min} 应 131±3`);
+    assert.ok(Math.abs(m.review_min - 122) <= 5, `review_min=${m.review_min} 应 122±5（含 infra final_diff_review 的 47.7min）`);
+    assert.ok(Math.abs(m.fixer_min - 41) <= 2, `fixer_min=${m.fixer_min} 应 41±2`);
+    assert.equal(m.fixer_rounds, 5);
+    assert.equal(m.review_rounds, 9, 'review started 不计轮');
+    assert.equal(m.review_unavailable, 0);
+    assert.equal(m.gap_min, 0, '无 >2h 中断');
+    assert.equal(m.unfinished, false, 'blocked 是机械循环自身停点，不算 unfinished');
+    assert.equal(m.human_stops, 1, 'blocked = 1');
+    assert.match(m.stop_reason, /empty output twice/);
+    assert.equal(m.final_gate_green, true);
+    assert.equal(m.distill, 'failed:no_life_kb', 'ingest_failed:no_life_kb → failed:<r>');
+    assert.equal(m.recall, 'degraded,0');
+    assert.equal(m.review_trigger_rate, '0/10', 'schema:1 gate 无 review_required → 0/全部');
+    assert.ok(Array.isArray(m.weak_topics) && m.weak_topics.length > 0, 'concerns_topics 归一进 weak_topics');
+    assert.equal(m.exec_fallback, false);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: schema:1 旧字段映射 — scripts_check→gate 红/绿、fixer round→轮数、无 spawn 回退 batch_start→首条 gate、无 run_finish → unfinished', () => {
+  const root = mkTmp('socai-report-map-');
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  // 纯 schema:1 形状：scripts_check gate、fixer round、concerns_topics、无 spawn、无 run_finish
+  const lines = [
+    { ts: '2026-01-01T00:00:00Z', run_id: '20260101T000000Z-legacy', slug: 'legacy', type: 'run_start', schema: 1, target_repo: '/some/repo-x' },
+    { ts: '2026-01-01T00:01:00Z', run_id: '20260101T000000Z-legacy', type: 'batch_start', batch: '1' },
+    { ts: '2026-01-01T00:30:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'fail', batch: '1' },
+    { ts: '2026-01-01T00:31:00Z', run_id: '20260101T000000Z-legacy', type: 'fixer', round: 2, reason: 'gate:scripts_check', batch: '1' },
+    { ts: '2026-01-01T01:00:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'pass', batch: '1' },
+    { ts: '2026-01-01T01:01:00Z', run_id: '20260101T000000Z-legacy', type: 'review', verdict: 'CONCERNS', concerns_topics: ['a', 'b'], batch: '1' },
+  ];
+  writeFileSync(path.join(root, 'runs', '20260101T000000Z-legacy.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n'));
+  try {
+    const r = runReport(['--run', '20260101T000000Z-legacy', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.final_gate_green, true, '红 gate 后同批有 pass → 清（scripts_check 归一为 result 后参与判定）');
+    assert.equal(m.fixer_rounds, 1, 'fixer round:2 → 事件数计轮');
+    assert.equal(m.fixer_min, 29, 'fixer → 下一条 gate: 00:31→01:00 = 29min');
+    assert.equal(m.review_rounds, 1);
+    assert.deepEqual(m.weak_topics, ['a', 'b'], 'concerns_topics→topics');
+    assert.equal(m.unfinished, true, '无 run_finish → unfinished');
+    assert.equal(m.human_stops, 1, '无 run_finish 记 1 次人工停');
+    assert.equal(m.stop_reason, 'missing run_finish');
+    assert.equal(m.exec_fallback, true, '无 spawn 事件 → 回退');
+    assert.ok(Math.abs(m.exec_min - 29) <= 0.01, `回退 batch_start→首条 gate: 00:01→00:30 = 29min，实际 ${m.exec_min}`);
+    assert.equal(m.distill, 'missing');
+    assert.equal(m.recall, 'missing');
+
+    // 红 gate 未清 → final_gate_green false
+    const lines2 = [
+      lines[0],
+      { ts: '2026-01-01T00:01:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'pass', batch: '1' },
+      { ts: '2026-01-01T00:02:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'fail', batch: '1' },
+    ];
+    writeFileSync(path.join(root, 'runs', '20260101T000000Z-legacy.jsonl'), lines2.map((l) => JSON.stringify(l)).join('\n'));
+    const r2 = runReport(['--run', '20260101T000000Z-legacy', '--json'], root);
+    assert.equal(JSON.parse(r2.stdout).runs[0].final_gate_green, false, '红 gate 其后同批无 pass → 不绿');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: run 2 fixture — unfinished:true + gap_min 拆 >2h 中断 + exec_fallback + stop_reason 429', () => {
+  const root = mkReportRoot('socai-report-r2-');
+  try {
+    const r = runReport(['--run', '20261127T005818Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.unfinished, true, 'aborted → unfinished');
+    assert.equal(m.human_stops, 1);
+    assert.match(m.stop_reason, /429 quota kill/);
+    assert.ok(m.gap_min > 4000, `gap_min=${m.gap_min}（三天中断不计工时）`);
+    assert.ok(m.total_min < 300, `total_min=${m.total_min} 拆 gap 后 ≈252`);
+    assert.ok(Math.abs(m.total_min - 252) <= 2, `total_min=${m.total_min} 应 ≈252`);
+    assert.equal(m.exec_fallback, true, 'schema:1 run 2 零 spawn → 回退 batch_start→首条 gate');
+    assert.ok(Math.abs(m.exec_min - 5) <= 1, `exec_min=${m.exec_min}（回退只覆盖 batch 1，口径降级）`);
+    assert.equal(m.review_trigger_rate, '0/4');
+    assert.equal(m.distill, 'missing', 'run_finish 无 distill 字段 → missing');
+    assert.equal(m.recall, 'degraded,2');
+    assert.equal(m.final_gate_green, true, 'batch 1 gate skipped 中性不红（I4 口径：无未清红 gate）');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: run 3 fixture 键形状不崩 — run-3 多键 gate / role:reviewer|executor spawn / 双 run_finish；role 映射 reviewer spawn 归 review 不进 exec', () => {
+  const root = mkReportRoot('socai-report-r3-');
+  try {
+    const r = runReport(['--run', '20261130T035343Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.events, 36);
+    assert.equal(m.final_gate_green, true, 'test_gate/hack_count/commit_msg 各自 pass 的 run-3 gate → 绿（spec_sync 自由文本不红）');
+    assert.equal(m.review_rounds, 7);
+    assert.equal(m.fixer_rounds, 6);
+    assert.ok(Math.abs(m.fixer_min - 74.1) <= 0.2, `fixer_min=${m.fixer_min}（末条 fixer 无后续 gate 不计）`);
+    assert.ok(Math.abs(m.exec_min - 107.1) <= 3, `exec_min=${m.exec_min} 只含 role:executor 的 spawn（05:48→06:56 + 07:39→08:18）`);
+    assert.ok(m.review_min > 130, `review_min=${m.review_min} 含 reviewer spawn 窗口与 71min 离群（04:36→05:48）`);
+    assert.equal(m.unfinished, true, 'aborted → unfinished');
+    assert.equal(m.distill, 'ingested:2');
+    assert.equal(m.recall, 'degraded,0');
+    assert.equal(m.review_trigger_rate, '0/7');
+    assert.match(m.stop_reason, /user stop directive/);
+    assert.ok(Math.abs(m.total_min - 328.5) <= 2, `total_min=${m.total_min}（到最后一条 run_finish）`);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: --all/--last N/默认全选、--run 前缀唯一命中、互斥与坏参数 → exit 2', () => {
+  const root = mkReportRoot('socai-report-sel-');
+  try {
+    const all = runReport(['--json'], root); // 默认 = --all
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(JSON.parse(all.stdout).count, 3);
+    const explicit = runReport(['--all', '--json'], root);
+    assert.equal(JSON.parse(explicit.stdout).count, 3);
+    const last1 = runReport(['--last', '1', '--json'], root);
+    assert.equal(JSON.parse(last1.stdout).runs[0].run_id, '20261130T035343Z-site-fde-a2e_cy_1127', '文件名序取最后 1 条');
+    const last2 = runReport(['--last', '2', '--json'], root);
+    assert.equal(JSON.parse(last2.stdout).count, 2);
+    assert.equal(runReport(['--run', '20261127T005818Z-site-fde-a2e_cy_1127', '--json'], root).status, 0, '全 run_id 精确命中');
+    assert.equal(runReport(['--run', 'no-such'], root).status, 2, '无命中 → 用法错');
+    assert.equal(runReport(['--run', '2026', '--json'], root).status, 2, '前缀歧义（3 条命中）→ 用法错');
+    assert.equal(runReport(['--run', 'x', '--all'], root).status, 2, '--run 与 --all 互斥');
+    assert.equal(runReport(['--all', '--last', '1'], root).status, 2, '--all 与 --last 互斥');
+    assert.equal(runReport(['--last', '0'], root).status, 2, '--last 须正整数');
+    assert.equal(runReport(['--last', 'abc'], root).status, 2, '--last 非数字');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: 只读 jsonl + REPORT.md 生成且覆盖写；空 runs/ 不崩', () => {
+  const root = mkReportRoot('socai-report-io-');
+  try {
+    const before = snapHash(root);
+    const r1 = runReport(['--all'], root);
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.match(r1.stderr, /REPORT\.md/, 'stderr 提示 REPORT.md 落点');
+    const reportPath = path.join(root, 'REPORT.md');
+    assert.equal(existsSync(reportPath), true, 'REPORT.md 生成');
+    const md1 = readFileSync(reportPath, 'utf8');
+    for (const runId of ['20261119T031536Z-pg-service-migration', '20261127T005818Z-site-fde-a2e_cy_1127', '20261130T035343Z-site-fde-a2e_cy_1127']) {
+      assert.ok(md1.includes(runId), `REPORT.md 含 ${runId}`);
+    }
+    assert.match(md1, /## 口径/, 'REPORT.md 带口径说明');
+    assert.match(md1, /## 停止原因/, 'REPORT.md 带停止原因');
+    assert.equal(r1.stdout, '', '无 --json → stdout 空（表在 stderr）');
+    const after1 = snapHash(root);
+    const pathOf = (x) => x.slice(0, x.lastIndexOf(':'));
+    const added = after1.split('|').map(pathOf).filter((p) => !before.split('|').map(pathOf).includes(p));
+    assert.deepEqual(added, ['REPORT.md'], `只新增 REPORT.md，实际: ${added.join(', ')}`);
+    const kept = before.split('|').filter((x) => after1.split('|').includes(x));
+    assert.equal(kept.length, before.split('|').length, 'jsonl 字节不变（只读）');
+
+    const r2 = runReport(['--last', '1'], root); // 覆盖写：第二次只剩 1 条 run
+    assert.equal(r2.status, 0, r2.stderr);
+    const md2 = readFileSync(reportPath, 'utf8');
+    assert.ok(!md2.includes('20261119T031536Z-pg-service-migration'), 'REPORT.md 覆盖写（不残留上次 run）');
+    assert.ok(md2.includes('20261130T035343Z-site-fde-a2e_cy_1127'));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: 空 runs/ → exit 0 提示无事可报；坏行跳过不崩', () => {
+  const empty = mkTmp('socai-report-empty-');
+  const bad = mkTmp('socai-report-bad-');
+  mkdirSync(path.join(bad, 'runs'), { recursive: true });
+  writeFileSync(path.join(bad, 'runs', '20260101T000000Z-bad.jsonl'), 'not-json\n{"ts":"2026-01-01T00:00:00Z","run_id":"20260101T000000Z-bad","type":"run_start","schema":1}\n{"broken\n');
+  try {
+    const e = runReport(['--json'], empty);
+    assert.equal(e.status, 0, e.stderr);
+    assert.match(e.stderr, /无事可报|run 数|0\/0 run|0 run/);
+    const b = runReport(['--run', '20260101T000000Z-bad', '--json'], bad);
+    assert.equal(b.status, 0, b.stderr);
+    const m = JSON.parse(b.stdout).runs[0];
+    assert.equal(m.events, 1, '坏行剔除，只算可解析事件');
+  } finally {
+    cleanup(empty, bad);
   }
 });
