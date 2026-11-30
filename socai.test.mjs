@@ -16,6 +16,7 @@ import './test-fixtures/feature-list.test.mjs';
 import './test-fixtures/gate-base.test.mjs';
 import './test-fixtures/is-high-risk.test.mjs';
 import './test-fixtures/review-verdict.test.mjs';
+import './test-fixtures/socai-batch.test.mjs';
 import './test-fixtures/source-contract.test.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));

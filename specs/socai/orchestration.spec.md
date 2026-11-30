@@ -91,7 +91,7 @@ Given /socai 开工且 run-log.sh 可用
 When 编排者钉死 slug / baseline / merge / executor / reviewer
 Then 必须 `run-log.sh start`，JSONL 落到 `$SOCAI_LOG_ROOT/runs/<run_id>.jsonl`（默认 `$SOCAI_HOME/logs`，SOCAI_HOME 默认 `$HOME/.local/share/socai`）
 And 计划落盘后 `snapshot-plans --from .socai/<slug>` 拷贝 goal/00-master/NN-*.spec.md
-And 每批 gate/review/fixer/infra 各 append 一条 event（含 batch、exit、模型）
+And 每批 gate/review/fixer/infra 各 append 一条 event：schema:2 字段集固定（type、feature、exit|verdict、next?、attempts?、rule?；socai-batch 直写 `origin:"batch"`，编排者/LLM 手写必须 `origin:"llm"`），兼容旧 batch 编号字段
 And 开工 recall 后 append 一条 recall event（status: ok|degraded|no-hit + hits 数）
 And review 事件必带 concerns_topics（≤5 个关键词），否则蒸馏只能看到 verdict 看不到哪里弱
 And 收尾 `finish --status done|blocked|aborted`；任何中断路径（blocked/放弃/被取代/会话将断）都必须 finish 清 current/ 指针
@@ -105,6 +105,7 @@ And 日志不得 commit 进目标仓
 Given 本 run jsonl 含 gate 红（fail>0 / result=fail）/ fixer 事件 / review CONCERNS / infra 事件 / 假绿标 任一
 When 收尾（run_finish 前评估）
 Then 编排者必须蒸馏 ≥1 条四元组 lesson（症状/根因/修复/防回归断言 + frontmatter paradigm_class/trigger_keywords），落 logs/lessons/ 并 bug-memory.sh ingest
+And ingest 目标可为本地 sqlite（life-kb 存在则优先 life-kb）
 And 四段非空、防回归断言含可执行命令或明确禁止句式、trigger_keywords ≥3 且含 run 中实际出现过的词，否则不得 ingest
 And 根因未核实 → 根因段标「待核 + 可能方向」，禁止把猜测写成事实
 And run jsonl >200 行时可 spawn subagent 按 _runtime/distill.prompt.md 蒸馏
@@ -129,4 +130,56 @@ When 跑 check-file-whitelist / check-spec-sync / check-hack-count
 Then 必须用实现了 LT_DIFF_BASE..HEAD 的 gate（SoCai 全局副本，或已对齐的仓内副本）
 And 目标仓旧脚本只看工作区时，clean tree 会假绿——不得当通过
 And check-test-gate.sh 的参数是测试命令字符串，不是 spec.md 路径
+```
+
+## socai-batch 协议（mechanical-loop B3：plan-next / verify，脚本记账不靠 LLM）
+
+```GWT
+Given feature_list.json 已过 B1 validator 门、落在 .socai/<slug>/
+When 编排者要选下一批
+Then 跑 `node socai-batch.mjs plan-next --slug <slug>`，只读 stdout 单行 JSON 的 `next`，不自己翻 JSON / 读 progress 记账
+And 选批机械：第一条 `passes:false` 且 `depends_on` 全 `passes:true` 的 entry（validator 以 initial:false 校验，executor 翻 passes 合法）；无 → `{"next":"none","remaining":N}`
+And 无 JSON 而 progress.md 有批次表 → `source:"markdown"` 退路（债 #1）+ stderr warn；validator 非 ok / 坏 JSON / 缺参 → exit 2
+And plan-next 只读，不写任何文件（prompt 文件是 B7 的事）
+```
+
+```GWT
+Given executor 已 commit 本批（progress 里 batch_base=<sha>）
+When 编排者跑 `node socai-batch.mjs verify --slug S --base <batch_base> --feature <id>`
+Then stdout 单行 JSON 的 `next` 就是决策：`fixer`（reason=gate:<name>）/ `review`（delta_base=batch_base）/ `next`；exit 2 仅用法错
+And 前置即 gate：`tree_clean`（porcelain 除 .socai/ 脚手架空）与 `wip_head`（base..HEAD 非 plans/.socai/ 治理 commit 的 subject 命中 `^wip\(batch\):`）不满足 → 记 gate 事件 + `next:"fixer"`，不是 exit 2 死路
+And tamper 先于一切 eval：对比 `feature_list.orig.json` 除 passes|commit 外字段，diff → fail `FEATURE_LIST_TAMPERED`（被篡改的 test_cmd 不许先 eval）；orig 缺 → 事件记 `tamper:"skipped_no_orig"` + stderr warn，JSON 在而 orig 缺 → fail
+And verify 从 entry 合成临时 spec `.socai/<slug>/.verify/<id>.spec.md`（白名单 ← entry.whitelist、Spec 同步 ← entry.spec_sync、risk:/tags:/acceptance.artifact:/contract: 行 ← entry）喂 gate——I2 只调用不改 gate；gate 目录 `$SOCAI_HOME/gates/` 优先，仓内副本须 grep 到 LT_DIFF_BASE 否则记 `gate_skipped:<name>` 跳过（旧 vendored gate 对已 commit diff 假绿）
+And diff cap：`>400` 行或 `>8` 文件 → warning `DIFF_TOO_LARGE`（只观测）；gate 跑完复查 porcelain 空，否则 fail `TREE_NOT_RESTORED`
+And is-high-risk `<batch_base> HEAD --explain`：exit 0 = 高风险（解析 `rule=`）、exit 1 = 低风险、exit 2 = gate 错误（fail）；`>300` 行为补充信号 → `risk:{high, rule?, lines, files}`
+And gate/fixer 事件由 socai-batch 自己 append（`feature` 走 `--json` payload）：gate 事件 `{schema:2, origin:"batch", feature, head:<sha>, exit, gates:[{name,exit,ms,tail≤20行}], risk, tamper, next, reason?, attempts?}`；fixer 事件 `{reason:"gate:<name>", attempts}`——attempts 真源 = jsonl 已有 fixer 事件数 + 1（吃封顶 3）
+And 用法错（缺 --slug/--base/--feature、NO_TEST_CMD、feature 不在 JSON）→ exit 2 且不记事件
+```
+
+## review verdict 协议（I6，mechanical-loop B1；消费决策 blocker-only 挪 B4a）
+
+```GWT
+Given reviewer 或 socai-call diff-review --format=json 产出 review 结论
+When 编排者要机械消费 verdict（不再靠 LLM 解读 prose）
+Then 报告末尾必有 `socai-verdict` JSON 围栏：{verdict, blocker, concern, nit}，finding 含 id/severity/file/line/title（+unsure?）
+And parseReviewVerdict 容错顺序：`socai-verdict` 围栏 → `json` 围栏 → 裸 JSON 对象（须含 blocker 键）→ 失败 {ok:false, reason}
+And severity 白名单 {security, data-loss, crash, acceptance}：blocker 项不在白名单 → parser 降为 concern + warning `downgraded:<id>`；concern/nit 项 severity=security → 无条件升 blocker + warning `upgraded:<id>`
+And verdict 字段与数组不一致（verdict:APPROVE 但 blocker 非空）→ 以数组为准（blocker.length>0 ⇒ CONCERNS）+ warning
+And spawn prompt 给 verdict_path 时 reviewer 先用 Bash heredoc 原样落盘围栏 JSON，再输出围栏（编排者只传路径、不转录 JSON）
+And spawn prompt 给 delta_base 时只审 delta_base..HEAD，不重复上轮 concern
+And spawn prompt 附 <gate-summary>（哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule），gate 已绿的测试缺口不重复报
+And 时限 10 分钟内交卷；拿不准的降 concern 标 unsure:true，不许凑数升 blocker
+And CLI：node review-verdict.mjs <file> → stdout 解析结果 JSON，ok exit 0 / ok:false exit 2
+```
+
+## feature_list 契约（I7，mechanical-loop B1）
+
+```GWT
+Given initializer / 规划产出 .socai/<slug>/feature_list.json
+When validateFeatureList（或 node feature-list.mjs <file>）跑
+Then 顶层必须为数组；每个 entry：id 匹配 ^[a-z0-9-]+$ 且唯一、title 非空、steps ≥1 条、test_cmd 非空字符串、risk ∈ {low, high}、passes:false
+And 可选字段：e2e_cmd / paths / depends_on / whitelist / spec_sync（{specs:[…]} 或 {exempt:token} 二选一）/ contract / artifact / tags / spec_path / commit
+And errors（exit 1）：缺必填字段或类型错 / 重复 id / depends_on 引用不存在或有环 / 初始文件含 passes:true / risk:high（非 trivial）缺 whitelist 或 spec_sync
+And warnings（不 fail）：test_cmd 为裸 npm test / pnpm test / cargo test / go test .（无路径/过滤器）→ TEST_CMD_BROAD:<id>
+And validator 非 ok 不得进 executor（initializer 门；B3 plan-next 对中途列表以 initial:false 校验，executor 翻 passes 合法，I8 只许改 passes/commit）
 ```

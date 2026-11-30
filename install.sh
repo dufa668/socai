@@ -97,6 +97,8 @@ install_runtime() {
   chmod +x "$REPO/socai-call.mjs" 2>/dev/null || true
   rm -f "$BIN_DIR/socai" "$BIN_DIR/ma"
   place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"
+  place_file "$REPO/socai-batch.mjs" "$BIN_DIR/socai-batch"
+  chmod +x "$REPO/socai-batch.mjs" 2>/dev/null || true
 
   if [ -f "$LEGACY_CFG_DIR/config.json" ] && [ ! -f "$CFG_DIR/config.json" ]; then
     mkdir -p "$CFG_DIR"
@@ -178,6 +180,7 @@ check() {
 verify_runtime() {
   local rc=0
   command -v socai-call >/dev/null 2>&1 && echo "  ✓ socai-call 在 PATH" || { echo "  ✗ socai-call 不在 PATH（装到 ${BIN_DIR}）"; rc=1; }
+  check "bin socai-batch" "$BIN_DIR/socai-batch" || rc=1
   check "runtime bug-memory" "$SOCAI_HOME/runtime/bug-memory.sh" || rc=1
   check "runtime run-log" "$SOCAI_HOME/runtime/run-log.sh" || rc=1
   check "gates check-test-gate" "$SOCAI_HOME/gates/check-test-gate.sh" || rc=1

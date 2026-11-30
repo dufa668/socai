@@ -152,7 +152,7 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
      TAGS=$(grep -E '^tags:' "$SPEC" | head -1 | sed 's/^tags:[[:space:]]*//')
      # 章名含 tag 词则把该 ## 段 append 到 prompt（不 Read 进编排者对话）
      ```
-1. **执行这一批**——按步骤 0 判定的 executor 模式三选一（spawn 一律走「宿主 spawn」表）：
+1. **执行这一批**——选批先跑 `node socai-batch.mjs plan-next --slug <slug>`（stdout 单行 JSON：`next` = 下一个 feature id 或 `"none"`；`source` 标 json / markdown 退路），再按步骤 0 判定的 executor 模式三选一（spawn 一律走「宿主 spawn」表）：
    - **原生模式**（默认）：按 `host=` spawn socai-executor，传**本批** `NN-<topic>.spec.md` + 分支 `socai/<slug>` + 验收命令。它 test-first 实现 + commit + 回摘要。
      - fallback：socai-executor 不识别（agent 类型只 session 启动时加载）→ 通用 agent + 内联 `$SOCAI_HOME/agents/socai-executor.md`（或项目 `.claude/agents/socai-executor.md`）正文，行为等价（见 `docs/decisions/0002`）。
    - **Cursor 宿主（cursor-host）**：仅 `host=cursor`。用 Task/Agent **spawn `socai-executor`**，**显式** `model=<config model>`（未配用会话默认）。prompt 与原生相同。**禁止**对本批再跑 `socai-call exec`（那是 cursor-cli，每次冷启动 ~20–30s）。
@@ -167,12 +167,14 @@ host 若换不了 reviewer 模型（如 Trae 只用 built-in）→ progress 记 
      ```
        stdout = executor 摘要。executor（deepseek/cursor-cli/codex/dsh）在当前 worktree 改码 + commit。⚠️ cursor-cli 冷启动慢且有自主 git 毛病；Cursor IDE 内应走 cursor-host。默认 `--timeout` 未给时 **3600s**（`plan-review` / `diff-review` 仍默认 600）。
    - **三种模式都：你不读它改的源码，只收摘要**（铁律不变——外部模式编排者更不可能渗漏；宿主/原生靠 subagent 隔离）。
-2. **跑机械 gate（Bash，不碰源码）**——按项目信号选跑。**socai 流程 executor 先 commit、编排者后跑 gate**，工作区 clean，看-diff 的 gate 须 `export LT_DIFF_BASE=<progress 里的 batch_base>`（本批 diff = `$batch_base..HEAD`）；未设则 gate 看暂存/工作区 diff（lt-execute commit 前跑，向后兼容）。gate 脚本目录解析：先查项目本地 `.claude/skills/lt-execute/references/gates/`，没有再查 `$SOCAI_HOME/gates/`（`install.sh` 装的）；命令里用解析出的绝对路径，如 `LT_DIFF_BASE=$batch_base $GATES_DIR/check-spec-sync.sh`：
-   - **总跑**：测试（`node --test` 或项目测试命令）+ commit-msg（一批一 commit、msg 清晰）+ hack-count（无 console.log/调试残留）+ **test-gate FAIL_TO_PASS**（`check-test-gate.sh`：实现 revert 到 HEAD 后 test 须 fail，防假先行）
-   - **`specs/` 存在时**：spec-sync（`check-spec-sync.sh`——行为源码改了 spec 必须同步）
-   - **合同门（子 plan 有 `contract:` 或 high+tauri 须声明）**：`bash $SOCAI_HOME/runtime/check-source-contract.sh <本批spec> <目标仓根>`（项目仓有 `.claude/skills/socai/_runtime/` 则用仓内；缺文件/token 不等 → 非 0）。`LT_DIFF_BASE` 仍用本批 `batch_base`。
-   - **高风险路径时**：contract-change（`check-contract-change.sh`）+ 触发 escalation
-   - **可选**：file-whitelist（只动该动的）、invariant（项目不变量）
+2. **跑机械 gate——一条命令，读 stdout 单行 JSON 的 `next`**：
+   ```
+   node socai-batch.mjs verify --slug <slug> --base "$batch_base" --feature <id> [--batch N] [--test-cmd "<cmd>"]
+   ```
+   - verify 内置全部 gate（I2：只调用不改 gate）：`tree_clean` / `wip_head`（脏树与 `wip(batch):` HEAD 不再是 exit 2 死路，判 `gate:tree_clean` → fixer）+ tamper（对比 `feature_list.orig.json`，executor 只许改 passes/commit）+ test-gate FAIL_TO_PASS / hack-count / spec-sync / file-whitelist / contract 门，从 feature_list entry 合成临时 spec 喂参；`LT_DIFF_BASE=$batch_base` 与 gate 目录（`$SOCAI_HOME/gates/` 优先；旧 vendored 副本无 `LT_DIFF_BASE` 记 `gate_skipped`）由它解析。
+   - `next:"fixer"`（reason=`gate:<name>`，attempts 从 jsonl 数、吃封顶 3）→ 进 3；`next:"review"`（高风险：路径/关键词/`>300` 行）→ 进 4（`delta_base` 已给）；`next:"next"` → 进 5。
+   - gate / fixer 事件（schema:2，含 feature、head sha、attempts）由 socai-batch 自己写 run-log——编排者不手拼 JSON。
+   - **wip 收口规则不变**：HEAD 仍是 `wip(batch):` 时不得开下一批（机械判定已移交 `wip_head`，本条文保留给 LLM 理解）。
 3. **gate 失败 → fixer 循环**：再按同模式 spawn executor（cursor-host 仍带同一 `model`；外部带失败进 prompt / `socai-call exec`）→ 重跑 gate。**attempts 口径**（记 `.socai/<slug>/progress.md`）：
    | 事件 | `batch<N>.attempts` | 说明 |
    |------|---------------------|------|
