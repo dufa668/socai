@@ -27,7 +27,7 @@
  *     在后即假红，review #16②）；entry.passes 仍 false → fail `PASSES_NOT_FLIPPED`。
  *     entry.artifact 存在 → 产物 html 跑 isChoiceApp（lint-smoke.mjs，只记信号不 fail）：
  *     选择类 UI → `risk.paradigm="choice"`，非选择类 → `"n/a"`（review #16③：plan-next 时产物还不存在）。
- *     从 entry 合成临时 spec `.socai/S/.verify/<id>.spec.md` 喂 lt-execute gate（I2：只调用不改 gate）。
+ *     从 entry 合成临时 spec `.socai/S/.verify/<id>.spec.md` 喂 socai-run gate（I2：只调用不改 gate）。
  *     gate 目录解析：`$SOCAI_HOME/gates/` 优先；用仓内副本前 grep LT_DIFF_BASE（旧 vendored gate 对
  *     已 commit diff 假绿，lesson socai-whitelist-committed-diff），否则记 gate_skipped:<name> 跳过。
  *     is-high-risk exit 2 = gate 错误（fail）；>300 行为补充信号。
@@ -315,10 +315,10 @@ function runPlanNext(opts, { env, out, err }) {
     return 0;
   }
 
-  // 债 #1：B6 前旧 run / lt-plan 产物的 Markdown 批次表退路
+  // 债 #1：B6 前旧 run / socai-plan 产物的 Markdown 批次表退路
   const progressPath = path.join(dir, 'progress.md');
   if (!existsSync(progressPath)) {
-    err.write(`plan-next: 无 ${flPath} 且无 ${progressPath}（先跑 initializer / lt-plan）\n`);
+    err.write(`plan-next: 无 ${flPath} 且无 ${progressPath}（先跑 initializer / socai-plan）\n`);
     return 2;
   }
   const rows = parseBatchTable(readFileSync(progressPath, 'utf8'));
@@ -344,14 +344,14 @@ function runPlanNext(opts, { env, out, err }) {
 // ---------- verify：路径解析 ----------
 
 /**
- * lt-execute gate 脚本解析（03 spec 修订③）：`$SOCAI_HOME/gates/` 优先；仓内 vendored 副本用前
+ * socai-run gate 脚本解析（03 spec 修订③）：`$SOCAI_HOME/gates/` 优先；仓内 vendored 副本用前
  * 必须含 LT_DIFF_BASE（旧 gate 只看工作区，clean tree 假绿），否则 gate_skipped。
  * @returns {{path:string} | {skipped:string}} skipped 时带原因（'missing' | 'stale-no-LT_DIFF_BASE'）
  */
 export function resolveGate(scriptName, cwd, env) {
   const home = path.join(defaultSocaiHome(env), 'gates', scriptName);
   if (existsSync(home)) return { path: home };
-  const vendored = path.join(cwd, '.claude', 'skills', 'lt-execute', 'references', 'gates', scriptName);
+  const vendored = path.join(cwd, '.claude', 'skills', 'socai-run', 'references', 'gates', scriptName);
   if (existsSync(vendored)) {
     if (readFileSync(vendored, 'utf8').includes('LT_DIFF_BASE')) return { path: vendored };
     return { skipped: `仓内副本 ${scriptName} 未实现 LT_DIFF_BASE（对已 commit diff 假绿）` };

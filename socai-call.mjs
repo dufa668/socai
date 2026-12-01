@@ -4,7 +4,7 @@
  *
  * 复用 socai-backends.mjs 的 runAgent / resolveRouting（I9：spawn 收敛单点，不重造）。
  * 三条命令，对应 v3 里需要 shell-out 到外部模型的三个角色：
- *  - plan-review：强模型按 lt-review plan 的 15 维审计划（v2/v3 通用）。
+ *  - plan-review：强模型按 socai-attack plan 的 15 维审计划（v2/v3 通用）。
  *  - diff-review：强模型对抗式审一批 git diff（v3 高风险批次 review）。
  *  - exec：spawn 外部 executor backend（claude-deepseek/cursor/codex/claude-glm）跑一个 batch
  *    prompt 文件——v3 external-executor 模式。与原生 socai-executor subagent 二选一（编排者按
@@ -117,7 +117,7 @@ export function loadRouting(role, { env = process.env, cwd, risk = null } = {}) 
   return routing[role];
 }
 
-/** lt-review plan 的 15 维关键词（出处：.claude/skills/lt-review/SKILL.md:88-107）。用于覆盖自检。 */
+/** socai-attack plan 的 15 维关键词（出处：.claude/skills/socai-attack/SKILL.md:88-107）。用于覆盖自检。 */
 export const PLAN_REVIEW_DIMS = [
   '依赖顺序', '验收点', '批次大小', '范围清晰度', '遗漏依赖',
   '架构层归属', 'Invariant', '半完成态', '回滚', '根因',
@@ -125,7 +125,7 @@ export const PLAN_REVIEW_DIMS = [
 ];
 
 /**
- * 拼 plan-review prompt：锚定 lt-review plan 的 15 维模板原文，要求逐行对应。
+ * 拼 plan-review prompt：锚定 socai-attack plan 的 15 维模板原文，要求逐行对应。
  * 不强求强模型吐结构化 JSON（易漂移），只要 markdown 维度覆盖即可。
  */
 export function buildPlanReviewPrompt(masterPath, specPaths = []) {
@@ -159,13 +159,13 @@ export function buildPlanReviewPrompt(masterPath, specPaths = []) {
     '- 现状拓扑：✅ / ❌',
     '- 对抗式退出条件：✅ / ❌',
     '- 结论：通过 / 需修订（具体建议）',
-    '- 下一步：通过 → /lt-execute；需修订 → 回 /lt-plan',
+    '- 下一步：通过 → /socai-run；需修订 → 回 /socai-plan',
     '',
     '只输出这份报告。',
   ].join('\n');
 }
 
-/** lt-review diff 的审核维度关键词（用于覆盖自检）。 */
+/** socai-attack diff 的审核维度关键词（用于覆盖自检）。 */
 export const DIFF_REVIEW_DIMS = ['严重 bug', '边界', '安全', '测试覆盖', '半完成', 'verdict'];
 
 /**
@@ -220,7 +220,7 @@ export function buildDiffReviewPrompt(diffText, baseRef, headRef, { jsonFormat =
 export function coverageWarn(report, { dims = PLAN_REVIEW_DIMS, threshold = 12 } = {}) {
   const hit = dims.filter((d) => String(report || '').includes(d)).length;
   if (hit >= threshold) return '';
-  return `\n\n⚠️ 强模型输出维度不全(${hit}/${dims.length})，报告原文见上；建议重跑或回退会话模型 /lt-review 审。`;
+  return `\n\n⚠️ 强模型输出维度不全(${hit}/${dims.length})，报告原文见上；建议重跑或回退会话模型 /socai-attack 审。`;
 }
 
 /**
@@ -372,7 +372,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     const report = stripTrailingJsonLines(r.content || '').trim();
     if (!report) {
       err.write(`[socai-call] ${rt.backend} 返回空内容（进程成功但无输出，可能超时截断或模型无响应）。\n`);
-      err.write('降级建议：编排者改用会话模型按 /lt-review 流程审（SKILL.md 现有路径）。\n');
+      err.write('降级建议：编排者改用会话模型按 /socai-attack 流程审（SKILL.md 现有路径）。\n');
       return 1;
     }
     const threshold = cmd === 'plan-review' ? 12 : 4;
@@ -382,7 +382,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     return 0;
   } catch (e) {
     err.write(`[socai-call] ${rt.backend} 失败: ${e.message}\n`);
-    err.write('降级建议：编排者改用会话模型按 /lt-review 流程审（SKILL.md 现有路径）。\n');
+    err.write('降级建议：编排者改用会话模型按 /socai-attack 流程审（SKILL.md 现有路径）。\n');
     return 1;
   }
 }

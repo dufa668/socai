@@ -52,7 +52,7 @@
 | 角色 | 链接 | 触发 |
 |------|------|------|
 | **编排者** | [`.claude/skills/socai/SKILL.md`](../.claude/skills/socai/SKILL.md) | `/socai <目标>` |
-| **计划者** | [`.claude/skills/lt-plan/SKILL.md`](../.claude/skills/lt-plan/SKILL.md) | `/lt-plan`（拆总纲 + 子 plan） |
+| **计划者** | [`.claude/skills/socai-plan/SKILL.md`](../.claude/skills/socai-plan/SKILL.md) | `/socai-plan`（拆总纲 + 子 plan） |
 | **执行者** | [`.claude/agents/socai-executor.md`](../.claude/agents/socai-executor.md) | 每批 spawn；唯一可改源码 |
 | **审查者** | [`.claude/agents/socai-reviewer.md`](../.claude/agents/socai-reviewer.md) | 高风险 / 交互 UI → plan 或 diff review |
 

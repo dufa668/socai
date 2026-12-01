@@ -190,7 +190,7 @@ And 用法错（缺 --slug/--base/--feature、NO_TEST_CMD、feature 不在 JSON�
 Given 编排者（或 spawn 的方案 subagent，均不碰源码；可读 plans/ 当输入）开工且目标非 trivial
 When initializer 产五件套到 .socai/<slug>/
 Then ① feature_list.json（B1 schema）：一 entry = 一个可独立验证的行为，预期 diff ≤300 行 / ≤8 文件（超了拆）；test_cmd 定向（消除 TEST_CMD_BROAD 警告）；能建真环境验证的加 e2e_cmd；UI 选择类产物填 artifact；数组序即 depends_on（无依赖可并行，拓扑要对）；risk:"high" + paths 标险；非 trivial entry（risk:high）whitelist 与 spec_sync 必填
-And ② feature_list.orig.json：产出即快照（I8 tamper 基线）；修订 plan（/lt-plan 后）→ 编排者重新快照，progress 记 plan_revised=N；编排者加 sweep / 任何 entry → 同样必须重新快照
+And ② feature_list.orig.json：产出即快照（I8 tamper 基线）；修订 plan（/socai-plan 后）→ 编排者重新快照，progress 记 plan_revised=N；编排者加 sweep / 任何 entry → 同样必须重新快照
 And ③ init.sh：幂等——起依赖（若有）→ 跑冒烟（启动 + 一个基础 e2e），exit code 反映健康；executor 每次开工跑（B7 消费）
 And ④ repo-notes.md：≤60 行种子——目录地图（路由/契约/测试在哪）/ 怎么跑测 / 已知坑（bug-memory 命中提炼）/ 不变量；executor 开工必读、收工追加
 And ⑤ 00-master.md 只留意图（目标 / 拓扑 / Invariants / 非目标 / 根因），不在 00-master 含批次清单（清单在 feature_list.json）
@@ -200,7 +200,7 @@ And ⑤ 00-master.md 只留意图（目标 / 拓扑 / Invariants / 非目标 / �
 Given 五件套写完
 When 进 executor 之前
 Then 必须跑 `node feature-list.mjs .socai/<slug>/feature_list.json`，validator 非 0 不得进 executor（BLOCKER 级，auto 也不得跳）
-And auto 模式下非 trivial 目标无合法 JSON → STOP，不降级 markdown（Markdown 退路只服务 B6 前旧 run 续跑与 lt-plan 产物）
+And auto 模式下非 trivial 目标无合法 JSON → STOP，不降级 markdown（Markdown 退路只服务 B6 前旧 run 续跑与 socai-plan 产物）
 And NN-<topic>.spec.md 降为可选：仅 risk:high 且 steps 写不下时写，路径放 entry 的 spec_path
 And run-log.sh snapshot-plans 的 find 含 feature_list*.json / init.sh / repo-notes.md
 ```

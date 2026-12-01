@@ -103,7 +103,7 @@ Given socai 流程 executor 已 commit、工作区 clean，且 progress.md 有�
 When 编排者跑看-diff 的 gate（spec-sync / test-gate FAIL_TO_PASS / file-whitelist / contract-change）或 diff-review / is-high-risk
 Then 须设 LT_DIFF_BASE=$batch_base（禁止在本批存在 wip(batch): 时用 HEAD~1）
 And gate / review 用 git diff $LT_DIFF_BASE..HEAD 算本批改动（含多笔 wip 的整窗）
-And 未设 LT_DIFF_BASE 时 gate 仍看暂存/工作区 diff（lt-execute commit 前跑，向后兼容）
+And 未设 LT_DIFF_BASE 时 gate 仍看暂存/工作区 diff（socai-run commit 前跑，向后兼容）
 And commit-msg gate 不受影响（看 log 不看 diff）
 ```
 

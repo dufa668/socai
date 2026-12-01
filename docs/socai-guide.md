@@ -110,7 +110,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 | `.claude/agents/socai-reviewer.md` | review subagent 类型：跨模型审 diff / plan（走 socai-call） |
 | `socai-call.mjs`（`~/.local/bin/socai-call`） | 多模型薄壳：`plan-review` + `diff-review`（审）+ `exec`（外部 executor spawn） |
 | `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账（不 spawn 任何 agent）：`plan-next`（下一 feature + 写 feature-<id>.prompt.md，唯一写行为）+ `verify`（gate/tamper/risk/trailer → `next` 决策）+ `review-done`（verdict 机械消费：blocker→fixer / concern→carry）+ `finish`（I4 守卫 + distill prepare/done + lesson 断言），事件 schema:2 直写 run jsonl |
-| `.claude/skills/lt-execute/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
+| `.claude/skills/socai-run/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
 
 ## 三条设计原理
 

@@ -9,7 +9,7 @@ import test from 'node:test';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const GATES_DIR = path.join(root, '.claude/skills/lt-execute/references/gates');
+const GATES_DIR = path.join(root, '.claude/skills/socai-run/references/gates');
 const SPEC_SYNC = path.join(GATES_DIR, 'check-spec-sync.sh');
 
 function git(dir, args) {

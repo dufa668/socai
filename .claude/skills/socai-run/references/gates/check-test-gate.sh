@@ -120,7 +120,7 @@ if [[ -n "$new_skips" ]]; then
   echo "✗ test gate 失败：检测到新增 skip/todo："
   echo "$new_skips"
   echo ""
-  echo "先行 test 不能 skip。如确实无法跑，回 /lt-plan 在 Test (先行) 标 N/A 并写理由。"
+  echo "先行 test 不能 skip。如确实无法跑，回 /socai-plan 在 Test (先行) 标 N/A 并写理由。"
   exit 1
 fi
 
@@ -128,7 +128,7 @@ fi
 echo "→ 跑先行 test：${cmd}"
 if ! eval "$cmd"; then
   echo "✗ test gate 失败：先行 test 未全绿"
-  echo "修到绿再 commit，或在子 plan 标 N/A 写理由（需 /lt-plan 修订）。"
+  echo "修到绿再 commit，或在子 plan 标 N/A 写理由（需 /socai-plan 修订）。"
   exit 1
 fi
 

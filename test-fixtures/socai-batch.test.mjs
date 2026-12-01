@@ -13,7 +13,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const BATCH = path.join(root, 'socai-batch.mjs');
 const RUN_LOG = path.join(root, '.claude/skills/socai/_runtime/run-log.sh');
-const REAL_GATES = path.join(root, '.claude/skills/lt-execute/references/gates');
+const REAL_GATES = path.join(root, '.claude/skills/socai-run/references/gates');
 const SKILL_PATH = path.join(root, '.claude/skills/socai/SKILL.md');
 const ORCH_SPEC_PATH = path.join(root, 'specs/socai/orchestration.spec.md');
 
@@ -653,7 +653,7 @@ test('verify: 无 feature_list.json（B6 前降级）→ skipped_no_orig warn �
 
 test('verify: 仓内副本无 LT_DIFF_BASE → gate_skipped:<name>（不假绿也不 fail）', () => {
   const { dir, base } = mkRedGreenRepo({ extraIgnore: '.claude/\n' });
-  const staleGates = path.join(dir, '.claude', 'skills', 'lt-execute', 'references', 'gates');
+  const staleGates = path.join(dir, '.claude', 'skills', 'socai-run', 'references', 'gates');
   mkdirSync(staleGates, { recursive: true });
   writeFileSync(path.join(staleGates, 'check-test-gate.sh'), '#!/usr/bin/env bash\necho "stale vendored gate"\n');
   const logRoot = mkTmp('socai-batch-log-');
@@ -678,7 +678,7 @@ test('verify: 仓内副本无 LT_DIFF_BASE → gate_skipped:<name>（不假绿�
 
 test('verify: fake $SOCAI_HOME/gates 优先于仓内 vendored 副本', () => {
   const { dir, base } = mkRedGreenRepo({ extraIgnore: '.claude/\n' });
-  const vendored = path.join(dir, '.claude', 'skills', 'lt-execute', 'references', 'gates');
+  const vendored = path.join(dir, '.claude', 'skills', 'socai-run', 'references', 'gates');
   mkdirSync(vendored, { recursive: true });
   writeFileSync(path.join(vendored, 'check-test-gate.sh'), '#!/usr/bin/env bash\n# LT_DIFF_BASE ok\necho "VENDORED-RAN"\nexit 0\n');
   const logRoot = mkTmp('socai-batch-log-');

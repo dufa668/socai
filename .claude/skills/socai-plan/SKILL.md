@@ -1,10 +1,10 @@
 ---
-name: lt-plan
+name: socai-plan
 description: >-
-  Use /lt-plan to break a large goal into an architecture-driven batch plan:
+  Use /socai-plan to break a large goal into an architecture-driven batch plan:
   a master doc (invariants, root-cause, ADR, debt budget) + per-batch specs
   (contract, failing tests, file whitelist, rollback boundary). Use when the
-  user invokes /lt-plan, or asks to split a migration, refactor, or multi-commit
+  user invokes /socai-plan, or asks to split a migration, refactor, or multi-commit
   task into batches. Trigger terms: 拆解任务, 做个计划, plan, 分批, 长任务, 大重构,
   迁移计划.
 disable-model-invocation: true
@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 # 规划者：产出架构驱动的批次计划
 
-Use this skill only when the user explicitly invokes `/lt-plan` or asks to create a batch plan.
+Use this skill only when the user explicitly invokes `/socai-plan` or asks to create a batch plan.
 
 你的角色是**规划者**。把用户的高层目标变成一份架构驱动的批次计划：先理解现状架构，
 再拆批次，每批有 spec、先行 test、invariant、回滚边界。你不写业务代码，不执行批次——
@@ -57,7 +57,7 @@ Use this skill only when the user explicitly invokes `/lt-plan` or asks to creat
    短，~100-200 行，所有人读。
 2. **子 plan** `plans/<phase>/NN-<topic>.spec.md` — 每批一份，~100-300 行，execute 只读这一份。
 
-**`plans/` 不是长期治理。** 它只是执行脚手架：批次全部做完且最后一批 `/lt-review` 通过后，**提醒人工删除**整个 `plans/<phase>/` 目录（agent **不自动删**）。长期留下的是 `specs/`（行为契约）+ 代码/测试（+ 项目自己的 decisions/ADR 存 WHY，如有）。不要把 SSOT 写进 `plans/`——写进 `specs/`。
+**`plans/` 不是长期治理。** 它只是执行脚手架：批次全部做完且最后一批 `/socai-attack` 通过后，**提醒人工删除**整个 `plans/<phase>/` 目录（agent **不自动删**）。长期留下的是 `specs/`（行为契约）+ 代码/测试（+ 项目自己的 decisions/ADR 存 WHY，如有）。不要把 SSOT 写进 `plans/`——写进 `specs/`。
 
 ### 总纲模板
 
@@ -131,7 +131,7 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 
 ## Test（先行，commit 前必须 red→green）
 - <test 文件路径 + 用例描述>
-- test 形式按批次类型（见 lt-plan Test 先行表）
+- test 形式按批次类型（见 socai-plan Test 先行表）
 
 ## 验收点（机器可跑）
 - `curl ...` 返回 ...
@@ -150,7 +150,7 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 - <改动的源码文件>
 - <改动的契约/接口文件>
 - specs/<domain>/<topic>.spec.md  ← spec 同步文件也算白名单内
-（commit gate 比对此清单，动白名单外的文件被拒。要改范围回 /lt-plan 修订。）
+（commit gate 比对此清单，动白名单外的文件被拒。要改范围回 /socai-plan 修订。）
 
 ## 回滚影响
 - 回滚本批：系统仍可运行 ✅ / 需连同 Batch N+1 回滚 ❌
@@ -251,14 +251,14 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 - 子 plan：plans/<phase>/NN-*.spec.md
 长期治理落点：specs/（行为契约）+ 项目 decisions/ADR（WHY，如有）
 建议下一步：
-1. 调用 /lt-review plan 审核计划质量（含架构维度）
-2. 人工确认后调用 /lt-execute <子plan路径> 开始 Batch 1
+1. 调用 /socai-attack plan 审核计划质量（含架构维度）
+2. 人工确认后调用 /socai-run <子plan路径> 开始 Batch 1
 ```
 
 ## 不做的事
 
-- 不写业务代码（/lt-execute 的活）
-- 不审核执行结果（/lt-review 的活）
+- 不写业务代码（/socai-run 的活）
+- 不审核执行结果（/socai-attack 的活）
 - 不一次性执行所有批次
 - 不拆得太细（一个端点的 GET/POST 拆两批）
 - **不在没做现状架构理解（第 0 步）前就开始拆批次**
@@ -267,9 +267,9 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 
 ## 项目专属速查
 
-本项目踩过的坑、规划的硬性要求，记进 `../lt-review/references/bug-signatures.md`（症状→根因→验证手段）。规划时若涉及已知高风险模式（流式 / schema 迁移 / 深度组件复用 / 契约改动 / 跨层依赖），先翻该表，把对应的验收点/invariant 写进子 plan。
+本项目踩过的坑、规划的硬性要求，记进 `../socai-attack/references/bug-signatures.md`（症状→根因→验证手段）。规划时若涉及已知高风险模式（流式 / schema 迁移 / 深度组件复用 / 契约改动 / 跨层依赖），先翻该表，把对应的验收点/invariant 写进子 plan。
 
 ## 深度参考
 
-- 硬约束 gate（execute/review 会跑）：`../lt-execute/references/gates/README.md`
-- 项目专属教训：`../lt-review/references/bug-signatures.md`（自填，规划涉及已知高风险模式时先翻）
+- 硬约束 gate（execute/review 会跑）：`../socai-run/references/gates/README.md`
+- 项目专属教训：`../socai-attack/references/bug-signatures.md`（自填，规划涉及已知高风险模式时先翻）

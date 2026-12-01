@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const GATE_SCRIPT = path.join(root, '.claude/skills/lt-execute/references/gates/check-test-gate.sh');
+const GATE_SCRIPT = path.join(root, '.claude/skills/socai-run/references/gates/check-test-gate.sh');
 const fixtureDir = path.join(here, 'real-red-green');
 
 function git(dir, args) {

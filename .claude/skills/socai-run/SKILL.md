@@ -1,17 +1,17 @@
 ---
-name: lt-execute
+name: socai-run
 description: >-
-  Use /lt-execute to execute one batch from a spec, test-first (red→green),
+  Use /socai-run to execute one batch from a spec, test-first (red→green),
   self-test, and commit. One invocation = one turn = one commit. Hard gates
   (file whitelist, test, hack count, invariant) block AI drift. Use when the
-  user invokes /lt-execute, or says execute batch N, 做下一批, 继续执行. Trigger
+  user invokes /socai-run, or says execute batch N, 做下一批, 继续执行. Trigger
   terms: 执行批次, batch N, execute batch, 做下一批, 继续.
 disable-model-invocation: true
 ---
 
 # 执行者：执行单批改动并提交
 
-Use this skill only when the user explicitly invokes `/lt-execute` or asks to run the next batch.
+Use this skill only when the user explicitly invokes `/socai-run` or asks to run the next batch.
 
 你的角色是**执行者**。照子 plan 做单批代码改动，test 先行，自测通过后提交一个 commit。
 你不拆任务、不审核结果——你只负责"按 spec 改代码并交付一个 commit"。
@@ -52,7 +52,7 @@ Use this skill only when the user explicitly invokes `/lt-execute` or asks to ru
 
 按子 plan `## Test (先行)` 先写/改 test，跑一遍确认**红的**（failing）。
 test 红了才证明它在测目标；先写实现再补 test 是**假先行**，不允许。
-批次类型对应的 test 形式见 lt-plan 的 Test 先行表。
+批次类型对应的 test 形式见 socai-plan 的 Test 先行表。
 
 **重要限制（gate 查不出假先行）**：单 commit 里 test 和 impl 在同一个 commit，
 pre-commit gate 只能验"无新 skip + 当前 test 绿"，**验不出 test 是否曾经红过**。
@@ -72,7 +72,7 @@ pre-commit gate 只能验"无新 skip + 当前 test 绿"，**验不出 test 是�
 ### 4. 改代码
 
 只动本批子 plan「涉及文件白名单」内的代码。动了白名单外的文件，commit gate 会拒——
-要改范围回 `/lt-plan` 修订子 plan，**不要私自扩范围**（这是越狱高发点）。
+要改范围回 `/socai-plan` 修订子 plan，**不要私自扩范围**（这是越狱高发点）。
 
 看到顺手能改的相邻代码也不改——surgical changes only（#6）。
 **匹配现有风格，除非邻代码是 hack**：识别到邻代码 hack 时标
@@ -132,12 +132,12 @@ fix(<layer>): <phase> Batch N fix — <bug描述>
 - **invariant 守卫**：跨层 import（console↛agent 等）→ 拒
 - **contract 改动**：触及共享契约/接口目录（`CONTRACT_DIR`，默认 `packages/shared/contracts/`）→ 必须跑契约测试（`test:contract`）绿
 
-gate 红了**不要绕过**——绕 gate 是越狱。修到 gate 绿，或回 `/lt-plan` 修订范围/invariant。
+gate 红了**不要绕过**——绕 gate 是越狱。修到 gate 绿，或回 `/socai-plan` 修订范围/invariant。
 gate 脚本位置：`references/gates/`。
 
 **让 gate 自动跑（推荐，tool-agnostic）**：在仓库装一次 pre-commit hook，任何走 git 的 AI 都生效：
 ```bash
-`references/gates/install-pre-commit.sh`（本 skill 内；全局安装后为 `~/.claude/skills/lt-execute/references/gates/install-pre-commit.sh`）
+`references/gates/install-pre-commit.sh`（本 skill 内；全局安装后为 `~/.claude/skills/socai-run/references/gates/install-pre-commit.sh`）
 ```
 装完后每次 `git commit` 自动跑 invariant + hack + contract gate。
 要让白名单 + 先行 test gate 也自动跑，**commit 前写 `.lt-current` 指针文件**（已 gitignore）：
@@ -161,7 +161,7 @@ commit 后告诉用户当前状态：
 - hack 标记：新增 <N> 处 TODO(arch-debt)，已登记债清单
 - commit: <hash>
 - 回滚影响：本批可独立回滚 ✅
-- 下一步：建议调用 /lt-review batch N 审核执行结果
+- 下一步：建议调用 /socai-attack batch N 审核执行结果
   （若本批是总纲最后一批：review 通过后 **提醒人工删除** `plans/<phase>/`）
 ```
 
@@ -176,8 +176,8 @@ commit 后告诉用户当前状态：
 
 ## 不做的事
 
-- **不判断"功能是否真的对"**——/lt-review 的活。你只保证 test/typecheck/build/gate 绿
-- **不超范围**——白名单外的文件不改，要改回 /lt-plan（越狱高发点）
+- **不判断"功能是否真的对"**——/socai-attack 的活。你只保证 test/typecheck/build/gate 绿
+- **不超范围**——白名单外的文件不改，要改回 /socai-plan（越狱高发点）
 - **不跳过先行 test**——先实现后补 test 是假先行
 - **不绕 gate**——gate 红了修，不绕
 - **不 defer spec**——"以后补 spec"不是交付理由，改用户可见行为 MUST 本批同步 specs/
@@ -195,7 +195,7 @@ commit 后告诉用户当前状态：
 
 ## 项目专属速查
 
-本项目踩过的执行坑，记进 `../lt-review/references/bug-signatures.md`。执行涉及已知高风险模式（流式 / schema 迁移 / 深度组件复用 / 契约改动）时，先翻该表，按对应的验证手段自测，别凭感觉交。
+本项目踩过的执行坑，记进 `../socai-attack/references/bug-signatures.md`。执行涉及已知高风险模式（流式 / schema 迁移 / 深度组件复用 / 契约改动）时，先翻该表，按对应的验证手段自测，别凭感觉交。
 
 ## 跟踪进度
 
@@ -206,4 +206,4 @@ commit 后告诉用户当前状态：
 
 - 执行纪律：surgical changes / read-before-write / typecheck ≠ working（本 skill 已内联）
 - **硬约束 gate 脚本**：`references/gates/README.md`（commit 前必跑）
-- 项目专属教训：`../lt-review/references/bug-signatures.md`（自填）
+- 项目专属教训：`../socai-attack/references/bug-signatures.md`（自填）

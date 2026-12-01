@@ -52,12 +52,12 @@ prompt 文字挡不住这些，可执行脚本挡得住。
 
 ```bash
 bash <本 skill 路径>/references/gates/install-pre-commit.sh
-# 如：bash ~/.claude/skills/lt-execute/references/gates/install-pre-commit.sh
+# 如：bash ~/.claude/skills/socai-run/references/gates/install-pre-commit.sh
 ```
 
 装完后：
 - **每次 `git commit`** 自动跑 `check-invariant` + `check-hack-count` + `check-contract-change`
-- 走 `/lt-execute` 流程时，commit 前写 `.lt-current` 指针文件（已自动 gitignore），额外触发白名单 + 先行 test + spec-sync gate：
+- 走 `/socai-run` 流程时，commit 前写 `.lt-current` 指针文件（已自动 gitignore），额外触发白名单 + 先行 test + spec-sync gate：
 
 ```
 SPEC=plans/<phase>/NN-<topic>.spec.md
@@ -90,14 +90,14 @@ TEST_CMD=pnpm exec vitest run <test 文件>
 
 **不绕 gate**。绕 gate 是越狱。两个选择：
 1. 修到 gate 绿（改代码 / 加 `TODO(arch-debt)` 登记 / 删 skip）
-2. 回 `/lt-plan` 修订子 plan（扩白名单 / 调 invariant / 标 test N/A 写理由）
+2. 回 `/socai-plan` 修订子 plan（扩白名单 / 调 invariant / 标 test N/A 写理由）
 
 ## gate 查不到的（诚实边界）
 
 - **red→green 的"红"**：单 commit 里 test 和 impl 在同一 commit，gate 只能查"无新 skip + 当前绿"，查不出 test 是否曾经红过。靠 review 维度 1 查 test 的 assertion 是否真有断言力（删 impl 也能绿 = 假先行）。
-- **运行时 invariant**：SSE 客户端断开后进程存活等无法静态扫，由 `/lt-review` 维度 6/7 + Playwright 用例覆盖，不在 pre-commit gate。
+- **运行时 invariant**：SSE 客户端断开后进程存活等无法静态扫，由 `/socai-attack` 维度 6/7 + Playwright 用例覆盖，不在 pre-commit gate。
 - **未脚本化的 invariant**：`check-invariant.sh` 只覆盖内置的跨层 import 检查 + 条件 schema 检查。总纲里写的新 invariant 必须翻译成检查命令追加进脚本，否则 gate 不知道。
-- **spec 内容质量**：`check-spec-sync.sh` 只验「子 plan 声明 vs diff 一致」+「N/A 有独占行 `spec-sync: exempt=<token>` 字段（token ∈ infra|docs|lockfile|style|tooling|ci）」+「N/A 与行为改动不矛盾」；spec 里 GWT 是否写真行为 / 是否覆盖边界失败模式，静态扫不出，靠 `/lt-review` 维度 9 兜底。
+- **spec 内容质量**：`check-spec-sync.sh` 只验「子 plan 声明 vs diff 一致」+「N/A 有独占行 `spec-sync: exempt=<token>` 字段（token ∈ infra|docs|lockfile|style|tooling|ci）」+「N/A 与行为改动不矛盾」；spec 里 GWT 是否写真行为 / 是否覆盖边界失败模式，静态扫不出，靠 `/socai-attack` 维度 9 兜底。
 
 ## 项目化
 

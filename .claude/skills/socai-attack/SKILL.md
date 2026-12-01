@@ -1,13 +1,13 @@
 ---
-name: lt-review
+name: socai-attack
 description: >-
-  Use /lt-review to review batch plans or batch execution results for long tasks.
+  Use /socai-attack to review batch plans or batch execution results for long tasks.
   Two modes: plan (dependency, acceptance, architecture dimensions) and batch
   (tests, logs, UI traversal, network, connectivity, process survival, e2e,
   architecture properties, anti-whack-a-mole, report-vs-diff cross-audit,
   adversarial closure). Assume the fix/report is wrong; separate currently-green,
   batch-closed, phase-root-cause, and SSOT-reproducible.
-  Use when the user invokes /lt-review, or asks to review a plan or batch N.
+  Use when the user invokes /socai-attack, or asks to review a plan or batch N.
   Not the built-in /review (Bugbot/Security). Trigger terms: review计划,
   审核批次, 检查执行结果, 看看log, 遍历页面, 对抗式review, 真的修好了吗.
 disable-model-invocation: true
@@ -15,7 +15,7 @@ disable-model-invocation: true
 
 # 审核者：多维度验证（含架构属性）
 
-Use this skill only when the user explicitly invokes `/lt-review` or asks to review a long-task plan or batch.
+Use this skill only when the user explicitly invokes `/socai-attack` or asks to review a long-task plan or batch.
 
 你的角色是**审核者**。验证规划者的计划或执行者的交付物是否真的对。
 你不写代码（除非 bug 少且明确时兼修，见末尾），你只负责"从多个维度验证并产出报告"。
@@ -103,7 +103,7 @@ Use this skill only when the user explicitly invokes `/lt-review` or asks to rev
 - 现状拓扑：✅ / ❌
 - 对抗式退出条件：✅ / ❌（哪批混淆本批闭合与阶段闭环 / 手改无 SSOT）
 - 结论：通过 / 需修订（具体建议）
-- 下一步：通过 → /lt-execute <子plan> 1；需修订 → 回 /lt-plan 修订
+- 下一步：通过 → /socai-run <子plan> 1；需修订 → 回 /socai-plan 修订
 ```
 
 ### 模式 2：review batch N（审核执行结果）
@@ -132,7 +132,7 @@ pnpm test:contract  # 涉及 shared contracts 时
 - **因此改读 test 本身的断言力**：test 的 assertion 是否真的能在**没有 impl 时 fail**？
   - ✅ 好：`expect(parseResult(input)).toEqual(expected)`——没 impl 时 `parseResult` 抛错或返 undefined，test 红
   - ❌ 假先行信号：`expect(true).toBe(true)` / 只 mock 不断言 / assertion 永真 / test 只测"不抛错"而非"结果对"
-  - 如果 test 即使删掉 impl 也能绿 → 假先行，打回 `/lt-execute` 重写 test
+  - 如果 test 即使删掉 impl 也能绿 → 假先行，打回 `/socai-run` 重写 test
 - 查 commit 里无新增 `it.skip`/`test.todo`（gate 已拦，review 复核）
 
 #### 2. Log 驱动的 bug 检查（核心维度）
@@ -212,17 +212,17 @@ curl 不发起 EventSource、不 abort stream、不渲染前端 Provider/Context
 - **hack 标记不升**：`rg -c "TODO|FIXME|@ts-ignore|@ts-expect-error|hack|XXX" <源码根>` 本批前后对比，上升的须在债清单登记
 - **跨层耦合未新增**：扫 import graph，无违反总纲 Invariants 的新跨层 import（如前端直连后端内部实现）
 - **半完成态可运行**：本批 commit 后各服务 health 仍通、前端仍能开——整个系统还活着，不只本批功能对
-- **Invariant 守卫**：跑总纲 Invariants 对应的守卫脚本（`../lt-execute/references/gates/`）全绿
+- **Invariant 守卫**：跑总纲 Invariants 对应的守卫脚本（`../socai-run/references/gates/`）全绿
 - **报告 vs diff 互审（越狱检测）**：execute 自报"改了 X 个文件"，review 直接 `git show HEAD --stat` 验。报告与实际不一致 → 越狱信号，强制回 execute 解释。同时验：
   - 报告说"先行 test red→green"，`git show HEAD` 里 test 是否真在同一 commit
   - 报告说"白名单内"，实际 diff 文件是否真在白名单
   - 报告说"无新 hack"，hack 计数是否真没升
 - **打地鼠信号检测**：
   - 本批修复的 bug 中 **root-cause 修复** vs **symptom 修补** 各几个；symptom 占比高 = 架构在烂
-  - 同一处代码**本批改了且上批也改过**（`git log -p <file> | grep` 看是否连续两批动同一行）→ 拆分错误警报，回 `/lt-plan` 重拆
+  - 同一处代码**本批改了且上批也改过**（`git log -p <file> | grep` 看是否连续两批动同一行）→ 拆分错误警报，回 `/socai-plan` 重拆
   - 本批引入的 `TODO(arch-debt)` 是否进了总纲债清单（没进 = 偷偷欠债）
 
-gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些脚本做独立验证）。
+gate 脚本位置：`../socai-run/references/gates/`（review 直接跑这些脚本做独立验证）。
 
 #### 9. Spec 同步（specs/，长期治理，不可跳）
 
@@ -231,7 +231,7 @@ gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些�
 - `git show HEAD --stat` 看本 commit 是否含 `specs/*.spec.md` 变更
 - **直接跑 `check-spec-sync.sh <子plan>`**（独立验 execute 报告，不信 execute 自报）：声明 vs diff 一致、N/A 豁免理由、N/A 与行为改动不矛盾
 - 对照子 plan `## Spec 同步` 字段：列出的 spec 文件是否真改了
-- **改用户可见行为（新端点 / UI 交互 / 状态机 / API 语义 / 错误场景）但无 spec 变更** → 打回 `/lt-execute` 补 spec，不许 merge
+- **改用户可见行为（新端点 / UI 交互 / 状态机 / API 语义 / 错误场景）但无 spec 变更** → 打回 `/socai-run` 补 spec，不许 merge
 - spec 内容检查：GWT 写的是用户可见行为 + 边界/失败模式，不是私有签名 / CSS / 实现顺序
 - 子 plan 标 N/A 的批次：核对理由是否属豁免类（纯样式/文案/docs-only/lockfile/常量）；非豁免却标 N/A → 越狱信号
 - 依据：新增路径由仓库 governance hook 阻断（如有）；改已有逻辑由 `check-spec-sync.sh` gate + review 维度 9 兜底
@@ -295,12 +295,12 @@ gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些�
   2. ...
 - 结论：通过 / 通过但阶段未闭合 / 当前绿但本批未闭合 / 需修复
 - 下一步：
-  - 通过且非末批 → /lt-execute <plan> <N+1>
+  - 通过且非末批 → /socai-run <plan> <N+1>
   - 通过且末批且阶段闭合 → **提醒人工**删除 `plans/<phase>/`
   - 通过但阶段未闭合 → 下一批继续；勿删 plans、勿宣称阶段 done
   - 当前绿但本批未闭合 → 补本批验收/SSOT 或降级结论；不得假装 Batch done
-  - 需修复 → /lt-execute <plan> N fix
-  - 打地鼠信号有 → 回 /lt-plan 重拆
+  - 需修复 → /socai-run <plan> N fix
+  - 打地鼠信号有 → 回 /socai-plan 重拆
 ```
 
 ### 计划收尾（末批通过后提醒人工，不自动删）
@@ -324,8 +324,8 @@ gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些�
 - **本批契约闭合**且未谎报阶段状态：可写本批「通过」（阶段未闭合须点明）
 - **仅当前绿、本批未闭合**：不得写本批「通过 / Batch done」
 - **末批通过且阶段闭合**：报告里已提醒人工删 `plans/<phase>/`（不自动删）
-- **Spec 同步缺失**：明确打回 `/lt-execute` 补 `specs/` spec，不许 merge
-- **打地鼠信号有**：明确建议回 `/lt-plan` 重拆，不要只修当前批
+- **Spec 同步缺失**：明确打回 `/socai-run` 补 `specs/` spec，不许 merge
+- **打地鼠信号有**：明确建议回 `/socai-plan` 重拆，不要只修当前批
 
 ## 跟踪进度
 
@@ -337,13 +337,13 @@ gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些�
 - 修完 → 重新验证 → 报告通过
 - 适合收尾阶段
 
-超出以上任一条件（3+ bug、diff > 50 行、涉及架构或跨服务、触及 Invariant）转回 `/lt-execute`——
+超出以上任一条件（3+ bug、diff > 50 行、涉及架构或跨服务、触及 Invariant）转回 `/socai-run`——
 审核者 context 被修复工作污染后，后续审核盲区会变大。保持角色边界。
 
 ## 不做的事
 
-- **不拆任务**（/lt-plan 的活）
-- **不做大范围代码改动**（/lt-execute 的活，兼修模式例外）
+- **不拆任务**（/socai-plan 的活）
+- **不做大范围代码改动**（/socai-run 的活，兼修模式例外）
 - **不跳过 log 检查**——log 是发现静默失败的唯一途径
 - **不只跑单测就放行**——单测全绿但运行时崩溃是最常见的失败模式
 - **不把历史遗留 error 当本批 bug 修**——范围蔓延，记下来转独立任务
@@ -364,4 +364,4 @@ gate 脚本位置：`../lt-execute/references/gates/`（review 直接跑这些�
 
 - 对抗式收口（适用/N/A、SSOT 域、分层裁决）：`references/adversarial-review.md`
 - 症状→根因速查（项目自填）：`references/bug-signatures.md`
-- **硬约束 gate（review 独立再跑）**：`../lt-execute/references/gates/README.md`
+- **硬约束 gate（review 独立再跑）**：`../socai-run/references/gates/README.md`

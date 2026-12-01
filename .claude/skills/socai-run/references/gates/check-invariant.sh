@@ -11,7 +11,7 @@
 # 在下方「项目专属静态 invariant」区追加你项目的检查（用 check_no_import helper 或自定义命令）。
 #
 # 运行时 invariant（流式客户端断开后进程存活等）无法静态扫，
-# 由 /lt-review 维度 6/7 + e2e 用例覆盖，不在此 gate。
+# 由 /socai-attack 维度 6/7 + e2e 用例覆盖，不在此 gate。
 #
 # NOTE（bash 3.2 可移植性）：echo 里 $var 一律用 ${var} 大括号——macOS bash 3.2
 # + `set -u` 会把紧跟多字节字符（全角（）／，等）的裸 $var 误当未定义变量而崩溃。
@@ -49,10 +49,10 @@ check_no_import() {
 
 if (( failed == 1 )); then
   echo ""
-  echo "invariant 守卫失败。回 /lt-plan 确认该 invariant 是否应被本批触及；"
+  echo "invariant 守卫失败。回 /socai-plan 确认该 invariant 是否应被本批触及；"
   echo "若应触及，需在子 plan Invariants 子集里显式声明并更新总纲。"
   exit 1
 fi
 
 echo "✓ invariant gate 通过（$checks_run 条内置检查全绿）"
-echo "提示：运行时 invariant（SSE 进程存活等）由 /lt-review 维度 6/7 覆盖，不在此静态 gate。"
+echo "提示：运行时 invariant（SSE 进程存活等）由 /socai-attack 维度 6/7 覆盖，不在此静态 gate。"

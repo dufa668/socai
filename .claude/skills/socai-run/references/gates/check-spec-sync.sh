@@ -9,7 +9,7 @@
 #    旧「基础设施/运维/docs-only」等散落关键词仅作迁移 warn，不再单独让 gate 绿
 # 3. 标 N/A 但 diff 改了行为源码（routes/console/bff-lib/agent/contracts/db-schema）→ 拒（矛盾）
 #    例外：强豁免（运维/基础设施/CI/部署/索引治理/内部可靠性/expand-only/迁移账本等）→ 软通过 + warn，
-#          由 /lt-review 维度 9 复核 spec 是否真无用户可见行为
+#          由 /socai-attack 维度 9 复核 spec 是否真无用户可见行为
 # 4. 列了 specs/ 路径但该路径不在 diff 里 → 拒（声明了没真改）
 # 5. 列了路径且都在 diff 里 → 通过
 #
@@ -18,7 +18,7 @@
 #
 # 依据：改用户可见行为 MUST 同步 spec；新增路径 MUST 有 spec；改已有逻辑 MUST 更新 spec。
 # 边界：本 gate 只验「子 plan 声明 vs diff 一致」；spec 内容质量（GWT 是否写真行为）
-#       静态扫不出，靠 /lt-review 维度 9 兜底。
+#       静态扫不出，靠 /socai-attack 维度 9 兜底。
 set -euo pipefail
 
 verify_lt_diff_base() {
@@ -49,7 +49,7 @@ section=$(awk '
 if [[ -z "$section" ]]; then
   echo "✗ spec-sync gate 失败：子 plan 缺「## Spec 同步」字段。"
   echo "   即使是 N/A 也 MUST 有此字段 + 独占行豁免字段 spec-sync: exempt=<token>（infra|docs|lockfile|style|tooling|ci）。"
-  echo "   回 /lt-plan 补字段。"
+  echo "   回 /socai-plan 补字段。"
   exit 1
 fi
 
@@ -89,7 +89,7 @@ echo "$section" | grep -qiE '纯样式|样式|文案|docs-only|lockfile|常量|c
 (( exempt_valid == 1 )) && is_na=1
 
 # 强豁免（触及 behavior_paths 但非用户可见行为：内部可靠性/基础设施/索引治理等）
-# 命中时 behavior_changed 由硬拒降级为软通过 + warn，由 /lt-review 维度 9 兜底
+# 命中时 behavior_changed 由硬拒降级为软通过 + warn，由 /socai-attack 维度 9 兜底
 has_strong_exempt=0
 echo "$section" | grep -qiE '运维|基础设施|CI 工程配置|CI 配置|部署|索引治理|纯索引|内部可靠性|可靠性|expand-only|契约 expand|DB schema|迁移账本|纯迁移' && has_strong_exempt=1
 
@@ -159,11 +159,11 @@ fi
 if (( behavior_changed == 1 )); then
   if (( has_strong_exempt == 1 )); then
     echo "⚠ spec-sync gate 软通过（N/A + 强豁免理由 + 触及 behavior_paths 但属内部可靠性/基础设施/索引治理/迁移账本类）："
-    echo "   请 /lt-review 维度 9 复核 spec 是否真无用户可见行为；若 review 判定有用户可见行为，回 /lt-plan 补 spec。"
+    echo "   请 /socai-attack 维度 9 复核 spec 是否真无用户可见行为；若 review 判定有用户可见行为，回 /socai-plan 补 spec。"
   else
     echo "✗ spec-sync gate 失败：标 N/A 但 diff 改了行为源码（BEHAVIOR_PATHS 匹配的路径）。"
     echo "   改用户可见行为 MUST 同步 specs/ spec，N/A 与行为改动矛盾。"
-    echo "   要么补 spec，要么回 /lt-plan 补 spec-sync: exempt=<token> 并写明强豁免理由（运维/基础设施/索引治理/迁移账本等）。"
+    echo "   要么补 spec，要么回 /socai-plan 补 spec-sync: exempt=<token> 并写明强豁免理由（运维/基础设施/索引治理/迁移账本等）。"
     exit 1
   fi
 fi

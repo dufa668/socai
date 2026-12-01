@@ -54,7 +54,7 @@ echo "⚠ 检测到 $contract_dir 改动，必须跑契约测试"
 # 探测 contract test script 是否存在
 if ! grep -q '"test:contract"' package.json 2>/dev/null; then
   echo "✗ package.json 无 test:contract script，但改动了 contracts——无法验证跨端兼容"
-  echo "   加一个 test:contract script，或回 /lt-plan 把 contract 改动标为高风险并人工验证三端。"
+  echo "   加一个 test:contract script，或回 /socai-plan 把 contract 改动标为高风险并人工验证三端。"
   exit 1
 fi
 

@@ -30,7 +30,7 @@ exec "$GATES_DIR/pre-commit.sh" "\$@"
 STUB
 chmod +x "$HOOK"
 
-# .lt-current 指针文件加进 .gitignore（lt-execute commit 前写它，不应入库）
+# .lt-current 指针文件加进 .gitignore（socai-run commit 前写它，不应入库）
 GITIGNORE="$(git rev-parse --show-toplevel)/.gitignore"
 touch "$GITIGNORE"
 if ! grep -qx '.lt-current' "$GITIGNORE" 2>/dev/null; then
@@ -40,5 +40,5 @@ fi
 
 echo "✓ 已装 lt pre-commit hook → $HOOK"
 echo "  任何 git commit 都会自动跑：invariant 守卫 / hack 计数 / contract 改动检查"
-echo "  走 /lt-execute 流程时（写 .lt-current 指针）：额外跑 文件白名单 / 先行 test"
+echo "  走 /socai-run 流程时（写 .lt-current 指针）：额外跑 文件白名单 / 先行 test"
 echo "  紧急绕过：git commit --no-verify"

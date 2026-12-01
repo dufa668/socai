@@ -9,7 +9,7 @@ import test from 'node:test';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const SPEC_SYNC = path.join(root, '.claude/skills/lt-execute/references/gates/check-spec-sync.sh');
+const SPEC_SYNC = path.join(root, '.claude/skills/socai-run/references/gates/check-spec-sync.sh');
 
 const TOKENS = 'infra|docs|lockfile|style|tooling|ci';
 

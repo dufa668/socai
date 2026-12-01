@@ -117,7 +117,7 @@ if [[ -n "$violations" ]]; then
   echo "✗ 文件白名单 gate 失败：以下文件不在子 plan 白名单内："
   printf '%s' "$violations"
   echo ""
-  echo "要改范围请回 /lt-plan 修订子 plan 的「涉及文件白名单」，不要私自扩范围。"
+  echo "要改范围请回 /socai-plan 修订子 plan 的「涉及文件白名单」，不要私自扩范围。"
   exit 1
 fi
 
