@@ -1,0 +1,16 @@
+{"ts":"2026-11-27T00:58:18Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","slug":"site-fde-a2e_cy_1127","type":"run_start","schema":1,"target_repo":"<REPO>","goal":"crew-v6-batches-A-E","mode":"auto","baseline":"clean-cut","merge":"main","executor":"native","reviewer":"opus","host":"cursor"}
+{"ts":"2026-11-27T00:59:05Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"recall","status":"degraded","hits":2}
+{"ts":"2026-11-27T00:59:06Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"batch_start","batch":"1","risk":"low"}
+{"ts":"2026-11-27T01:04:05Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"gate","result":"skipped","reason":"already-in-base","batch":"1"}
+{"ts":"2026-11-27T01:39:54Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"gate","result":"pass","diff_lines":1476,"hack_count":0,"high_risk":true,"batch":"2"}
+{"ts":"2026-11-27T01:50:31Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"review","verdict":"CONCERNS","concerns_topics":["env文件系统绕过","pid-ns门","install-env测试","cgroup清理测试","install限额","npm_config大小写"],"batch":"2"}
+{"ts":"2026-11-27T02:15:35Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"fixer","round":1,"commit":"68f3eb4","findings_fixed":8,"new_tests":8,"batch":"2"}
+{"ts":"2026-11-27T02:21:41Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"review","verdict":"PASS","round":2,"concerns_topics":["nits-unblocking"],"batch":"2"}
+{"ts":"2026-11-27T03:30:25Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"gate","result":"pass","diff_lines":2287,"files":27,"hack_in_source":0,"templates":"simple-html-only","high_risk":true,"batch":"3"}
+{"ts":"2026-11-27T03:37:48Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"review","verdict":"BLOCKER","concerns_topics":["symlink逃逸","产物目录默认分支无测试","非原子发布窗口","多进程竞态TODO"],"batch":"3"}
+{"ts":"2026-11-27T04:20:29Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"fixer","round":1,"commit":"6a3777e","blocker":"symlink-escape","new_tests_red":3,"batch":"3"}
+{"ts":"2026-11-27T04:24:15Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"review","verdict":"PASS_CONCERNS","round":2,"concerns_topics":["C2测试无效-M3存活"],"mutations_red":5,"batch":"3"}
+{"ts":"2026-11-27T04:30:35Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"fixer","round":2,"commit":"c3cddab","scope":"C2-assertion-only","batch":"3"}
+{"ts":"2026-11-27T04:31:57Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"review","verdict":"PASS","round":3,"scope":"M3-closure","concerns_topics":[],"batch":"3"}
+{"ts":"2026-11-27T05:10:17Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"gate","result":"pass","sub_batch":"14b-1","diff_lines":1337,"hack":0,"high_risk":true,"batch":"4"}
+{"ts":"2026-11-30T03:53:43Z","run_id":"20261127T005818Z-site-fde-a2e_cy_1127","type":"run_finish","status":"aborted","reason":"429 quota kill 11-27 13:19, session closed; work resumed 11-30 after quota reset; merge cf1efd0 landed"}

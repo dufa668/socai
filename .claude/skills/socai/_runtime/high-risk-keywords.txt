@@ -1,7 +1,10 @@
 # High-risk diff keywords (per-project append). One pipe-separated group per line.
 # 纯单词关键词（sse/sql/auth/...）自动加词边界匹配：PASSED 不再误命中 sse；
 # 含非单词字符的模式（tauri::）保持子串匹配。
-auth|password|token|secret|schema|migration|contract
-stream|sse|eventsource|cookie|session|csrf|cors
+# 基线只含项目无关项：泛词 stream/token/contract 已删，由 high-risk-paths.txt 路径规则兜
+# （contract 删除的前提是 B3 把 check-contract-change.sh 纳入 verify gate，CONTRACT_DIR 存在时）。
+# 目标仓要加自己的词：放 .claude/skills/socai/_runtime/high-risk-keywords.txt 覆盖本文件。
+auth|password|secret|schema|migration
+sse|eventsource|cookie|session|csrf|cors
 sql|injection|crypto|jwt|oauth|rbac|permission
 tauri::|PGlite|set_menu

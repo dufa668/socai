@@ -1,0 +1,12 @@
+[
+  {
+    "id": "f1",
+    "title": "裸 npm test（无路径/过滤器）→ 只警告",
+    "steps": ["a"],
+    "test_cmd": "npm test",
+    "risk": "low",
+    "whitelist": ["src/a.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  }
+]

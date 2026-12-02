@@ -18,6 +18,11 @@
 #      （不扫个人路径；要指定库用 MA_LIFE_DIR 或 config paths.life）
 #   BUG_MEMORY_LIMIT  检索 top-k（默认 5）
 #
+# 解析顺序：life-kb 可解析可用 → 现状不变；否则 STORE=sqlite（转发同目录
+# socai-memory.py，python3 -I）；两者都不可 → 现有显式降级。
+# 降级原因（REASON）在 sqlite 模式不丢：doctor 同时打 REASON 与 STORE=sqlite，
+# recall 产物文件尾加一行 `_life-kb: <reason>（已用 sqlite）_`（reason 为空省略括号）。
+#
 # 降级：life-kb 不存在 / CLI 起不来 / 无命中 → bug-memory.md 写显式「⚠️ 降级」
 # 标 + 具体原因（路径、缺 tsx、CLI 错误摘要），不阻塞 socai 原流程。
 set -euo pipefail
@@ -80,6 +85,15 @@ LIFE_AVAILABLE=false
 LIFE_VIA="none"
 LIFE_UNAVAILABLE_REASON=""
 FALLBACK_PY="$_here/life-fts-fallback.py"
+
+# 本地 sqlite 后端探测（内存库建 trigram 虚表，不落盘、无副作用）。
+# DB 不可写等运行期问题由 socai-memory.py doctor 自己报（exit 非 0）。
+MEMORY_PY="$_here/socai-memory.py"
+SQLITE_AVAILABLE=false
+if [[ -f "$MEMORY_PY" ]] && command -v python3 >/dev/null 2>&1 \
+  && python3 -I -c "import sqlite3; sqlite3.connect(':memory:').execute(\"CREATE VIRTUAL TABLE _p USING fts5(x, tokenize='trigram')\")" >/dev/null 2>&1; then
+  SQLITE_AVAILABLE=true
+fi
 if [[ -n "${MA_LIFE_DIR:-}" ]]; then
   _ma_abs="$(cd "$MA_LIFE_DIR" 2>/dev/null && pwd || true)"
   if [[ -n "$_ma_abs" && -f "$_ma_abs/src/cli/search.ts" ]]; then
@@ -248,6 +262,23 @@ paradigm_fallback() {
   fi
 }
 
+# sqlite 模式 recall：socai-memory.py stdout=markdown → bug-memory.md + 尾行标注。
+# 返回非 0 = py 失败，调用方落回现有降级路径（REASON 补上 py 失败，不静默）。
+sqlite_recall() {
+  local slug="$1"; shift
+  local body
+  if ! body="$(python3 -I "$MEMORY_PY" recall "$slug" "$@")"; then
+    LIFE_UNAVAILABLE_REASON="${LIFE_UNAVAILABLE_REASON:+${LIFE_UNAVAILABLE_REASON}；}socai-memory.py recall 失败"
+    return 1
+  fi
+  local footer="_life-kb: 已用 sqlite_"
+  if [[ -n "$LIFE_UNAVAILABLE_REASON" ]]; then
+    footer="_life-kb: ${LIFE_UNAVAILABLE_REASON}（已用 sqlite）_"
+  fi
+  printf '%s\n%s\n' "$body" "$footer" > ".socai/$slug/bug-memory.md"
+  return 0
+}
+
 print_doctor() {
   echo "LIFE_DIR=${LIFE_DIR:-<unresolved>}"
   echo "LIFE_AVAILABLE=$LIFE_AVAILABLE"
@@ -278,7 +309,19 @@ print_doctor() {
 
 case "${1:-}" in
   doctor)
-    print_doctor
+    if $LIFE_AVAILABLE; then
+      print_doctor
+    elif $SQLITE_AVAILABLE; then
+      echo "LIFE_DIR=${LIFE_DIR:-<unresolved>}"
+      echo "LIFE_AVAILABLE=false"
+      echo "LIFE_VIA=$LIFE_VIA"
+      if [[ -n "$LIFE_UNAVAILABLE_REASON" ]]; then
+        echo "REASON=$LIFE_UNAVAILABLE_REASON"
+      fi
+      python3 -I "$MEMORY_PY" doctor
+    else
+      print_doctor
+    fi
     ;;
   recall)
     slug="${2:?usage: recall <slug> <query...>}"
@@ -286,6 +329,12 @@ case "${1:-}" in
     query="$*"
     out=".socai/$slug/bug-memory.md"
     mkdir -p ".socai/$slug"
+
+    # sqlite 接管：py 失败才落回下面现有降级路径（REASON 已含 py 失败原因）
+    if ! $LIFE_AVAILABLE && $SQLITE_AVAILABLE && sqlite_recall "$slug" "$@"; then
+      echo "bug-memory: wrote $out" >&2
+      exit 0
+    fi
 
     degraded=false
     degrade_reason=""
@@ -350,6 +399,13 @@ case "${1:-}" in
     echo "bug-memory: wrote $out" >&2
     ;;
   ingest)
+    if ! $LIFE_AVAILABLE && $SQLITE_AVAILABLE; then
+      file="${2:?usage: ingest <bug-md-path>}"
+      if [[ ! -f "$file" ]]; then echo "bug-memory: file not found: $file" >&2; exit 1; fi
+      # stdout：inserted=true|false（inserted=false = content_hash 去重，仍 exit 0）
+      python3 -I "$MEMORY_PY" ingest "$file" --source=ai-inferred
+      exit $?
+    fi
     if ! $LIFE_AVAILABLE; then
       echo "bug-memory: ${LIFE_UNAVAILABLE_REASON:-life-kb 不存在}。设 MA_LIFE_DIR 或 paths.life。" >&2
       exit 1
@@ -369,8 +425,31 @@ case "${1:-}" in
     echo "bug-memory: ingest failed (${LIFE_LAST_ERR:-no fallback})" >&2
     exit 1
     ;;
+  ingest-dir)
+    dir="${2:?usage: ingest-dir <dir>}"
+    if [[ ! -d "$dir" ]]; then echo "bug-memory: dir not found: $dir" >&2; exit 1; fi
+    if $LIFE_AVAILABLE; then
+      # life-kb 模式：逐文件复用现有 ingest 路径（子进程），单文件失败不中断批量
+      shopt -s nullglob
+      local_files=("$dir"/*.md)
+      shopt -u nullglob
+      if [[ ${#local_files[@]} -eq 0 ]]; then
+        echo "bug-memory: no .md files in $dir" >&2
+        exit 1
+      fi
+      for f in "${local_files[@]}"; do
+        bash "${BASH_SOURCE[0]}" ingest "$f" || echo "bug-memory: ingest failed: $f" >&2
+      done
+    elif $SQLITE_AVAILABLE; then
+      # stdout 逐文件 `<name>: inserted=true|inserted=false|skipped:<reason>`，汇总行 stderr
+      python3 -I "$MEMORY_PY" ingest-dir "$dir"
+    else
+      echo "bug-memory: ${LIFE_UNAVAILABLE_REASON:-memory 不可用}；ingest-dir 不可用（无 life-kb 且无 sqlite 后端）" >&2
+      exit 1
+    fi
+    ;;
   *)
-    echo "usage: bug-memory.sh recall <slug> <query...> | ingest <bug-md-path> | doctor" >&2
+    echo "usage: bug-memory.sh recall <slug> <query...> | ingest <bug-md-path> | ingest-dir <dir> | doctor" >&2
     exit 2
     ;;
 esac

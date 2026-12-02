@@ -1,0 +1,22 @@
+[
+  {
+    "id": "f1",
+    "title": "第一个 f1",
+    "steps": ["a"],
+    "test_cmd": "node --test test/a.test.mjs",
+    "risk": "low",
+    "whitelist": ["src/a.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  },
+  {
+    "id": "f1",
+    "title": "第二个 f1（重复 id）",
+    "steps": ["b"],
+    "test_cmd": "node --test test/b.test.mjs",
+    "risk": "low",
+    "whitelist": ["src/b.ts"],
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  }
+]

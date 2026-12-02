@@ -26,8 +26,8 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 ## ★ 铁律（让它 work 的那一条）
 
-> **编排者永不 Read / Edit / Write 源码。** 源码改造 100% 由 `socai-executor` 做。编排者只：
-> 1. 写 `.socai/<slug>/`（自己的脚手架：goal / master / 子 plan / progress；相对 cwd）；
+> **编排者永不 Read / Edit / Write 源码。** 源码改造 100% 由 `socai-executor` 做（initializer 五件套是 `.socai/<slug>/` 脚手架，编排者写它不算碰源码）。编排者只：
+> 1. 写 `.socai/<slug>/`（自己的脚手架：goal / 00-master / feature_list.json / init.sh / repo-notes / progress；相对 cwd）；
 > 2. **spawn** subagent（Agent 工具）；
 > 3. **Bash** 跑 gate（`git` / `node --test` / gate 脚本——命令输出是文本，不触发文件跟踪渗漏）。
 
@@ -37,24 +37,31 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 ```
 /socai "目标"
- ├─ 0. 切分支 socai/<slug>，写 goal.md + 00-master.md（批次拆分 + 验收点）        [yes]
- ├─ 1. 出方案（trivial 跳过；否则 spawn 调研 subagent）                            [yes]
- └─ 2. 每批 N = 1..K：
-      ├─ spawn socai-executor(batch spec) → test-first 写码 + commit + 回摘要         ← 编排者不读源码
-      ├─ Bash 跑 gate：test / commit-msg / hack-count（specs/ 在 → spec-sync）
-      ├─ gate 挂 → spawn fixer（带失败）→ 重跑，封顶 3 轮 → 还不行喊人
-      ├─ 高风险 diff（auth/schema/contract/大 diff）→ spawn socai-reviewer
-      │                                         → socai-call diff-review（强模型审）
-      └─ 写 progress.md                                                             [yes，非末批回 2]
- └─ 3. 全批过 → squash-merge socai/<slug> 回 main（一个 commit）+ 删分支
+ ├─ 0. 开工 6 步：钉 baseline/merge target → bug-memory recall → initializer 产五件套
+ │     （feature_list.json / feature_list.orig.json / init.sh / repo-notes.md / 00-master 只留意图）
+ │     → validator 门（非 0 不得进 executor，auto 无合法 JSON → STOP 不降级）→ 判 executor 模式
+ │     → run-log start + snapshot-plans + recall event                            [yes]
+ └─ 1. 每批 N = 1..K（循环四动词）：
+      ├─ ① socai-batch plan-next → 下一 feature（stdout 单行 JSON）+ 写 feature-<id>.prompt.md
+      ├─ ② spawn socai-executor(prompt) → 开工仪式（init.sh 冒烟非 0 → 停）→ test-first 写码
+      │      → commit（Test-Cmd:/E2E: trailer）→ 翻 feature_list passes → 追加 repo-notes → 回 ≤6 行
+      │                                                                           ← 编排者不读源码
+      ├─ ③ socai-batch verify → 机械 gate（含 E2E_MISSING / TRAILER_MISSING / PASSES_NOT_FLIPPED）
+      │      → next: fixer|review|next；fixer → spawn executor 修（封顶 3 → 喊人）
+      └─ ④ next=review → spawn socai-reviewer（跨模型）→ socai-batch review-done
+             → blocker→fixer ｜ concern→carry（disposition: fix-now/defer/accept）｜ APPROVE→回 ①
+ └─ 2. socai-batch finish（I4 守卫：passes / gate head / carry / fixer；distill prepare
+      → 编排者 spawn 蒸馏 → --distill=done 收口）→ 按 merge target 收口 + 删分支
 ```
 
 跑 10 批，编排者上下文还是扁平的——每批只吸收 socai-executor 的 ~6 行摘要 + gate 的命令输出，不背源码、不背测试全文。
 
+跑完收口后 `node socai-batch.mjs report --last 1` 从执行日志实算 9 指标出表（总时长 / review / fixer / 人工介入，jsonl 只读，`--json` 出单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏。
+
 **Executor 模式（三选一）**：
 - **原生**：未配 `roles.executor` → 宿主会话模型 spawn `socai-executor`。
 - **Cursor 宿主（cursor-host）**：`backend:"cursor"` **且** 编排者在 Cursor IDE 里 → Task spawn `socai-executor` + 显式 `model`（来自 config，未配用会话默认）。**不**跑 `socai-call exec` / `cursor-agent`（避开 CLI ~20–30s 冷启动）。
-- **外部**：`claude-deepseek` / `codex` / `claude-glm`，或 `backend:"cursor"` 但不在 Cursor（Claude Code / CI）→ `socai-call exec .socai/<slug>/batch-N.prompt.md`（progress 记 `cursor-cli`）。gate / fixer / review / squash 不变。
+- **外部**：`claude-deepseek` / `codex` / `claude-glm`，或 `backend:"cursor"` 但不在 Cursor（Claude Code / CI）→ `socai-call exec .socai/<slug>/feature-<id>.prompt.md`（B7 起 prompt 由 `socai-batch plan-next` 写好：首行 `risk:` / 次行 `tags:`，外部模式 `extractRiskField` 只认 `^risk:` 行；旧名 `batch-N.prompt.md` 不再手拼）。gate / fixer / review / squash 不变。
 
 ## 怎么用
 
@@ -99,10 +106,11 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 | 文件 | 角色 |
 |------|------|
 | `.claude/skills/socai/SKILL.md` | 编排者 skill（`/socai` 触发）：铁律 + 流程 + attended/auto |
-| `.claude/agents/socai-executor.md` | 执行 subagent 类型：一批 = test-first + 一 commit + 回摘要 |
+| `.claude/agents/socai-executor.md` | 执行 subagent 类型：一个 feature = 开工仪式（init.sh 冒烟）+ test-first + 一 commit（trailer）+ 翻 passes + 追加 repo-notes + 回摘要 |
 | `.claude/agents/socai-reviewer.md` | review subagent 类型：跨模型审 diff / plan（走 socai-call） |
 | `socai-call.mjs`（`~/.local/bin/socai-call`） | 多模型薄壳：`plan-review` + `diff-review`（审）+ `exec`（外部 executor spawn） |
-| `.claude/skills/lt-execute/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
+| `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账（不 spawn 任何 agent）：`plan-next`（下一 feature + 写 feature-<id>.prompt.md，唯一写行为）+ `verify`（gate/tamper/risk/trailer → `next` 决策）+ `review-done`（verdict 机械消费：blocker→fixer / concern→carry）+ `finish`（I4 守卫 + distill prepare/done + lesson 断言），事件 schema:2 直写 run jsonl |
+| `.claude/skills/socai-run/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
 
 ## 三条设计原理
 
@@ -112,15 +120,31 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 ## attempts / infra 口径（auto 长跑）
 
-开批时 progress 记 `batch_base=<sha>`；看-diff 的门与 `diff-review` 用它当底，不用 `HEAD~1`（有 `wip(batch):` 时尤其）。
+开批时 progress 记 `batch_base=<sha>`；看-diff 的门与 `diff-review` 用它当底，不用 `HEAD~1`（有 `wip(batch):` 时尤其）。**attempts 真源 = run jsonl 的 fixer 事件数**（socai-batch verify / review-done 自动计数，不靠编排者记 progress）；fixer 的唯一触发 = **gate 红**（`reason=gate:<name>`，含内置 tree_clean/wip_head）或 **review blocker**（`reason=blocker:<ids>`）——concern/nit 永不触发 fixer（concern 由 reviewer 判 disposition 进 carry）。
 
-| 事件 | `batch<N>.attempts` | 其它 |
-|------|---------------------|------|
-| gate / review 红 → fixer | +1（封顶 3） | — |
-| 写手认输或测红放弃 | +1 | — |
+| 事件 | attempts（封顶 3） | 其它 |
+|------|--------------------|------|
+| gate 红 → fixer | +1 | fixer 事件 `reason=gate:<name>` |
+| review blocker → fixer | +1 | `reason=blocker:<ids>`；concern 按 disposition 落 carry（fix-now → `- [ ]`） |
+| 写手认输或测红放弃 | +1 | 同上 |
 | timeout / 空 stderr 的 CLI 死 | **不计** | 同批 `infra_fails` +1；累计 **2** → 停+喊人 |
+| reviewer 不可用 | **不计** | 不计 infra_fails（I12）：重试 1 次 → carry 记 `⚠️ review_unavailable`；finish 拒 done，需 `--accept-unreviewed` |
 
-`socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。
+`socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。收尾 `socai-batch finish` 守卫拒绝撒谎：carry 有 `- [ ]` / `⚠️` 行 / feature 无 gate 事件或 head≠entry.commit / fixer 未收敛 → exit 1；`run-log.sh finish` 兜底（红 gate 未清同批无 pass 拒、`--json` 缺 distill 键拒）。
+
+## 瘦身细则（B7 从 SKILL 移入的机械细节）
+
+**batch_base 治理收口**：开批 spawn 写手之前 `batch_base=$(git rev-parse HEAD)` 写 progress 一行 `batch_base=<sha>`；本批所有看-diff 的 gate / `diff-review` / `is-high-risk.sh` 一律 `LT_DIFF_BASE=$batch_base`，禁止在本批存在 `wip(batch):` 时用 `HEAD~1`（多笔 wip 会只看见最后一小段）。功能收口清 `batch_base=` 之后，编排者自己改 `plans/` / `.socai/` 的治理 commit 不得再用旧 `batch_base` 跑 whitelist / spec-sync（会把治理文档算进本批 diff）——用新 base，或依赖 whitelist / spec-sync 对 `plans/` `.socai/` 的豁免。续跑：progress 里本批 `batch_base` 还在，或 HEAD 匹配 `^wip\(batch\):`，或工作区脏 → spawn prompt 写明禁止 reset/checkout 丢改动。
+
+**verify 内置 gate 清单**（一条命令全跑，`$SOCAI_HOME/gates/` 优先，仓内 vendored 副本须实现 `LT_DIFF_BASE` 否则记 `gate_skipped:<name>`）：`tree_clean`（porcelain 除 `.socai/` 脚手架空）→ `wip_head`（非治理 commit 的 subject 命中 `^wip\(batch\):`）→ `test_gate`（FAIL_TO_PASS；**argv 是测试命令，不是 spec.md 路径**）→ `source_contract`（entry.contract 声明了才跑）→ `hack_count`（无 apps/ packages/ → n/a）→ `spec_sync`（无 specs/ → n/a；exempt 记 exempt）→ `file_whitelist`（entry 未声明 whitelist → n/a + warn）→ `contract_change`（CONTRACT_DIR 缺 → n/a）→ `TREE_NOT_RESTORED`（gate 把工作区弄脏）→ `is_high_risk`（exit 2 = gate 错误 fail）→ B7 三查：`TRAILER_MISSING` / `E2E_MISSING` / `PASSES_NOT_FLIPPED`（扫 `base..HEAD` commit body，排除 `plans/` `.socai/` 治理 commit）。diff cap：`>400` 行或 `>8` 文件 → warning `DIFF_TOO_LARGE`（只观测）。
+
+**范式强检 isChoiceApp（0.1 的 node 命令，产物 HTML 命中选择类 UI 时）**：
+```bash
+node --input-type=module -e "import{isChoiceApp}from'${SOCAI_HOME:-$HOME/.local/share/socai}/runtime/lint-smoke.mjs';import{readFileSync}from'fs';console.log(isChoiceApp(readFileSync('<产物html>','utf8')))"
+```
+只输出布尔，不读 HTML 内容、不渗漏。B7 起 `socai-batch verify` 对声明了 `entry.artifact` 的 feature 自动跑（`risk.paradigm`: choice / n/a，只记信号不 fail）；`bug-memory.md` 的「范式保底检索」段命中 → plan-next 在 spawn prompt 标 `paradigm_review: true`。
+
+**distill 质量闸**（不满足不产出）：四段齐全非空（症状/根因/修复/防回归断言）；防回归断言含可执行命令或明确禁止句式；`trigger_keywords` ≥3 且含本 run 实际出现过的词；根因未核实 → 写「待核 + 可能方向」，禁止把猜测写成事实。蒸馏器只落 lesson 文件到 `$SOCAI_LOG_ROOT/lessons/<主题kebab>.md`（frontmatter `paradigm_class` / `trigger_keywords`），**不自己 ingest**——ingest 归 `socai-batch finish --distill=done`。
 
 ## 现状 / 边界（诚实）
 

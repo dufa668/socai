@@ -1,0 +1,42 @@
+[
+  {
+    "id": "scaffold",
+    "title": "脚手架 + 冒烟",
+    "steps": ["写 repo-notes 种子", "建 smoke.sh 冒烟脚本"],
+    "test_cmd": "bash smoke.sh",
+    "risk": "low",
+    "paths": ["smoke.sh", "README.md"],
+    "whitelist": ["smoke.sh", "README.md"],
+    "spec_sync": { "exempt": "scaffold-no-spec" },
+    "tags": ["setup"],
+    "passes": false
+  },
+  {
+    "id": "add-pow",
+    "title": "实现 pow(a,b)（test-first）",
+    "steps": ["先写 test/pow.test.mjs 红点", "实现 src/pow.mjs", "翻 passes"],
+    "test_cmd": "node --test test/pow.test.mjs",
+    "e2e_cmd": "node smoke.js pow",
+    "risk": "high",
+    "paths": ["src/auth/**"],
+    "depends_on": ["scaffold"],
+    "whitelist": ["src/pow.mjs", "src/auth/**", "test/pow.test.mjs"],
+    "spec_sync": { "specs": ["specs/socai/gates.spec.md"] },
+    "contract": "kind tauri-command",
+    "artifact": "dist/app",
+    "tags": ["auth", "review-me"],
+    "spec_path": "02-add-pow.spec.md",
+    "passes": false
+  },
+  {
+    "id": "wire-ui",
+    "title": "UI 接线表单提交",
+    "steps": ["bind submit handler"],
+    "test_cmd": "node --test test/ui.test.mjs",
+    "risk": "low",
+    "depends_on": ["add-pow"],
+    "whitelist": ["src/ui.ts"],
+    "spec_sync": { "specs": ["specs/socai/orchestration.spec.md"] },
+    "passes": false
+  }
+]

@@ -12,8 +12,11 @@ import { fileURLToPath } from 'node:url';
 import './test-fixtures/bug-memory.test.mjs';
 import './test-fixtures/dir-migration.test.mjs';
 import './test-fixtures/fail-to-pass-gate.test.mjs';
+import './test-fixtures/feature-list.test.mjs';
 import './test-fixtures/gate-base.test.mjs';
 import './test-fixtures/is-high-risk.test.mjs';
+import './test-fixtures/review-verdict.test.mjs';
+import './test-fixtures/socai-batch.test.mjs';
 import './test-fixtures/source-contract.test.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -917,4 +920,31 @@ test('socai-call plan-review：同族 + CONCERNS 报告 → stdout 头 THEATER_R
     assert.match(r.stdout, /^THEATER_RISK=1\n/);
     assert.match(r.stdout, /CONCERNS/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// --- mechanical-loop B1: diff-review --format=json 的 prompt 要求 socai-verdict 围栏 ---
+test('B1 socai-call diff-review --format=json：prompt 末尾追加 socai-verdict 围栏要求（fake-agent 回显）', () => {
+  const { cfgHome, dir: cfgDir } = makePlanReviewFixtures();
+  const repo = makeDiffRepo();
+  const callLog = path.join(repo, 'calls.log');
+  const callLogPlain = path.join(repo, 'calls-plain.log');
+  try {
+    const r = runMaCall({
+      configHome: cfgHome, cwd: repo,
+      args: ['diff-review', 'HEAD~1', 'HEAD', '--format=json', '--timeout=30'],
+      env: { MA_FAKE_CALL_LOG: callLog },
+    });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const logged = readFileSync(callLog, 'utf8');
+    assert.match(logged, /你是 diff 审核者/, '回显的应是 diff-review prompt');
+    assert.match(logged, /```socai-verdict/, '--format=json 须在 prompt 追加 socai-verdict 围栏要求');
+    // 对照组：不带 --format=json 不追加（行为不变）
+    const r2 = runMaCall({
+      configHome: cfgHome, cwd: repo,
+      args: ['diff-review', 'HEAD~1', 'HEAD', '--timeout=30'],
+      env: { MA_FAKE_CALL_LOG: callLogPlain },
+    });
+    assert.equal(r2.status, 0, `stdout:\n${r2.stdout}\nstderr:\n${r2.stderr}`);
+    assert.doesNotMatch(readFileSync(callLogPlain, 'utf8'), /socai-verdict/, '默认 diff-review 不追加 verdict 协议');
+  } finally { rmSync(cfgDir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
 });

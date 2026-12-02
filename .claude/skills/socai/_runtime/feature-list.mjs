@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+/**
+ * feature-list — feature_list.json 契约校验（I7，mechanical-loop B1）。
+ *
+ * 执行单元从 Markdown 批次换成 JSON：initializer（B6）产出
+ * `.socai/<slug>/feature_list.json`，写完先过本门，非 0 不得进 executor；
+ * B3 socai-batch plan-next 也用同一 validator（initial:false，中途 passes:true 合法）。
+ *
+ * entry 契约：
+ *   { id: ^[a-z0-9-]+$ 且唯一, title, steps:[≥1], test_cmd: 非空字符串,
+ *     e2e_cmd?, risk: "low"|"high", paths?, depends_on?, whitelist?,
+ *     spec_sync?: {specs:[…]} | {exempt:token}, contract?, artifact?, tags?,
+ *     spec_path?, passes:false, commit? }
+ *   非 trivial entry（risk:high；diff 规模的 triviality 由 initializer 判断）：
+ *   whitelist 与 spec_sync 必填——B3 verify 从 entry 合成 gate 参数（03）。
+ *
+ * errors（fail）：缺必填字段 / 类型错 / 重复 id / depends_on 引用不存在或有环 /
+ *   初始文件含 passes:true（initializer 产出时）
+ * warnings（不 fail）：test_cmd 为裸 npm test|pnpm test|cargo test|go test .
+ *   （无路径/过滤器）→ TEST_CMD_BROAD:<id>
+ *
+ * 零依赖（node 内建）。CLI：
+ *   node feature-list.mjs <file>
+ *     exit 0 = ok（warnings 仍列 stderr）；exit 1 = errors 非空或文件不是合法 JSON；
+ *     exit 2 = 缺参数 / 读文件失败
+ */
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const ID_RE = /^[a-z0-9-]+$/;
+
+/** 裸测试命令（无路径/过滤器）→ 只警告不拒：initializer 应消除它（B6）。 */
+const BROAD_TEST_CMDS = new Set(['npm test', 'pnpm test', 'cargo test', 'go test .']);
+
+const OPTIONAL_STRINGS = ['e2e_cmd', 'contract', 'artifact', 'spec_path', 'commit'];
+const OPTIONAL_STRING_ARRAYS = ['paths', 'whitelist', 'tags', 'depends_on'];
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function checkOptionalString(e, key, who, errors) {
+  if (e[key] === undefined) return;
+  if (typeof e[key] !== 'string' || !e[key].trim()) {
+    errors.push(`${who}: 可选字段 ${key} 若填必须是非空字符串`);
+  }
+}
+
+function checkOptionalStringArray(e, key, who, errors) {
+  if (e[key] === undefined) return;
+  if (!Array.isArray(e[key]) || e[key].length === 0 || !e[key].every((x) => typeof x === 'string' && x.trim())) {
+    errors.push(`${who}: 可选字段 ${key} 若填必须是 ≥1 条非空字符串的数组`);
+  }
+}
+
+/** DFS 找 depends_on 环，返回环路径（如 [a,b,c,a]）或 null；只报第一个环（确定性：按 entry 顺序）。 */
+function findDependsOnCycle(order, depsOf) {
+  const WHITE = 0;
+  const GRAY = 1;
+  const BLACK = 2;
+  const color = new Map();
+  const stack = [];
+  let cycle = null;
+  const dfs = (id) => {
+    color.set(id, GRAY);
+    stack.push(id);
+    for (const dep of depsOf(id)) {
+      if (cycle) return true;
+      const c = color.get(dep) ?? WHITE;
+      if (c === GRAY) {
+        cycle = stack.slice(stack.indexOf(dep)).concat(dep);
+        return true;
+      }
+      if (c === WHITE && dfs(dep)) return true;
+    }
+    stack.pop();
+    color.set(id, BLACK);
+    return false;
+  };
+  for (const id of order) {
+    if ((color.get(id) ?? WHITE) === WHITE && dfs(id)) break;
+  }
+  return cycle;
+}
+
+/**
+ * 校验 feature_list。
+ * @param {unknown} obj 已 JSON.parse 的 feature_list
+ * @param {{initial?: boolean}} opts initial=true（默认，initializer 产出）时 passes:true 报错；
+ *   B3 plan-next 对中途列表传 initial:false（executor 翻 passes 合法，I8 只许改 passes/commit）
+ * @returns {{ok: boolean, errors: string[], warnings: string[]}}
+ */
+export function validateFeatureList(obj, { initial = true } = {}) {
+  const errors = [];
+  const warnings = [];
+  if (!Array.isArray(obj)) {
+    errors.push(`顶层必须是数组，实际 ${obj === null ? 'null' : typeof obj}`);
+    return { ok: false, errors, warnings };
+  }
+
+  const indexOf = new Map(); // 合法 id → 首个出现下标（查重复）
+  const rawIds = new Set(); // 所有字符串 id（查 depends_on 引用，坏 id 自有报错不重复罚）
+  const depEdges = new Map(); // id → depends_on 数组（查环）
+  const idOrder = [];
+
+  for (let i = 0; i < obj.length; i += 1) {
+    const e = obj[i];
+    const label = `entry[${i}]`;
+    if (!isPlainObject(e)) {
+      errors.push(`${label}: 必须是对象`);
+      continue;
+    }
+    const id = typeof e.id === 'string' ? e.id.trim() : '';
+    const who = id ? `${label} (id=${id})` : label;
+
+    if (!id) errors.push(`${who}: 缺必填字段 id`);
+    else if (!ID_RE.test(id)) errors.push(`${who}: id 必须匹配 ^[a-z0-9-]+$`);
+    else if (indexOf.has(id)) errors.push(`${who}: 重复 id（与 entry[${indexOf.get(id)}] 冲突）`);
+    else indexOf.set(id, i);
+
+    if (typeof e.title !== 'string' || !e.title.trim()) errors.push(`${who}: 缺/空必填字段 title`);
+    if (!Array.isArray(e.steps) || e.steps.length < 1 || !e.steps.every((s) => typeof s === 'string' && s.trim())) {
+      errors.push(`${who}: steps 必须是 ≥1 条非空字符串的数组`);
+    }
+    if (typeof e.test_cmd !== 'string' || !e.test_cmd.trim()) {
+      errors.push(`${who}: 缺/空必填字段 test_cmd（verify 要机械跑它，I7）`);
+    } else if (BROAD_TEST_CMDS.has(e.test_cmd.trim())) {
+      warnings.push(`TEST_CMD_BROAD:${id || label}`);
+    }
+    if (e.risk !== 'low' && e.risk !== 'high') errors.push(`${who}: risk 必须是 "low"|"high"`);
+    if (typeof e.passes !== 'boolean') errors.push(`${who}: 缺必填字段 passes（boolean）`);
+    else if (initial && e.passes) {
+      errors.push(`${who}: 初始 feature_list 的 passes 必须是 false（翻 passes 是 executor 收工的事，I8）`);
+    }
+
+    for (const key of OPTIONAL_STRINGS) checkOptionalString(e, key, who, errors);
+    for (const key of OPTIONAL_STRING_ARRAYS) checkOptionalStringArray(e, key, who, errors);
+
+    if (e.spec_sync !== undefined) {
+      const s = e.spec_sync;
+      const hasSpecs = isPlainObject(s)
+        && Array.isArray(s.specs) && s.specs.length > 0
+        && s.specs.every((x) => typeof x === 'string' && x.trim());
+      const hasExempt = isPlainObject(s) && typeof s.exempt === 'string' && !!s.exempt.trim();
+      if (hasSpecs === hasExempt) {
+        errors.push(`${who}: spec_sync 必须二选一：非空 {specs:[…]} 或 {exempt:token}`);
+      }
+    }
+
+    // 非 trivial（risk:high）必填 whitelist + spec_sync：B3 verify 从 entry 合成 gate 参数
+    if (e.risk === 'high') {
+      if (!Array.isArray(e.whitelist) || e.whitelist.length === 0) {
+        errors.push(`${who}: risk:high（非 trivial）必须填 whitelist（B3 verify 从 entry 合成 gate 参数，I7）`);
+      }
+      if (e.spec_sync === undefined) {
+        errors.push(`${who}: risk:high（非 trivial）必须填 spec_sync（I7）`);
+      }
+    }
+
+    if (id && ID_RE.test(id) && !rawIds.has(id)) {
+      rawIds.add(id);
+      idOrder.push(id);
+    }
+    if (Array.isArray(e.depends_on)) depEdges.set(id, e.depends_on);
+  }
+
+  // depends_on 引用存在性
+  for (const [id, deps] of depEdges) {
+    const who = `entry[${indexOf.get(id) ?? '?'}] (id=${id})`;
+    const seen = new Set();
+    for (const ref of deps) {
+      if (!rawIds.has(ref) && !seen.has(ref)) {
+        errors.push(`${who}: depends_on 引用不存在的 id "${ref}"`);
+        seen.add(ref);
+      }
+    }
+  }
+
+  // depends_on 环
+  const cycle = findDependsOnCycle(idOrder, (id) => (depEdges.get(id) || []).filter((d) => rawIds.has(d)));
+  if (cycle) errors.push(`depends_on 有环: ${cycle.join(' -> ')}`);
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+/** CLI 入口（可测）：返回退出码，不直接 process.exit。 */
+export function runCli(argv) {
+  const file = argv[0];
+  if (!file) {
+    process.stderr.write('usage: node feature-list.mjs <file>\n');
+    return 2;
+  }
+  let raw;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (e) {
+    process.stderr.write(`feature-list: 读文件失败 ${file}: ${e.message}\n`);
+    return 2;
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    process.stderr.write(`feature-list: 不是合法 JSON: ${e.message}\n`);
+    return 1;
+  }
+  const r = validateFeatureList(data);
+  for (const msg of r.errors) process.stderr.write(`error: ${msg}\n`);
+  for (const msg of r.warnings) process.stderr.write(`warning: ${msg}\n`);
+  process.stderr.write(`feature-list: ${r.ok ? 'ok' : 'invalid'}（errors=${r.errors.length} warnings=${r.warnings.length}）\n`);
+  return r.ok ? 0 : 1;
+}
+
+// realpathSync：经 symlink 调用时 argv[1] 是软链路径、import.meta.url 是真实路径（同 socai-call.mjs:363）。
+const isMain = (() => {
+  try {
+    return process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+if (isMain) process.exit(runCli(process.argv.slice(2)));

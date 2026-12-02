@@ -1,0 +1,1947 @@
+#!/usr/bin/env node
+/**
+ * socai-batch — mechanical-loop B3/B4：批循环机械记账（plan-next / verify / review-done / finish）。
+ * 零依赖 node 内建。**不 spawn 任何 agent**（铁律：finish 的 distill 只 prepare，spawn 归编排者）。
+ *
+ * 把「编排者 LLM 读协议做记账」换成脚本：选下一个 feature、跑 gate、判风险、消费 review verdict、
+ * 收尾守卫、写 schema:2 事件。决策永远在 stdout 单行 JSON 的 `next` 字段里，编排者只读它。
+ *
+ * 用法：
+ *   node socai-batch.mjs plan-next --slug S [--cwd P]
+ *     读 `.socai/S/feature_list.json`（B1 validator，initial:false）选第一条 passes:false 且
+ *     depends_on 全 passes:true 的 entry；无 JSON 而 progress.md 有批次表 → Markdown 退路（债 #1，只读）。
+ *     B7 起有唯一写行为：json 命中时写 `.socai/S/feature-<id>.prompt.md`（首行 `risk:` / 次行 `tags:`，
+ *     外部模式 extractRiskField 只认 ^risk: 行），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 +
+ *     `<gate-summary>` 占位 + paradigm_review（bug-memory 范式命中时）——spawn 直接引用，编排者不再拼 prompt。
+ *     **仍不 spawn 任何 agent**。stdout 单行 JSON：
+ *       {next:"<id>", source:"json", feature:{…}, remaining:N, spawn_prompt_path, paradigm_review?}
+ *       / {next:"none", remaining:N} / {next:"<id>", source:"markdown", …}（退路不写 prompt）
+ *
+ *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
+ *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
+ *     前置即 gate：tree_clean / wip_head（WIP、脏树不是 exit 2 死路，是 gate:<name> → fixer 吃封顶 3）。
+ *     tamper 先于一切 eval（I8：对比 feature_list.orig.json，除 passes|commit 外字段）。
+ *     B7 追加（gate 序列之后，fail-fast 不遮真因）：entry 存在时扫 `git log $base..HEAD --format=%B`
+ *     非 plans/.socai/ 治理 commit 的 body——缺 `Test-Cmd:` trailer → fail `TRAILER_MISSING`；
+ *     entry.e2e_cmd 存在而缺 `E2E: pass` → fail `E2E_MISSING`（查 range 不查 -1，编排者治理 commit
+ *     在后即假红，review #16②）；entry.passes 仍 false → fail `PASSES_NOT_FLIPPED`。
+ *     entry.artifact 存在 → 产物 html 跑 isChoiceApp（lint-smoke.mjs，只记信号不 fail）：
+ *     选择类 UI → `risk.paradigm="choice"`，非选择类 → `"n/a"`（review #16③：plan-next 时产物还不存在）。
+ *     从 entry 合成临时 spec `.socai/S/.verify/<id>.spec.md` 喂 socai-run gate（I2：只调用不改 gate）。
+ *     gate 目录解析：`$SOCAI_HOME/gates/` 优先；用仓内副本前 grep LT_DIFF_BASE（旧 vendored gate 对
+ *     已 commit diff 假绿，lesson socai-whitelist-committed-diff），否则记 gate_skipped:<name> 跳过。
+ *     is-high-risk exit 2 = gate 错误（fail）；>300 行为补充信号。
+ *     决策 → 自己 append gate / fixer 事件（run-log.sh，schema:2，origin:"batch"，feature 走 --json payload）。
+ *
+ *   node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]
+ *                                     [--verdict-json '<json>'] [--reviewer <id>] [--batch N] [--cwd P]
+ *     reviewer 交卷后的机械消费（B4a，I5 blocker-only）。verdict 来源：
+ *     `--verdict-file`（默认 `.socai/S/.review/<feature>.json`，reviewer 按 B1 协议 Bash 落盘）
+ *     > `--verdict-json`（attended 兜底；文件缺失或解析失败时回落）> 解析失败 → review_unavailable。
+ *     决策表：blocker>0 → fixer 事件 reason=blocker:<ids>（attempts 真源 = jsonl 含 gate 触发的，>3 → STOP
+ *     fixer_exhausted）；concern disposition（fix-now → carry `- [ ]` / defer → `- [~]` / accept → 只进事件）
+ *     → next；APPROVE → next。review_unavailable（I12）不计 infra_fails：第 1 次 → review_retry（全量），
+ *     第 2 次 → carry 追加 `⚠️ review_unavailable <feature>` + next（不 STOP）。
+ *     自己 append review 事件（schema:2：verdict/blocker/concern/nit/topics≤5/delta/reviewer）+
+ *     progress.md 镜像一行 + `.socai/S/carry.md`。stdout：{next, attempts, carry_count, reason?}。
+ *
+ *   node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]
+ *                               [--distill=prepare|skip|done] [--accept-unreviewed] [--json '{…}'] [--cwd P]
+ *     收尾守卫（B4b，I4）。done 四前置（任一不满足 → exit 1 列出哪条）：全 feature passes:true；
+ *     每 feature ≥1 条 gate 事件且最后一条 pass 且 head==entry.commit（否则 NO_GATE_EVENT/HEAD_MISMATCH）；
+ *     carry 无 `- [ ]`（`[~]` 合法；`⚠️ review_unavailable` 行需 --accept-unreviewed）；无未收敛 fixer。
+ *     blocked|aborted 无前置但 --reason 必填。distill 三段式：prepare（默认）机械判定 required/skipped_clean，
+ *     required 时拼 distill prompt 落 `.socai/S/distill.prompt.md` 并返回 next:"distill"（**不收口不 spawn**）；
+ *     done 扫 lessons 新文件 → bug-memory.sh ingest → 计数；skip 显式跳过。3 条 lesson 防回归断言机械检查
+ *     进 run_finish 的 lesson_assertions（违规必须出现、不阻塞）。最终调 run-log.sh finish --json
+ *     必带 {reason, distill, carry_open, attempts_total, features_total, features_passed, unreviewed}。
+ *
+ *   node socai-batch.mjs report [--run <id> | --all | --last N] [--json]
+ *     eval 度量（B8）：读 $SOCAI_LOG_ROOT/runs/*.jsonl 算 9 指标出表，对照 docs/socai-eval-baseline.md。
+ *     **jsonl 只读**；schema:1 旧事件内存归一后参与计算（scripts_check→result、fixer attempt/round→attempts、
+ *     缺 feature 用 batch:N、concerns_topics→topics、run-3 多键 gate test_gate/hack_count/commit_msg 各自 pass、
+ *     spawn 用 role:reviewer|executor）——输出 `schema:"1→2"`。指标：total_min（run_start→run_finish，
+ *     >2h 事件 gap 拆 gap_min 不计工时；无 run_finish 或 aborted → unfinished:true）、exec_min（executor spawn
+ *     → 下一条 gate/review；run 无 spawn 事件回退 batch_start→下一条 gate/review，标 exec_fallback）、
+ *     review_min/rounds（gate/fixer/reviewer-spawn → 连续 review 类事件含 review 类 infra，止于最后一条；
+ *     verdict unavailable 单列不计轮）、fixer_min/rounds（fixer → 下一条 gate）、human_stops（run_finish
+ *     blocked|aborted=1、done=0、无 run_finish=1，附 stop_reason）、final_gate_green（组=feature 缺省 batch，
+ *     组内红 gate 其后同组无 pass → false，I4 口径泛化）、distill（run_finish.distill 归一）、recall（status,hits）、
+ *     review_trigger_rate（review_required:true 的 gate / 全部 gate）。输出：人读表 → stderr（恒）；
+ *     --json → stdout 单行 {runs:[…], count}；同时覆盖写 $SOCAI_LOG_ROOT/REPORT.md。默认 --all；
+ *     --run 匹配 run_id 全等或唯一前缀。
+ *
+ * 退出码：0 = 跑完（决策在 stdout JSON），2 = 用法错（不记事件），1 = 内部错误 / 前置拒绝。
+ */
+import { spawnSync } from 'node:child_process';
+import {
+  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
+import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+const USAGE = [
+  '用法: node socai-batch.mjs plan-next --slug S [--cwd P]',
+  '      node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]',
+  '                                 [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]',
+  '      node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]',
+  '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
+  '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
+  '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
+  '      node socai-batch.mjs report [--run <id> | --all | --last N] [--json]',
+].join('\n');
+
+const TAIL_MAX = 20;
+const FIXER_CAP = 3;
+
+// ---------- 小工具 ----------
+
+function defaultSocaiHome(env) {
+  return env.SOCAI_HOME || path.join(env.HOME || '/root', '.local/share/socai');
+}
+
+function logRoot(env) {
+  return env.SOCAI_LOG_ROOT || path.join(defaultSocaiHome(env), 'logs');
+}
+
+function git(args, cwd, env = process.env) {
+  return spawnSync('git', args, { cwd, encoding: 'utf8', env });
+}
+
+/** tail 截断（≤TAIL_MAX 行，去尾空行）。 */
+function tailLines(text, max = TAIL_MAX) {
+  const lines = String(text || '').split('\n').map((l) => l.replace(/\s+$/, ''));
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines.slice(-max);
+}
+
+/** 单行 JSON 写出（JSON.stringify 转义换行，stdout 恒单行可 parse）。 */
+function writeJson(out, obj) {
+  out.write(`${JSON.stringify(obj)}\n`);
+}
+
+// ---------- 参数解析 ----------
+
+const FLAG_KEYS = new Set([
+  'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
+  'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
+  'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
+  'run', 'all', 'last', // report (B8)
+]);
+const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
+
+/**
+ * `--key value` 成对解析；布尔 flag（--accept-unreviewed；report 的 --json/--all 经 extraBool 注入，
+ * 不与 finish 取值的 --json 冲突）不带值；`--key=value` 等号形式（如 --distill=prepare）也认。
+ * 未知 flag / 缺值 → 抛用法错。
+ */
+export function parseFlags(rest, extraBool = []) {
+  const boolFlags = extraBool.length > 0 ? new Set([...BOOL_FLAGS, ...extraBool]) : BOOL_FLAGS;
+  const opts = {};
+  for (let i = 0; i < rest.length; i += 1) {
+    const raw = rest[i];
+    if (!raw.startsWith('--')) throw new Error(`未知或缺值参数: ${raw}`);
+    let key = raw.slice(2);
+    let val;
+    const eq = key.indexOf('=');
+    if (eq >= 0) {
+      val = key.slice(eq + 1);
+      key = key.slice(0, eq);
+    }
+    if (!FLAG_KEYS.has(key)) throw new Error(`未知或缺值参数: ${raw}`);
+    if (boolFlags.has(key)) {
+      opts[key] = true;
+      continue;
+    }
+    if (val === undefined) {
+      val = rest[i + 1];
+      if (val === undefined) throw new Error(`参数 --${key} 缺值`);
+      i += 1;
+    }
+    opts[key] = val;
+  }
+  return opts;
+}
+
+// ---------- plan-next ----------
+
+/** 选第一条 passes:false 且 depends_on 全 passes:true 的 entry（数组序，无则 null）。 */
+export function selectNextEntry(entries) {
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  for (const e of entries) {
+    if (e.passes) continue;
+    const deps = Array.isArray(e.depends_on) ? e.depends_on : [];
+    if (deps.every((d) => byId.get(d)?.passes === true)) return e;
+  }
+  return null;
+}
+
+/** progress.md 批次表（债 #1 Markdown 退路）：`| B1 | 主题 | … |` 行，✅/✓/done 判 done。 */
+export function parseBatchTable(text) {
+  const rows = [];
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.trim();
+    if (!line.startsWith('|') || !line.endsWith('|')) continue;
+    const cells = line.slice(1, -1).split('|').map((c) => c.trim());
+    if (!/^(B?\d+)$/i.test(cells[0] || '')) continue; // 表头 / 分隔行 / 非批次行
+    const done = cells.slice(1).some((c) => /✅|✓|☑|\bdone\b/i.test(c));
+    rows.push({ id: cells[0], title: cells[1] || '', done });
+  }
+  return rows;
+}
+
+/**
+ * bug-memory.md 范式强检（机械信号，B7）：`## 范式保底检索` 段存在且含实质命中行
+ * （非标题、非「（…无命中）」「（…跳过）」占位）→ true。文件缺失 / 无该段 → false。
+ */
+export function paradigmHit(bugMemPath) {
+  let text;
+  try {
+    text = readFileSync(bugMemPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const idx = text.lastIndexOf('## 范式保底检索');
+  if (idx < 0) return false;
+  return text.slice(idx).split('\n').slice(1).some((line) => {
+    const t = line.trim();
+    if (!t || t.startsWith('##')) return false;
+    return !/（[^）]*无命中[^）]*）/.test(t) && !/（[^）]*跳过[^）]*）/.test(t);
+  });
+}
+
+/**
+ * spawn prompt（B7）：编排者 spawn executor 时直接引用的文件内容。
+ * **首行 `risk: high|low`、次行 `tags: …`**——外部模式 socai-backends.mjs 的 extractRiskField
+ * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
+ * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + `<gate-summary>` 占位。
+ */
+export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = {}) {
+  const e = entry || {};
+  const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
+  const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
+  const lines = [
+    `risk: ${e.risk || 'low'}`,
+    `tags: ${tags}`,
+    '',
+    `# feature ${e.id} — ${e.title || ''}`,
+    '',
+    '## entry 全文（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
+    ...(Array.isArray(e.steps) && e.steps.length
+      ? ['- steps:'].concat(e.steps.map((s) => `  - ${s}`))
+      : ['- steps:（无）']),
+    `- test_cmd: \`${testCmd}\``,
+    ...(e.e2e_cmd ? [`- e2e_cmd: \`${e.e2e_cmd}\``] : ['- e2e_cmd: （无 → commit trailer 记 `E2E: n/a`）']),
+    ...(Array.isArray(e.paths) && e.paths.length ? [`- paths: ${e.paths.join(', ')}`] : []),
+    ...(Array.isArray(e.whitelist) && e.whitelist.length ? [`- whitelist: ${e.whitelist.join(', ')}`] : []),
+    ...(e.spec_sync ? [`- spec_sync: ${JSON.stringify(e.spec_sync)}`] : []),
+    ...(e.contract ? [`- contract: ${e.contract}`] : []),
+    ...(e.artifact ? [`- artifact: ${e.artifact}`] : []),
+    ...(e.spec_path ? [`- spec_path: ${e.spec_path}`] : []),
+    ...(paradigmReview ? ['- paradigm_review: true（bug-memory.md 范式保底检索命中 → 开工必读其教训段，防控件范式类复发）'] : []),
+    '',
+    '## 环境输入（开工仪式见 .claude/agents/socai-executor.md）',
+    `- 仓目录: ${cwd}`,
+    `- 分支: socai/${slug}`,
+    `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
+    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
+    '',
+    '## 验收命令（commit 前真跑，全绿才许 commit）',
+    `- test_cmd: \`${testCmd}\`（commit trailer \`Test-Cmd: ${testCmd}\`）`,
+    ...(e.e2e_cmd
+      ? [`- e2e_cmd: \`${e.e2e_cmd}\`（commit trailer \`E2E: pass ${e.e2e_cmd}\`）`]
+      : ['- e2e_cmd: 无（commit trailer 记 `E2E: n/a`）']),
+    '',
+    '<gate-summary>',
+    '（占位：编排者 verify 后按需补——哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule）',
+    '</gate-summary>',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+function runPlanNext(opts, { env, out, err }) {
+  if (!opts.slug) {
+    err.write(`${USAGE}\nplan-next: 缺 --slug\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(dir, 'feature_list.json');
+
+  if (existsSync(flPath)) {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`plan-next: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    const v = validateFeatureList(data, { initial: false });
+    for (const msg of v.errors) err.write(`error: ${msg}\n`);
+    for (const msg of v.warnings) err.write(`warning: ${msg}\n`);
+    if (!v.ok) {
+      err.write(`plan-next: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
+      return 2;
+    }
+    const remaining = data.filter((e) => e.passes === false).length;
+    const next = selectNextEntry(data);
+    if (!next) {
+      writeJson(out, { next: 'none', source: 'json', remaining });
+      return 0;
+    }
+    // B7 唯一写行为：spawn prompt 落盘（markdown 退路不写——没有 entry 全文可给）
+    const paradigmReview = paradigmHit(path.join(dir, 'bug-memory.md'));
+    const promptPath = path.join(dir, `feature-${next.id}.prompt.md`);
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(promptPath, buildSpawnPrompt(opts.slug, next, { cwd, paradigmReview }));
+    } catch (e) {
+      err.write(`plan-next: spawn prompt 写入失败 ${promptPath}: ${e.message}\n`);
+      return 1;
+    }
+    writeJson(out, {
+      next: next.id,
+      source: 'json',
+      feature: next,
+      remaining,
+      spawn_prompt_path: promptPath,
+      ...(paradigmReview ? { paradigm_review: true } : {}),
+    });
+    return 0;
+  }
+
+  // 债 #1：B6 前旧 run / socai-plan 产物的 Markdown 批次表退路
+  const progressPath = path.join(dir, 'progress.md');
+  if (!existsSync(progressPath)) {
+    err.write(`plan-next: 无 ${flPath} 且无 ${progressPath}（先跑 initializer / socai-plan）\n`);
+    return 2;
+  }
+  const rows = parseBatchTable(readFileSync(progressPath, 'utf8'));
+  if (rows.length === 0) {
+    err.write(`plan-next: 无 feature_list.json 且 progress.md 无批次表\n`);
+    return 2;
+  }
+  const pending = rows.filter((r) => !r.done);
+  if (pending.length === 0) {
+    writeJson(out, { next: 'none', source: 'markdown', remaining: 0 });
+    return 0;
+  }
+  err.write(`⚠️ plan-next: feature_list.json 缺失，退回 progress.md 批次表（债 #1 TODO(socai-debt)，B6 后应消失）\n`);
+  writeJson(out, {
+    next: pending[0].id,
+    source: 'markdown',
+    feature: { id: pending[0].id, title: pending[0].title },
+    remaining: pending.length,
+  });
+  return 0;
+}
+
+// ---------- verify：路径解析 ----------
+
+/**
+ * socai-run gate 脚本解析（03 spec 修订③）：`$SOCAI_HOME/gates/` 优先；仓内 vendored 副本用前
+ * 必须含 LT_DIFF_BASE（旧 gate 只看工作区，clean tree 假绿），否则 gate_skipped。
+ * @returns {{path:string} | {skipped:string}} skipped 时带原因（'missing' | 'stale-no-LT_DIFF_BASE'）
+ */
+export function resolveGate(scriptName, cwd, env) {
+  const home = path.join(defaultSocaiHome(env), 'gates', scriptName);
+  if (existsSync(home)) return { path: home };
+  const vendored = path.join(cwd, '.claude', 'skills', 'socai-run', 'references', 'gates', scriptName);
+  if (existsSync(vendored)) {
+    if (readFileSync(vendored, 'utf8').includes('LT_DIFF_BASE')) return { path: vendored };
+    return { skipped: `仓内副本 ${scriptName} 未实现 LT_DIFF_BASE（对已 commit diff 假绿）` };
+  }
+  return { skipped: `gate 脚本不存在（$SOCAI_HOME/gates 与仓内副本都缺）` };
+}
+
+/**
+ * socai runtime 脚本解析（run-log.sh / is-high-risk.sh / check-source-contract.sh）：
+ * 目标仓 vendored → 本仓（socai-batch.mjs 所在 repo，经 symlink 安装也成立）→ $SOCAI_HOME/runtime。
+ */
+export function resolveRuntime(scriptName, cwd, env) {
+  const candidates = [
+    path.join(cwd, '.claude', 'skills', 'socai', '_runtime', scriptName),
+    path.join(SCRIPT_DIR, '.claude', 'skills', 'socai', '_runtime', scriptName),
+    path.join(defaultSocaiHome(env), 'runtime', scriptName),
+  ];
+  return candidates.find((p) => existsSync(p)) || null;
+}
+
+// ---------- verify：tamper（I8） ----------
+
+/** 对比 current 与 orig（按 id 对齐），除 passes|commit 外任何字段 diff → 问题清单。 */
+export function tamperDiff(current, orig) {
+  const issues = [];
+  if (!Array.isArray(current) || !Array.isArray(orig)) return ['feature_list 顶层必须是数组'];
+  const cur = new Map(current.map((e) => [e && e.id, e]));
+  const base = new Map(orig.map((e) => [e && e.id, e]));
+  for (const [id] of base) if (!cur.has(id)) issues.push(`entry 缺失: ${id}`);
+  for (const [id] of cur) if (!base.has(id)) issues.push(`entry 新增: ${id}`);
+  for (const [id, e] of cur) {
+    const o = base.get(id);
+    if (!o) continue;
+    const keys = new Set([...Object.keys(e), ...Object.keys(o)]);
+    for (const k of keys) {
+      if (k === 'passes' || k === 'commit') continue; // I8：executor 只许翻 passes / 填 commit
+      if (JSON.stringify(e[k]) !== JSON.stringify(o[k])) {
+        issues.push(`${id}.${k}: 被改动（仅 passes|commit 许改）`);
+      }
+    }
+  }
+  return issues;
+}
+
+// ---------- verify：合成临时 spec（I2：喂参不是替代） ----------
+
+export function synthesizeSpec(feature, entry, testCmd) {
+  const e = entry || {};
+  const head = [
+    `# ${feature} — ${e.title || '（无 entry：Markdown/降级模式）'}`,
+    '',
+    `risk: ${e.risk || 'low'}`,
+    `tags: ${(Array.isArray(e.tags) ? e.tags : []).join(', ')}`,
+  ];
+  if (e.artifact) head.push(`acceptance.artifact: ${e.artifact}`);
+  if (e.contract === 'none') head.push('contract: none');
+  else if (e.contract) head.push('contract:', e.contract);
+
+  let specSync = '（未声明）';
+  if (e.spec_sync && Array.isArray(e.spec_sync.specs)) {
+    specSync = e.spec_sync.specs.map((s) => `- \`${s}\``).join('\n');
+  } else if (e.spec_sync && e.spec_sync.exempt) {
+    specSync = `N/A\nspec-sync: exempt=${e.spec_sync.exempt}`;
+  }
+  let whitelist = '（未声明）';
+  if (Array.isArray(e.whitelist) && e.whitelist.length > 0) {
+    whitelist = e.whitelist.map((w) => `- \`${w}\``).join('\n');
+  }
+  return [
+    ...head,
+    '',
+    '## Spec（行为契约）',
+    ...(Array.isArray(e.steps) && e.steps.length ? e.steps.map((s) => `- ${s}`) : ['- （无 entry）']),
+    '',
+    '## Test（先行）',
+    `- \`${testCmd}\``,
+    '',
+    '## Spec 同步',
+    specSync,
+    '',
+    '## 涉及文件白名单',
+    whitelist,
+    '',
+  ].join('\n');
+}
+
+// ---------- verify：事件 ----------
+
+function readRunId(env, slug) {
+  try {
+    return readFileSync(path.join(logRoot(env), 'current', slug), 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** attempts 真源 = jsonl：当前 run 已有 fixer 事件数（读不到 → 0）。 */
+export function countFixerEvents(env, slug) {
+  const runId = readRunId(env, slug);
+  if (!runId) return 0;
+  try {
+    const lines = readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8').split('\n');
+    return lines.filter((l) => {
+      if (!l.trim()) return false;
+      try { return JSON.parse(l).type === 'fixer'; } catch { return false; }
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+
+function logEvent(type, payload, { slug, batch, cwd, env, err }) {
+  const runLog = resolveRuntime('run-log.sh', cwd, env);
+  if (!runLog) {
+    err.write(`⚠️ run-log.sh 不可用（$SOCAI_HOME/runtime 与仓内副本都缺），${type} 事件未记\n`);
+    return;
+  }
+  const args = ['event', '--slug', slug, '--type', type];
+  if (batch !== undefined) args.push('--batch', batch);
+  args.push('--json', JSON.stringify(payload));
+  const r = spawnSync('bash', [runLog, ...args], { cwd, encoding: 'utf8', env });
+  if (r.status !== 0) {
+    err.write(`⚠️ run-log ${type} 事件失败: ${(r.stderr || '').trim() || `exit ${r.status}`}\n`);
+  }
+}
+
+// ---------- review-done / finish：jsonl 与 carry 读取 ----------
+
+/** 当前 run 的全部事件（坏行跳过；无指针/读不到 → null）。 */
+function readEvents(env, slug) {
+  const runId = readRunId(env, slug);
+  if (!runId) return null;
+  try {
+    return readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8')
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => {
+        try { return JSON.parse(l); } catch { return null; }
+      })
+      .filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+const CARRY_HEADER = '# carry — review 遗留（socai-batch review-done 维护；`[x]` 由 sweep feature 收工划）';
+
+function readCarryLines(carryPath) {
+  try {
+    return readFileSync(carryPath, 'utf8').split('\n');
+  } catch {
+    return null;
+  }
+}
+
+/** carry 条目数（`- [.]` 任意状态 + `⚠️` 行）。 */
+export function countCarryEntries(carryPath) {
+  const lines = readCarryLines(carryPath);
+  if (!lines) return 0;
+  return lines.filter((l) => /^\s*(- \[.\]|⚠️)/.test(l)).length;
+}
+
+/**
+ * carry 行（04a 格式）：`- [ ]|[~] [<feature>] <id> <severity> <file:line> <title>`。
+ * state ' ' = fix-now（`- [ ]`），'~' = defer（`- [~]`）。
+ */
+export function carryLine(state, feature, f) {
+  const loc = f.file + (Number.isFinite(f.line) ? `:${f.line}` : '');
+  return `- [${state}] [${feature}] ${f.id} ${f.severity || 'n/a'} ${loc} ${f.title}`.replace(/\s+$/, '');
+}
+
+/** carry 追加（新文件先落表头）。去重：同 feature+id 已在（任意状态）/ ⚠️ 行全等 → 跳过。 */
+function appendCarry(carryPath, adds) {
+  const existing = (readCarryLines(carryPath) || [CARRY_HEADER, '']).filter((l) => l.trim() !== '');
+  const body = [...existing];
+  let skipped = 0;
+  for (const add of adds) {
+    const m = /^- \[.\] \[(.+?)\] (\S+) /.exec(add);
+    const dup = m
+      ? body.some((l) => l.includes(`[${m[1]}] ${m[2]} `))
+      : body.some((l) => l.trim() === add.trim());
+    if (dup) {
+      skipped += 1;
+      continue;
+    }
+    body.push(add);
+  }
+  mkdirSync(path.dirname(carryPath), { recursive: true });
+  writeFileSync(carryPath, `${body.join('\n')}\n`);
+  return {
+    count: body.filter((l) => /^\s*(- \[.\]|⚠️)/.test(l)).length,
+    added: adds.length - skipped,
+    skipped,
+  };
+}
+
+/** carry 状态（finish I4 前置③用）：open=`- [ ]`（fix-now 未清）、unreviewed=`⚠️ review_unavailable`。 */
+function carryStats(carryPath) {
+  const lines = readCarryLines(carryPath);
+  if (!lines) return { exists: false, open: [], deferred: 0, unreviewed: [] };
+  return {
+    exists: true,
+    open: lines.filter((l) => /^\s*- \[ \]/.test(l)),
+    deferred: lines.filter((l) => /^\s*- \[~\]/.test(l)).length,
+    unreviewed: lines.filter((l) => /^\s*⚠️\s*review_unavailable\b/.test(l)),
+  };
+}
+
+/** progress.md 镜像一行（review-done 决策落 spine；文件缺则建）。 */
+function mirrorProgress(slugDir, line, err) {
+  try {
+    mkdirSync(slugDir, { recursive: true });
+    appendFileSync(path.join(slugDir, 'progress.md'), `${line}\n`);
+  } catch (e) {
+    err.write(`⚠️ progress.md 镜像失败: ${e.message}\n`);
+  }
+}
+
+/**
+ * reviewer 未给 topics 时从 blocker/concern 标题机械派生弱点主题词（去停用词，保序去重）。
+ * 事件层由调用方截 ≤5。
+ */
+const TOPIC_STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'for', 'with', 'is', 'are', 'be', 'not',
+  'no', 'yes', 'when', 'then', 'but', 'if', 'it', 'its', 'this', 'that', 'at', 'as', 'by', 'from',
+  'use', 'using', 'can', 'may', 'should', 'must', 'do', 'does', 'did', 'will', 'was', 'were',
+  '在', '的', '了', '是', '不', '有', '和', '与', '或', '对', '为', '被', '把', '等', '中', '上', '下',
+]);
+
+export function deriveTopics(verdict) {
+  const words = [];
+  const seen = new Set();
+  for (const f of [...(verdict.blocker || []), ...(verdict.concern || [])]) {
+    const t = String(f.title || '').toLowerCase();
+    for (const w of t.split(/[^a-z0-9一-鿿]+/)) {
+      if (w.length < 2 || /^\d+$/.test(w) || TOPIC_STOPWORDS.has(w) || seen.has(w)) continue;
+      seen.add(w);
+      words.push(w);
+      if (words.length >= 5) return words;
+    }
+  }
+  return words;
+}
+
+// ---------- review-done 主流程（B4a，I5 blocker-only + I12） ----------
+
+/**
+ * review-done：verdict 机械消费 → 决策 + review/fixer 事件 + carry + progress 镜像。
+ * 返回退出码（0=跑完，2=用法错）。
+ */
+export function runReviewDone(opts, { env, out, err }) {
+  for (const k of ['slug', 'feature']) {
+    if (!opts[k]) {
+      err.write(`${USAGE}\nreview-done: 缺 --${k}\n`);
+      return 2;
+    }
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(slugDir, 'feature_list.json');
+
+  // feature 在列表里才消费（JSON 在而 feature 不在 → 用法错；无 JSON = Markdown 降级，放行）
+  if (existsSync(flPath)) {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`review-done: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    const v = validateFeatureList(data, { initial: false });
+    if (!v.ok) {
+      for (const msg of v.errors) err.write(`error: ${msg}\n`);
+      err.write(`review-done: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
+      return 2;
+    }
+    if (!data.some((e) => e && e.id === opts.feature)) {
+      err.write(`review-done: feature "${opts.feature}" 不在 ${flPath}\n`);
+      return 2;
+    }
+  }
+
+  // verdict 来源：--verdict-file / 默认 .review/<feature>.json > --verdict-json（文件缺失或解析失败时回落）> 解析失败
+  const verdictPath = opts['verdict-file'] || path.join(slugDir, '.review', `${opts.feature}.json`);
+  let text = null;
+  let fromFile = false;
+  if (existsSync(verdictPath)) {
+    try {
+      text = readFileSync(verdictPath, 'utf8');
+      fromFile = true;
+    } catch (e) {
+      err.write(`⚠️ review-done: verdict 文件读取失败 ${verdictPath}: ${e.message}\n`);
+    }
+  } else if (opts['verdict-file']) {
+    err.write(`⚠️ review-done: --verdict-file 不存在: ${verdictPath}\n`);
+  }
+  let parsed = parseReviewVerdict(text ?? '');
+  if (!parsed.ok && (fromFile || text === null) && opts['verdict-json'] !== undefined) {
+    err.write('⚠️ review-done: verdict 文件缺失或解析失败，回落 --verdict-json（attended 兜底）\n');
+    parsed = parseReviewVerdict(opts['verdict-json']);
+  }
+
+  const events = readEvents(env, opts.slug) || [];
+  const priorReviews = events.filter((e) => e.type === 'review' && e.feature === opts.feature);
+  const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
+  const attemptsNow = countFixerEvents(env, opts.slug); // attempts 真源 = jsonl（含 gate 触发的）
+  const reviewer = opts.reviewer || null;
+  const carryPath = path.join(slugDir, 'carry.md');
+  const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
+  const warnings = [...(parsed.ok ? parsed.warnings : [])];
+
+  // --- review_unavailable（I12：不计 infra_fails，不 STOP） ---
+  if (!parsed.ok) {
+    const retry = priorReviews.filter((e) => e.verdict === 'unavailable').length + 1;
+    const first = retry === 1;
+    const next = first ? 'review_retry' : 'next';
+    let carryCount = countCarryEntries(carryPath);
+    if (!first) {
+      const r = appendCarry(carryPath, [`⚠️ review_unavailable ${opts.feature}`]);
+      carryCount = r.count;
+      err.write(`⚠️ review_unavailable ${opts.feature}（第 ${retry} 次）→ carry 记 ⚠️ 行，finish 拒 done 除 --accept-unreviewed\n`);
+    } else {
+      err.write(`⚠️ review_unavailable ${opts.feature}（第 1 次）→ review_retry，全量 base..HEAD 重试（首审无 delta 基准）\n`);
+    }
+    logEvent('review', {
+      schema: 2, origin: 'batch', feature: opts.feature, verdict: 'unavailable',
+      blocker: [], concern: [], nit: [], topics: [], delta, reviewer, next, retry,
+      reason: 'review_unavailable',
+    }, evCtx);
+    mirrorProgress(slugDir, `review ${opts.feature} verdict=unavailable retry=${retry} next=${next} (review-done)`, err);
+    writeJson(out, {
+      next, attempts: attemptsNow, carry_count: carryCount, feature: opts.feature,
+      verdict: 'unavailable', retry, reason: 'review_unavailable', delta, reviewer,
+    });
+    return 0;
+  }
+
+  // --- 决策表（I5） ---
+  const blockers = parsed.blocker;
+  const concerns = parsed.concern;
+  const topics = (parsed.topics.length > 0 ? parsed.topics : deriveTopics(parsed)).slice(0, 5);
+  let next;
+  let reason;
+  let attempts;
+  const carryAdds = [];
+  if (blockers.length > 0) {
+    attempts = attemptsNow + 1;
+    if (attempts > FIXER_CAP) {
+      next = 'STOP';
+      reason = 'fixer_exhausted';
+    } else {
+      next = 'fixer';
+      reason = `blocker:${blockers.map((b) => b.id).join(',')}`;
+    }
+  } else {
+    attempts = attemptsNow;
+    next = 'next';
+    for (const c of concerns) {
+      if (c.disposition === 'fix-now') carryAdds.push(carryLine(' ', opts.feature, c));
+      else if (c.disposition === 'defer') carryAdds.push(carryLine('~', opts.feature, c));
+      // accept → 只进事件不进 carry
+    }
+  }
+
+  let carryCount = countCarryEntries(carryPath);
+  if (carryAdds.length > 0) {
+    const r = appendCarry(carryPath, carryAdds);
+    carryCount = r.count;
+    if (r.skipped > 0) warnings.push(`carry-dedupe:${r.skipped}`);
+  }
+
+  logEvent('review', {
+    schema: 2, origin: 'batch', feature: opts.feature, verdict: parsed.verdict,
+    blocker: blockers, concern: concerns, nit: parsed.nit, topics, delta, reviewer, next,
+    ...(reason ? { reason } : {}),
+    ...(next === 'fixer' ? { attempts } : {}),
+  }, evCtx);
+  if (next === 'fixer') {
+    logEvent('fixer', { schema: 2, origin: 'batch', feature: opts.feature, reason, attempts }, evCtx);
+  }
+  mirrorProgress(
+    slugDir,
+    `review ${opts.feature} verdict=${parsed.verdict} blocker=${blockers.length} concern=${concerns.length} nit=${parsed.nit.length} next=${next}${reason ? ` (${reason})` : ''} (review-done)`,
+    err,
+  );
+  err.write(`review-done ${opts.feature}: verdict=${parsed.verdict} blocker=${blockers.length} concern=${concerns.length} → next:${next}${reason ? ` (${reason})` : ''} carry:${carryCount}\n`);
+  for (const w of warnings) err.write(`  ⚠️ ${w}\n`);
+
+  writeJson(out, {
+    next,
+    attempts,
+    carry_count: carryCount,
+    feature: opts.feature,
+    verdict: parsed.verdict,
+    ...(reason ? { reason } : {}),
+    reviewer,
+    delta,
+    blocker_count: blockers.length,
+    concern_count: concerns.length,
+    topics,
+    ...(warnings.length ? { warnings } : {}),
+  });
+  return 0;
+}
+
+// ---------- verify：内置 gate ----------
+
+/** porcelain 行 → 路径（剥状态列与引号；rename 取新路径）。 */
+function porcelainPath(line) {
+  let p = line.slice(3);
+  const arrow = p.indexOf(' -> ');
+  if (arrow >= 0) p = p.slice(arrow + 4);
+  if (p.startsWith('"') && p.endsWith('"')) p = p.slice(1, -1);
+  return p;
+}
+
+/** 工作区脏行（编排者自己的 .socai/ 脚手架不算——untracked 脚手架不是 executor 越权）。 */
+function dirtyLines(cwd) {
+  const r = git(['status', '--porcelain'], cwd);
+  if (r.status !== 0) return null;
+  return r.stdout.split('\n').filter((l) => l.trim() && !porcelainPath(l).startsWith('.socai/'));
+}
+
+/** base..HEAD 的 commit 列表（sha + subject + 是否治理 commit：只动 plans/ .socai/）。 */
+function commitsSince(cwd, base) {
+  const r = git(['log', '--format=%H%x09%s', `${base}..HEAD`], cwd);
+  if (r.status !== 0) return null;
+  return r.stdout.split('\n').filter((l) => l.trim()).map((line) => {
+    const tab = line.indexOf('\t');
+    const sha = line.slice(0, tab);
+    const subject = line.slice(tab + 1);
+    const files = (git(['diff-tree', '--no-commit-id', '--name-only', '-r', sha], cwd).stdout || '')
+      .split('\n').filter(Boolean);
+    const governance = files.length > 0 && files.every((f) => f.startsWith('plans/') || f.startsWith('.socai/'));
+    return { sha, subject, governance };
+  });
+}
+
+// ---------- verify 主流程 ----------
+
+/**
+ * verify：前置 gate → tamper → gate 序列 → diff cap → tree 复查 → is-high-risk → 决策 → 事件。
+ * 返回退出码（0=跑完，2=用法错）。
+ */
+export async function runVerify(opts, { env, out, err }) {
+  for (const k of ['slug', 'base', 'feature']) {
+    if (!opts[k]) {
+      err.write(`${USAGE}\nverify: 缺 --${k}\n`);
+      return 2;
+    }
+  }
+  const gateTimeout = Number(opts['gate-timeout'] !== undefined ? opts['gate-timeout'] : 1200);
+  if (!Number.isFinite(gateTimeout) || gateTimeout <= 0) {
+    err.write(`${USAGE}\nverify: --gate-timeout 须为正整数秒\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(slugDir, 'feature_list.json');
+  const origPath = path.join(slugDir, 'feature_list.orig.json');
+
+  // feature_list（可缺：B6 前 Markdown 降级；JSON 在而 feature 不在 → 用法错）
+  let data = null;
+  let entry = null;
+  if (existsSync(flPath)) {
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`verify: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    if (Array.isArray(data)) entry = data.find((e) => e && e.id === opts.feature) || null;
+    if (!entry) {
+      err.write(`verify: feature "${opts.feature}" 不在 ${flPath}\n`);
+      return 2;
+    }
+  }
+
+  const headR = git(['rev-parse', 'HEAD'], cwd);
+  if (headR.status !== 0 || !headR.stdout.trim()) {
+    err.write(`verify: 非 git 仓或取 HEAD 失败: ${(headR.stderr || '').trim()}\n`);
+    return 2;
+  }
+  const head = headR.stdout.trim();
+
+  const gates = [];
+  const warnings = [];
+  let fail = null; // 首个失败 gate 的 name（fail-fast）
+  let tamper = 'skipped_no_orig';
+  let commits = null; // base..HEAD（sha/subject/governance；B7 trailer 扫描复用）
+
+  const record = (g) => gates.push(g);
+  const failGate = (name, exit, tail) => {
+    record({ name, exit, ms: 0, tail: tailLines(tail) });
+    fail = fail || name;
+  };
+
+  // --- 前置即 gate：tree_clean / wip_head（修订②：WIP/脏树不是 exit 2 死路） ---
+  const dirty = dirtyLines(cwd);
+  if (dirty === null) {
+    err.write(`verify: git status 失败（非 git 仓？）\n`);
+    return 2;
+  }
+  record({ name: 'tree_clean', exit: dirty.length === 0 ? 0 : 2, ms: 0, tail: dirty.slice(0, TAIL_MAX) });
+  if (dirty.length > 0) fail = 'tree_clean';
+
+  if (!fail) {
+    commits = commitsSince(cwd, opts.base);
+    if (commits === null) {
+      err.write(`verify: git log ${opts.base}..HEAD 失败（base 无效？）\n`);
+      return 2;
+    }
+    record({ name: 'wip_head', exit: 0, ms: 0, tail: [] });
+    for (const c of commits) {
+      if (c.governance) continue; // 治理 commit（只动 plans/ .socai/）不卡 wip
+      if (/^wip\(batch\):/.test(c.subject)) {
+        gates[gates.length - 1] = {
+          name: 'wip_head', exit: 2, ms: 0,
+          tail: [`${c.sha.slice(0, 8)} ${c.subject}`],
+        };
+        fail = 'wip_head';
+        break;
+      }
+    }
+  }
+
+  // --- test_cmd 来源：--test-cmd > entry.test_cmd（用法错不记事件） ---
+  let testCmd = null;
+  if (!fail) {
+    testCmd = opts['test-cmd'] || (entry && typeof entry.test_cmd === 'string' ? entry.test_cmd : null);
+    if (!testCmd) {
+      err.write(`verify: NO_TEST_CMD（--test-cmd 与 entry.test_cmd 都缺）\n`);
+      return 2;
+    }
+  }
+
+  // --- tamper 先于一切 eval（I8） ---
+  if (!fail) {
+    if (!data) {
+      tamper = 'skipped_no_orig';
+      err.write(`⚠️ tamper: skipped_no_orig（feature_list.json 缺失，无基线可对比）\n`);
+    } else if (!existsSync(origPath)) {
+      tamper = 'skipped_no_orig';
+      err.write(`⚠️ tamper: skipped_no_orig（feature_list.json 在而 feature_list.orig.json 缺，基线丢失）\n`);
+      failGate('missing_orig', 1, 'JSON 已存在而 orig 缺 → 无法排除篡改（I8 基线必须留档）');
+    } else {
+      let orig = null;
+      let parseErr = null;
+      try {
+        orig = JSON.parse(readFileSync(origPath, 'utf8'));
+      } catch (e) {
+        parseErr = e.message;
+      }
+      const issues = parseErr ? [`feature_list.orig.json 不是合法 JSON: ${parseErr}`] : tamperDiff(data, orig);
+      if (issues.length > 0) {
+        tamper = 'tampered';
+        failGate('FEATURE_LIST_TAMPERED', 1, issues);
+      } else {
+        tamper = 'ok';
+      }
+    }
+  }
+
+  // --- gate 序列（合成临时 spec 喂参，I2） ---
+  let synthSpecPath = null;
+  if (!fail) {
+    const verifyDir = path.join(slugDir, '.verify');
+    mkdirSync(verifyDir, { recursive: true });
+    synthSpecPath = path.join(verifyDir, `${opts.feature}.spec.md`);
+    writeFileSync(synthSpecPath, synthesizeSpec(opts.feature, entry, testCmd));
+
+    const runScriptGate = (name, scriptName, gateArgs) => {
+      const res = resolveGate(scriptName, cwd, env);
+      if (res.skipped) {
+        err.write(`⚠️ gate_skipped:${name} — ${res.skipped}\n`);
+        record({ name: `gate_skipped:${name}`, exit: 0, result: 'skipped', tail: [res.skipped] });
+        return;
+      }
+      const t0 = Date.now();
+      const r = spawnSync('bash', [res.path, ...gateArgs], {
+        cwd, encoding: 'utf8', timeout: gateTimeout * 1000,
+        env: { ...env, LT_DIFF_BASE: opts.base },
+      });
+      const g = {
+        name,
+        exit: r.status === null ? 1 : r.status,
+        ms: Date.now() - t0,
+        tail: tailLines(`${r.stdout || ''}\n${r.stderr || ''}${r.error ? `\n${r.error.message}` : ''}`),
+      };
+      if (r.status === null && r.error && (r.error.code === 'ETIMEDOUT' || /ETIMEDOUT/.test(String(r.error)))) {
+        g.tail.push(`gate 超时（>${gateTimeout}s）`);
+      }
+      record(g);
+      if (g.exit !== 0) fail = fail || name;
+    };
+
+    // 1. test-gate（永远跑：先行 test + FAIL_TO_PASS）
+    runScriptGate('test_gate', 'check-test-gate.sh', [testCmd]);
+
+    // 2. 合同门（entry.contract 声明了才跑）
+    if (!fail && entry && entry.contract) {
+      const sc = resolveRuntime('check-source-contract.sh', cwd, env);
+      if (sc) {
+        const t0 = Date.now();
+        const r = spawnSync('bash', [sc, synthSpecPath, cwd], { cwd, encoding: 'utf8', timeout: gateTimeout * 1000 });
+        record({
+          name: 'source_contract',
+          exit: r.status === null ? 1 : r.status,
+          ms: Date.now() - t0,
+          tail: tailLines(`${r.stdout || ''}\n${r.stderr || ''}`),
+        });
+        if ((r.status ?? 1) !== 0) fail = fail || 'source_contract';
+      } else {
+        err.write('⚠️ gate_skipped:source_contract — check-source-contract.sh 不可用\n');
+        record({ name: 'gate_skipped:source_contract', exit: 0, result: 'skipped', tail: ['runtime 脚本缺失'] });
+      }
+    }
+
+    // 3. hack-count（目标仓无扫描目录 → n/a 不算 fail）
+    if (!fail) {
+      if (!existsSync(path.join(cwd, 'apps')) && !existsSync(path.join(cwd, 'packages'))) {
+        record({ name: 'hack_count', exit: 0, result: 'n/a', tail: ['目标仓无 apps/ packages/ 扫描目录'] });
+      } else {
+        runScriptGate('hack_count', 'check-hack-count.sh', [synthSpecPath]);
+      }
+    }
+
+    // 4. spec-sync（specs/ 存在才跑；exempt 记 exempt）
+    if (!fail) {
+      if (!existsSync(path.join(cwd, 'specs'))) {
+        record({ name: 'spec_sync', exit: 0, result: 'n/a', tail: ['目标仓无 specs/ 目录'] });
+      } else {
+        runScriptGate('spec_sync', 'check-spec-sync.sh', [synthSpecPath]);
+        const g = gates[gates.length - 1];
+        if (entry && entry.spec_sync && entry.spec_sync.exempt) g.result = 'exempt';
+      }
+    }
+
+    // 5. file-whitelist（entry 声明了白名单才跑，否则 n/a + warn——低风险 entry 白名单可缺）
+    if (!fail) {
+      if (!entry || !Array.isArray(entry.whitelist) || entry.whitelist.length === 0) {
+        err.write('⚠️ file_whitelist: n/a（entry 未声明 whitelist，无法机械圈范围）\n');
+        record({ name: 'file_whitelist', exit: 0, result: 'n/a', tail: ['entry.whitelist 未声明'] });
+      } else {
+        runScriptGate('file_whitelist', 'check-file-whitelist.sh', [synthSpecPath]);
+      }
+    }
+
+    // 6. contract-change（CONTRACT_DIR 存在才跑——B2 删 contract 泛词的前提）
+    if (!fail) {
+      const contractDir = env.CONTRACT_DIR || 'packages/shared/contracts';
+      if (existsSync(path.join(cwd, contractDir))) {
+        runScriptGate('contract_change', 'check-contract-change.sh', [synthSpecPath]);
+      } else {
+        record({ name: 'contract_change', exit: 0, result: 'n/a', tail: [`无 ${contractDir}`] });
+      }
+    }
+  }
+
+  // --- diff cap（只观测） ---
+  const numstat = git(['diff', '--numstat', `${opts.base}..HEAD`], cwd);
+  const rows = (numstat.stdout || '').split('\n').filter((l) => l.trim());
+  const lines = rows.reduce((sum, row) => {
+    const [a, d] = row.split('\t');
+    return sum + (/^\d+$/.test(a) ? Number(a) : 0) + (/^\d+$/.test(d) ? Number(d) : 0);
+  }, 0);
+  const files = rows.length;
+  if (lines > 400 || files > 8) {
+    warnings.push(`DIFF_TOO_LARGE（${lines} 行 / ${files} 文件，cap 400 行 / 8 文件）`);
+    err.write(`⚠️ ${warnings[warnings.length - 1]}\n`);
+  }
+
+  // --- tree 复查（test-gate 的 cp 恢复无校验） ---
+  if (!fail) {
+    const dirty2 = dirtyLines(cwd) || [];
+    if (dirty2.length > 0) {
+      failGate('TREE_NOT_RESTORED', 1, dirty2);
+    }
+  }
+
+  // --- is-high-risk（exit 2 = gate 错误；>300 行补充信号） ---
+  const risk = { high: false, lines, files };
+  if (!fail) {
+    const ihr = resolveRuntime('is-high-risk.sh', cwd, env);
+    if (!ihr) {
+      err.write('⚠️ is-high-risk.sh 不可用，风险判定降级为低风险\n');
+    } else {
+      const r = spawnSync('bash', [ihr, opts.base, 'HEAD', '--explain'], { cwd, encoding: 'utf8', timeout: 60_000 });
+      if (r.status === 0) {
+        risk.high = true;
+        const m = /(^|\n)rule=(\S+)/.exec(r.stdout || '');
+        if (m) risk.rule = m[2];
+      } else if (r.status === 2) {
+        failGate('is_high_risk', 2, `is-high-risk exit 2（gate 错误）:\n${r.stdout || ''}\n${r.stderr || ''}`);
+      } // exit 1 = 低风险
+    }
+    if (!fail && lines > 300) risk.high = true;
+  }
+
+  // --- e2e trailer / passes 翻转（B7，executor 收工三件套的机械面）---
+  // 扫 `git log $base..HEAD --format=%B` 非 plans/.socai/ 治理 commit 的 body——查 range 不查 -1
+  // （编排者治理 commit 在后即假红，review #16②）。排在 gate 序列 / is-high-risk 之后：fail-fast
+  // 不遮真因（test_gate 红时 executor 还没到翻 passes 那步）。
+  if (!fail && entry) {
+    const featureShas = (commits || []).filter((c) => !c.governance).map((c) => c.sha);
+    const blob = featureShas
+      .map((sha) => (git(['log', '-1', '--format=%B', sha], cwd).stdout || ''))
+      .join('\n');
+    const scope = `${opts.base.slice(0, 8)}..HEAD 非 governance commit ×${featureShas.length}`;
+    if (!/^Test-Cmd:/m.test(blob)) {
+      failGate('TRAILER_MISSING', 1, [
+        `范围 ${scope} 的 commit body 无 \`Test-Cmd:\` trailer（executor 翻 passes 必带，I8/I12）`,
+      ]);
+    }
+    if (entry.e2e_cmd && !/^E2E: pass\b/m.test(blob)) {
+      failGate('E2E_MISSING', 1, [
+        `范围 ${scope} 无 \`E2E: pass\` trailer（entry.e2e_cmd=${entry.e2e_cmd}；无 e2e 时应记 \`E2E: n/a\`）`,
+      ]);
+    }
+    if (entry.passes !== true) {
+      failGate('PASSES_NOT_FLIPPED', 1, [
+        'entry.passes 仍 false（executor 收工须改 passes:true + commit:<sha>，只许这两个字段，I8）',
+      ]);
+    }
+  }
+
+  // --- 范式观测（B7，review #16③）：entry.artifact 产物 html 跑 isChoiceApp——只记信号不 fail ---
+  if (!fail && entry && entry.artifact) {
+    const artifactPath = path.isAbsolute(entry.artifact) ? entry.artifact : path.join(cwd, entry.artifact);
+    let html = null;
+    try {
+      html = readFileSync(artifactPath, 'utf8');
+    } catch {
+      warnings.push(`paradigm: artifact 不可读 ${entry.artifact}`);
+      err.write(`⚠️ paradigm: artifact 文件不可读 ${artifactPath}（不 fail）\n`);
+    }
+    if (html !== null) {
+      const lintMjs = resolveRuntime('lint-smoke.mjs', cwd, env);
+      if (!lintMjs) {
+        warnings.push('paradigm: lint-smoke.mjs 不可用');
+        err.write('⚠️ paradigm: lint-smoke.mjs 不可用，范式观测跳过（不 fail）\n');
+      } else {
+        try {
+          // 同 SKILL 0.1 用法：import isChoiceApp，只输出布尔，不把 HTML 内容带进任何对话
+          const { isChoiceApp } = await import(pathToFileURL(lintMjs).href);
+          risk.paradigm = isChoiceApp(html) ? 'choice' : 'n/a';
+        } catch (e) {
+          warnings.push(`paradigm: isChoiceApp 失败 ${e.message}`);
+          err.write(`⚠️ paradigm: isChoiceApp 失败（不 fail）: ${e.message}\n`);
+        }
+      }
+    }
+  }
+
+  // --- 决策 + 事件 ---
+  let next;
+  let reason;
+  let attempts;
+  if (fail) {
+    next = 'fixer';
+    reason = `gate:${fail}`;
+    attempts = countFixerEvents(env, opts.slug) + 1; // 真源 = jsonl
+  } else if (risk.high) {
+    next = 'review';
+  } else {
+    next = 'next';
+  }
+
+  const failCount = gates.filter((g) => g.exit !== 0).length;
+  const gatePayload = {
+    schema: 2,
+    origin: 'batch',
+    feature: opts.feature,
+    head,
+    exit: fail ? 1 : 0,
+    fail: failCount,
+    gates,
+    risk,
+    tamper,
+    next,
+    ...(reason ? { reason } : {}),
+    ...(attempts !== undefined ? { attempts } : {}),
+  };
+  logEvent('gate', gatePayload, { slug: opts.slug, batch: opts.batch, cwd, env, err });
+  if (next === 'fixer') {
+    logEvent('fixer', {
+      schema: 2, origin: 'batch', feature: opts.feature, reason, attempts,
+    }, { slug: opts.slug, batch: opts.batch, cwd, env, err });
+  }
+
+  // --- 输出：stderr 摘要 ≤15 行 + stdout 单行 JSON ---
+  const summary = [
+    `verify ${opts.feature} base=${opts.base.slice(0, 8)} head=${head.slice(0, 8)} → next:${next}${reason ? ` (${reason})` : ''}`,
+    `tamper:${tamper} risk:${risk.high ? 'high' : 'low'}${risk.rule ? ` rule=${risk.rule}` : ''} diff:${lines}行/${files}文件`,
+    ...gates.map((g) => `  ${g.exit === 0 ? '✓' : '✗'} ${g.name} exit=${g.exit}${g.result ? ` (${g.result})` : ''} ${g.ms !== undefined ? `${g.ms}ms` : ''}`),
+    ...warnings.map((w) => `  ⚠️ ${w}`),
+  ].slice(0, 15);
+  for (const line of summary) err.write(`${line}\n`);
+
+  writeJson(out, {
+    next,
+    ...(reason ? { reason } : {}),
+    ...(attempts !== undefined ? { attempts } : {}),
+    risk,
+    tamper,
+    head,
+    feature: opts.feature,
+    ...(opts.batch !== undefined ? { batch: Number(opts.batch) || opts.batch } : {}),
+    gates,
+    ...(warnings.length ? { warnings } : {}),
+    ...(next === 'review' ? { delta_base: opts.base } : {}),
+  });
+  return 0;
+}
+
+// ---------- finish：I4 前置 / distill 三段式 / lesson 断言（B4b） ----------
+
+/** 红 gate 且其后同批无 pass 的 gate 事件（run-log finish 守卫的同口径，markdown 退路用）。 */
+function unresolvedRedGates(events) {
+  const gates = events.filter((e) => e.type === 'gate' && Number.isFinite(e.exit));
+  const reds = [];
+  gates.forEach((g, i) => {
+    if (g.exit === 0) return;
+    const cleared = gates.slice(i + 1).some((x) => x.exit === 0 && x.batch === g.batch);
+    if (!cleared) reds.push(g);
+  });
+  return reds;
+}
+
+/** distill 机械触发（04b）：jsonl 含 gate 红 / fixer / review CONCERNS / infra 任一 → required。 */
+export function distillRequired(events) {
+  return events.some((e) =>
+    (e.type === 'gate' && e.exit !== 0)
+    || e.type === 'fixer'
+    || (e.type === 'review' && e.verdict === 'CONCERNS')
+    || e.type === 'infra');
+}
+
+/** I4 done 四前置（04b）。返回违规清单（空 = 可收口）。 */
+export function donePreconditions({ features, markdownRows, events, carry, acceptUnreviewed }) {
+  const v = [];
+  // ① 全 passes（Markdown 退路：progress 全批 done）
+  if (features) {
+    const notPassed = features.filter((e) => e.passes !== true).map((e) => e.id);
+    if (notPassed.length > 0) v.push(`PASSES_FALSE: ${notPassed.join(', ')}`);
+    // ② 每 feature ≥1 gate 事件且最后一条 pass 且 head==entry.commit
+    for (const e of features) {
+      const gates = events.filter((ev) => ev.type === 'gate' && ev.feature === e.id);
+      if (gates.length === 0) {
+        v.push(`NO_GATE_EVENT:${e.id}（passes:true 但 jsonl 无该 feature 的 gate 事件）`);
+        continue;
+      }
+      const last = gates[gates.length - 1];
+      if (last.exit !== 0) v.push(`GATE_RED:${e.id}（最后一条 gate 事件 exit=${last.exit}）`);
+      if (e.commit !== last.head) {
+        v.push(`HEAD_MISMATCH:${e.id}（最后 gate head=${String(last.head || '').slice(0, 8) || '∅'} ≠ entry.commit=${String(e.commit || '').slice(0, 8) || '∅'}）`);
+      }
+    }
+  } else if (markdownRows) {
+    const pending = markdownRows.filter((r) => !r.done).map((r) => r.id);
+    if (pending.length > 0) v.push(`PASSES_FALSE (markdown): ${pending.join(', ')}`);
+    if (!events.some((e) => e.type === 'gate')) v.push('NO_GATE_EVENT (markdown): jsonl 无 gate 事件');
+    else {
+      const reds = unresolvedRedGates(events);
+      if (reds.length > 0) v.push(`GATE_RED (markdown): ${reds.length} 条红 gate 其后同批无 pass`);
+    }
+  } else {
+    v.push('NO_FEATURE_SOURCE: 无 feature_list.json 且 progress.md 无批次表');
+  }
+  // ③ carry：`- [ ]` 未清拒（`[~]` defer 合法）；`⚠️ review_unavailable` 需显式 --accept-unreviewed
+  if (carry.open.length > 0) {
+    v.push(`CARRY_OPEN: ${carry.open.length} 条 \`- [ ]\`（fix-now 未清）首条: ${carry.open[0].trim()}`);
+  }
+  if (carry.unreviewed.length > 0 && !acceptUnreviewed) {
+    v.push(`UNREVIEWED: ${carry.unreviewed.length} 条 ⚠️ review_unavailable（显式接受需 --accept-unreviewed）`);
+  }
+  // ④ 无未收敛 fixer：最后一条 fixer 之后必须有 gate pass
+  let lastFixer = -1;
+  events.forEach((e, i) => {
+    if (e.type === 'fixer') lastFixer = i;
+  });
+  if (lastFixer >= 0 && !events.slice(lastFixer + 1).some((e) => e.type === 'gate' && e.exit === 0)) {
+    v.push('FIXER_UNRESOLVED: 最后一条 fixer 事件之后无 gate pass');
+  }
+  return v;
+}
+
+/** 拼 distill prompt（模板 _runtime/distill.prompt.md + 本次 run 上下文）落 `.socai/S/distill.prompt.md`。 */
+function writeDistillPrompt(slugDir, slug, runId, env, err) {
+  const jsonlPath = path.join(logRoot(env), 'runs', `${runId}.jsonl`);
+  const lessonsDir = path.join(logRoot(env), 'lessons');
+  const template = resolveRuntime('distill.prompt.md', process.cwd(), env);
+  let body = '';
+  if (template) {
+    try {
+      body = readFileSync(template, 'utf8');
+    } catch { body = ''; }
+  }
+  if (!body) {
+    err.write('⚠️ distill.prompt.md 模板不可用，用内置最小指引\n');
+    body = [
+      '# distill — 从一次 socai run 蒸馏流程教训（四元组）',
+      '',
+      '你是蒸馏器。读 run jsonl，输出 0..N 条四元组 lesson（症状/根因/修复/防回归断言',
+      '+ frontmatter paradigm_class/trigger_keywords），每条一个 .md 落 lessons 目录；',
+      '全绿无波折 → 输出 0 条。不改任何源码。',
+      '',
+    ].join('\n');
+  }
+  const header = [
+    `# distill — run ${runId}（slug ${slug}）`,
+    '',
+    `- run jsonl：\`${jsonlPath}\``,
+    `- lessons 目录：\`${lessonsDir}\`（每条 lesson 一个 .md）`,
+    '- **本任务不 ingest**：只落 lesson 文件；ingest 由 `socai-batch finish --distill=done --json \'{"distill_files":[…]}\'` 统一执行并计数',
+    '',
+    '---',
+    '',
+  ].join('\n');
+  mkdirSync(slugDir, { recursive: true });
+  const p = path.join(slugDir, 'distill.prompt.md');
+  writeFileSync(p, `${header}${body}${body.endsWith('\n') ? '' : '\n'}`);
+  return p;
+}
+
+/** 蒸馏文件清单：--json 的 distill_files > 扫 lessons/ 新文件（mtime ≥ run_start ts，退 24h 窗口）。 */
+function resolveDistillFiles(list, rootDir, events) {
+  const lessonsDir = path.join(rootDir, 'lessons');
+  if (Array.isArray(list) && list.length > 0) {
+    return list.map((n) => (path.isAbsolute(String(n)) ? String(n) : path.join(lessonsDir, String(n))));
+  }
+  let since = Date.now() - 24 * 3600 * 1000;
+  const start = events.find((e) => e.type === 'run_start');
+  const parsedTs = start && start.ts ? Date.parse(start.ts) : Number.NaN;
+  if (Number.isFinite(parsedTs)) since = parsedTs;
+  let out = [];
+  try {
+    out = readdirSync(lessonsDir)
+      .filter((f) => f.endsWith('.md'))
+      .map((f) => path.join(lessonsDir, f))
+      .filter((p) => {
+        try { return statSync(p).mtimeMs >= since; } catch { return false; }
+      });
+  } catch { /* 无 lessons 目录 */ }
+  return out.sort();
+}
+
+/** bug-memory.sh ingest（只调用不改内部；脚本缺失/失败 → 记入 results，由调用方降级 ingest_failed）。 */
+function ingestLessons(files, cwd, env) {
+  const bugmem = resolveRuntime('bug-memory.sh', cwd, env);
+  const results = [];
+  for (const f of files) {
+    if (!bugmem) {
+      results.push({ file: path.basename(f), ok: false, error: 'bug-memory.sh 不可用' });
+      continue;
+    }
+    let r;
+    try {
+      r = spawnSync('bash', [bugmem, 'ingest', f], { cwd, encoding: 'utf8', timeout: 120_000, env });
+    } catch (e) {
+      results.push({ file: path.basename(f), ok: false, error: e.message });
+      continue;
+    }
+    const ok = r.status === 0;
+    results.push({
+      file: path.basename(f),
+      ok,
+      inserted: ok && /inserted=true/.test(r.stdout || ''),
+      ...(ok ? {} : { error: `${(r.stderr || '').trim()} ${(r.stdout || '').trim()}`.trim().slice(-200) || `exit ${r.status}` }),
+    });
+  }
+  return results;
+}
+
+/** 3 条 lesson 防回归断言机械检查（违规必须出现、不阻塞收口）。 */
+export function lessonAssertions(env, currentRunId, events, featuresTotal) {
+  const rootDir = logRoot(env);
+  const res = [];
+
+  // 1. socai-run-finish-completeness：current/ 无 >48h 无 finish 的指针（排除本次正在收口的 run）
+  const stale = [];
+  try {
+    for (const f of readdirSync(path.join(rootDir, 'current'))) {
+      const pointer = path.join(rootDir, 'current', f);
+      let rid = '';
+      try {
+        rid = readFileSync(pointer, 'utf8').trim();
+      } catch { continue; }
+      if (!rid || rid === currentRunId) continue;
+      let lastTs = null;
+      let finished = false;
+      try {
+        for (const line of readFileSync(path.join(rootDir, 'runs', `${rid}.jsonl`), 'utf8').split('\n')) {
+          if (!line.trim()) continue;
+          try {
+            const e = JSON.parse(line);
+            if (e.ts) lastTs = e.ts;
+            if (e.type === 'run_finish') finished = true;
+          } catch { /* 坏行跳过 */ }
+        }
+      } catch {
+        try { lastTs = statSync(pointer).mtime.toISOString(); } catch { lastTs = null; }
+      }
+      if (finished) continue;
+      const age = lastTs ? Date.now() - Date.parse(lastTs) : Number.NaN;
+      if (Number.isFinite(age) && age > 48 * 3600 * 1000) stale.push(rid);
+    }
+  } catch { /* 无 current 目录 */ }
+  const a1 = { id: 'socai-run-finish-completeness', ok: stale.length === 0 };
+  if (stale.length > 0) a1.violations = stale;
+  res.push(a1);
+
+  // 2. socai-dsh-rate-limit-fallback：jsonl 无同后端 60s 内连续两条 RATE_LIMIT（infra 事件）
+  const rl = [];
+  let prev = null;
+  for (const e of events) {
+    if (e.type !== 'infra') continue;
+    const blob = `${e.backend || ''} ${e.reason || ''} ${e.error || ''} ${e.model || ''} ${e.message || ''}`;
+    if (!/rate.?limit|\b429\b/i.test(blob)) continue;
+    const ts = Date.parse(e.ts || '');
+    const backend = String(e.backend || e.executor || 'unknown');
+    if (prev && prev.backend === backend && Number.isFinite(ts) && Number.isFinite(prev.ts)
+      && ts >= prev.ts && ts - prev.ts <= 60_000) {
+      rl.push(`${backend}@${e.ts || '?'}`);
+    }
+    prev = { ts, backend };
+  }
+  const a2 = { id: 'socai-dsh-rate-limit-fallback', ok: rl.length === 0 };
+  if (rl.length > 0) a2.violations = rl;
+  res.push(a2);
+
+  // 3. socai-plan-review-default：非 trivial run（features_total>1）有 plan-review 事件
+  const nonTrivial = featuresTotal > 1;
+  const hasPlanReview = events.some((e) => e.type === 'plan_review'
+    || (e.type === 'review' && /plan/i.test(`${e.mode || ''} ${e.kind || ''} ${e.phase || ''} ${e.scope || ''}`)));
+  const a3 = { id: 'socai-plan-review-default', ok: !nonTrivial || hasPlanReview };
+  if (nonTrivial && !hasPlanReview) {
+    a3.violations = [`features_total=${featuresTotal}>1 但 jsonl 无 plan-review 事件`];
+  }
+  if (!nonTrivial) a3.note = 'trivial（features_total<=1）豁免';
+  res.push(a3);
+
+  return res;
+}
+
+/**
+ * finish：I4 前置 → distill 三段式（prepare 只落 prompt 不收口不 spawn）→ lesson 断言 → run-log finish。
+ * 返回退出码（0=跑完，1=前置拒绝/内部错误，2=用法错）。
+ */
+export function runFinish(opts, { env, out, err }) {
+  if (!opts.slug) {
+    err.write(`${USAGE}\nfinish: 缺 --slug\n`);
+    return 2;
+  }
+  const status = opts.status || 'done';
+  if (!['done', 'blocked', 'aborted'].includes(status)) {
+    err.write(`${USAGE}\nfinish: --status 须为 done|blocked|aborted\n`);
+    return 2;
+  }
+  if (status !== 'done' && !opts.reason) {
+    err.write(`${USAGE}\nfinish: --status ${status} 必须给 --reason\n`);
+    return 2;
+  }
+  let userJson = {};
+  if (opts.json !== undefined) {
+    try {
+      userJson = JSON.parse(opts.json);
+    } catch (e) {
+      err.write(`${USAGE}\nfinish: --json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    if (!userJson || typeof userJson !== 'object' || Array.isArray(userJson)) {
+      err.write(`${USAGE}\nfinish: --json 必须是 JSON 对象\n`);
+      return 2;
+    }
+  }
+  const distillMode = opts.distill || 'prepare';
+  if (!['prepare', 'skip', 'done'].includes(distillMode)) {
+    err.write(`${USAGE}\nfinish: --distill 须为 prepare|skip|done\n`);
+    return 2;
+  }
+
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const runId = readRunId(env, opts.slug);
+  if (!runId) {
+    err.write(`finish: 无 current/${opts.slug} 指针（run 未 start 或已 finish）\n`);
+    return 1;
+  }
+  const events = readEvents(env, opts.slug) || [];
+
+  // feature 源：feature_list.json > progress.md 批次表（Markdown 退路）
+  const flPath = path.join(slugDir, 'feature_list.json');
+  let features = null;
+  let markdownRows = null;
+  if (existsSync(flPath)) {
+    let data;
+    try {
+      data = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`finish: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    const v = validateFeatureList(data, { initial: false });
+    if (!v.ok) {
+      for (const msg of v.errors) err.write(`error: ${msg}\n`);
+      err.write(`finish: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
+      return 2;
+    }
+    features = data;
+  } else {
+    const progressPath = path.join(slugDir, 'progress.md');
+    if (existsSync(progressPath)) markdownRows = parseBatchTable(readFileSync(progressPath, 'utf8'));
+  }
+
+  const carry = carryStats(path.join(slugDir, 'carry.md'));
+  const attemptsTotal = events.filter((e) => e.type === 'fixer').length;
+  const featuresTotal = features ? features.length : (markdownRows ? markdownRows.length : 0);
+  const featuresPassed = features
+    ? features.filter((e) => e.passes === true).length
+    : (markdownRows ? markdownRows.filter((r) => r.done).length : 0);
+
+  // I4 四前置（只有 done 检查；blocked/aborted 无前置）
+  if (status === 'done') {
+    const violations = donePreconditions({
+      features, markdownRows, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
+    });
+    if (violations.length > 0) {
+      err.write(`finish: refuse --status done（I4 前置未满足，done 即真 done）:\n`);
+      for (const x of violations) err.write(`  ✗ ${x}\n`);
+      return 1;
+    }
+  }
+
+  // distill 三段式（socai-batch 不 spawn 任何 agent）
+  let distillValue;
+  let promptPath = null;
+  let distillDetail;
+  if (distillMode === 'done') {
+    const files = resolveDistillFiles(userJson.distill_files, logRoot(env), events);
+    const results = ingestLessons(files, cwd, env);
+    const okCount = results.filter((r) => r.ok).length;
+    const failCount = results.length - okCount;
+    distillValue = okCount > 0 ? `ingested:${okCount}` : (failCount > 0 ? 'ingest_failed' : 'ingested:0');
+    distillDetail = { files: results.length, inserted: results.filter((r) => r.ok && r.inserted).length, failed: failCount };
+    if (failCount > 0) err.write(`⚠️ distill: ${failCount}/${results.length} 条 ingest 失败（降级 ingest_failed 不阻塞收口）\n`);
+  } else if (distillMode === 'skip') {
+    distillValue = 'skipped';
+  } else {
+    const required = distillRequired(events);
+    distillValue = required ? 'required' : 'skipped_clean';
+    if (required) promptPath = writeDistillPrompt(slugDir, opts.slug, runId, env, err);
+  }
+
+  // prepare + required + done → 不收口：编排者 spawn 蒸馏后带 --distill=done 回来（中断由 finish-completeness 断言兜）
+  if (status === 'done' && distillMode === 'prepare' && distillValue === 'required') {
+    err.write(`finish: distill required → prompt 落 ${promptPath}（socai-batch 不 spawn，编排者蒸馏后 --distill=done 收口）\n`);
+    writeJson(out, {
+      next: 'distill',
+      distill: 'required',
+      prompt: promptPath,
+      jsonl: path.join(logRoot(env), 'runs', `${runId}.jsonl`),
+      run_id: runId,
+      carry_open: carry.open.length,
+      unreviewed: carry.unreviewed.length,
+      attempts_total: attemptsTotal,
+      features_total: featuresTotal,
+      features_passed: featuresPassed,
+    });
+    return 0;
+  }
+
+  const assertions = lessonAssertions(env, runId, events, featuresTotal);
+  const finalPayload = {
+    ...userJson,
+    ...(opts.reason ? { reason: opts.reason } : {}),
+    distill: distillValue,
+    carry_open: carry.open.length,
+    attempts_total: attemptsTotal,
+    features_total: featuresTotal,
+    features_passed: featuresPassed,
+    unreviewed: carry.unreviewed.length,
+    lesson_assertions: assertions,
+    ...(distillDetail ? { distill_detail: distillDetail } : {}),
+  };
+
+  // 最终收口：run-log.sh finish（其守卫兜底：done 红 gate 未清 / --json 缺 distill → exit 1）
+  const runLog = resolveRuntime('run-log.sh', cwd, env);
+  if (!runLog) {
+    err.write('finish: run-log.sh 不可用，run_finish 事件未记\n');
+    return 1;
+  }
+  const r = spawnSync('bash', [runLog, 'finish', '--slug', opts.slug, '--status', status, '--json', JSON.stringify(finalPayload)], {
+    cwd, encoding: 'utf8', env,
+  });
+  if (r.status !== 0) {
+    err.write(`finish: run-log finish 被拒（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
+    return 1;
+  }
+
+  err.write(`finish ${opts.slug}: status=${status} distill=${distillValue} carry_open=${carry.open.length} features=${featuresPassed}/${featuresTotal} run=${runId}\n`);
+  for (const a of assertions) {
+    if (!a.ok) err.write(`  ⚠️ lesson 断言违规 ${a.id}: ${(a.violations || []).join('; ')}\n`);
+  }
+  writeJson(out, {
+    next: 'finish',
+    status,
+    distill: distillValue,
+    run_id: runId,
+    carry_open: carry.open.length,
+    unreviewed: carry.unreviewed.length,
+    attempts_total: attemptsTotal,
+    features_total: featuresTotal,
+    features_passed: featuresPassed,
+    lesson_assertions: assertions,
+    ...(promptPath ? { prompt: promptPath } : {}),
+    ...(opts.reason ? { reason: opts.reason } : {}),
+  });
+  return 0;
+}
+
+// ---------- report：9 指标从 jsonl 出表（B8，eval 基线对照；jsonl 只读） ----------
+
+const GAP_SPLIT_MIN = 120; // 事件 gap > 2h → 拆 gap_min 不计工时（run 2 的三天中断不算工作时长）
+const REVIEW_INFRA_RE = /review/i; // infra where 命中 → review 类 infra（diff-review / final_diff_review）
+const RUN3_GATE_KEYS = ['test_gate', 'hack_count', 'commit_msg']; // run-3 形状 gate 的布尔键；spec_sync 是自由文本
+
+/**
+ * schema:1→2 内存归一（**不改写 jsonl**，只归一参与计算的副本）：
+ * scripts_check→result、fixer attempt/round→attempts（review 的 round 是审轮不是 attempts，不动）、
+ * 缺 feature 用 `batch:N`、concerns_topics→topics。schema:2 事件原样透传。
+ */
+export function normalizeReportEvents(events) {
+  return events.map((e) => {
+    const n = { ...e };
+    if (n.result === undefined && n.scripts_check !== undefined) n.result = n.scripts_check;
+    if (n.type === 'fixer' && n.attempts === undefined) {
+      const a = n.attempt !== undefined ? n.attempt : n.round;
+      if (a !== undefined) n.attempts = a;
+    }
+    if (n.feature === undefined && n.batch !== undefined) n.feature = `batch:${n.batch}`;
+    if (n.topics === undefined && n.concerns_topics !== undefined) n.topics = n.concerns_topics;
+    return n;
+  });
+}
+
+/** gate 三态（report）：'pass'|'red'|'neutral'。优先级 exit → result(scripts_check 已归一) → run-3 多键；判不了 → neutral（skipped/N/A 不红也不绿）。 */
+export function gateState(e) {
+  if (Number.isFinite(e.exit)) return e.exit === 0 ? 'pass' : 'red';
+  if (typeof e.result === 'string') {
+    if (e.result === 'pass') return 'pass';
+    if (/^fail/i.test(e.result.trim())) return 'red';
+    return 'neutral';
+  }
+  const keys = RUN3_GATE_KEYS.filter((k) => e[k] !== undefined);
+  if (keys.length === 0) return 'neutral';
+  const redish = (v) => typeof v === 'string' && /^fail/i.test(v.trim());
+  if (keys.some((k) => redish(e[k])) || redish(e.spec_sync)) return 'red';
+  return keys.every((k) => e[k] === 'pass') ? 'pass' : 'neutral';
+}
+
+/**
+ * final_gate_green（I4 口径泛化到 schema:1）：组 = feature（归一后 schema:1 为 batch:N），组内红 gate
+ * 其后同组无 pass → false（unresolvedRedGates 同款）；无 gate 事件 → null（n/a）。
+ */
+export function finalGateGreen(events) {
+  const gates = events.filter((e) => e.type === 'gate');
+  if (gates.length === 0) return null;
+  const groups = new Map();
+  for (const g of gates) {
+    const k = g.feature !== undefined ? g.feature : '_';
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(g);
+  }
+  for (const gs of groups.values()) {
+    const unresolved = gs.some((g, i) => gateState(g) === 'red'
+      && !gs.slice(i + 1).some((x) => gateState(x) === 'pass'));
+    if (unresolved) return false;
+  }
+  return true;
+}
+
+/** spawn 角色：role:reviewer|executor（run-3 形状）；无 role 的 schema:1 spawn（executor:socai-call）→ 执行者。 */
+function spawnRole(e) {
+  if (e.role === 'reviewer' || e.role === 'executor') return e.role;
+  if (typeof e.role === 'string' && REVIEW_INFRA_RE.test(e.role)) return 'reviewer';
+  return 'executor';
+}
+
+function distillLabel(finish) {
+  const d = finish ? finish.distill : undefined;
+  if (typeof d !== 'string' || d === '') return 'missing';
+  if (/^ingested:\d+/.test(d)) return d;
+  if (d === 'skipped_clean' || d === 'skipped' || d === 'required') return d;
+  const m = /^ingest_failed[:\s]*(.*)$/.exec(d);
+  return `failed:${m ? (m[1] || 'unknown') : d}`;
+}
+
+/** 单条 run 的 9 指标（rawEvents 为该 run jsonl 的原始事件数组，坏行已在读入时剔除）。 */
+export function computeRunMetrics(rawEvents) {
+  const events = normalizeReportEvents(rawEvents);
+  events.forEach((e, i) => { e.__i = i; });
+  const ts = (e) => Date.parse(e.ts);
+  const start = events.find((e) => e.type === 'run_start');
+  const finishes = events.filter((e) => e.type === 'run_finish');
+  const finish = finishes.length > 0 ? finishes[finishes.length - 1] : null; // 重复 run_finish 取最后一条
+
+  // total / gap：相邻事件间隔 >2h 拆出（中断不计工时）
+  let totalMs = 0;
+  let gapMs = 0;
+  for (let i = 1; i < events.length; i += 1) {
+    const d = ts(events[i]) - ts(events[i - 1]);
+    if (!Number.isFinite(d) || d <= 0) continue;
+    if (d > GAP_SPLIT_MIN * 60000) gapMs += d;
+    else totalMs += d;
+  }
+
+  // exec：executor spawn → 下一条 gate/review；run 无 spawn 事件 → batch_start → 下一条 gate/review（口径降级，标 exec_fallback）
+  const spawns = events.filter((e) => e.type === 'spawn');
+  let execMs = 0;
+  const nextGateOrReview = (from) => events.find((x) => x.__i > from.__i && (x.type === 'gate' || x.type === 'review'));
+  if (spawns.length > 0) {
+    for (const s of spawns) {
+      if (spawnRole(s) !== 'executor') continue; // reviewer spawn 的窗口归 review
+      const nx = nextGateOrReview(s);
+      if (nx) execMs += ts(nx) - ts(s);
+    }
+  } else {
+    for (const b of events) {
+      if (b.type !== 'batch_start') continue;
+      const nx = nextGateOrReview(b);
+      if (nx) execMs += ts(nx) - ts(b);
+    }
+  }
+
+  // review 轮数 / unavailable 单列
+  let reviewRounds = 0;
+  let reviewUnavailable = 0;
+  const topicSet = new Set();
+  for (const r of events) {
+    if (r.type !== 'review') continue;
+    for (const t of Array.isArray(r.topics) ? r.topics : []) topicSet.add(String(t));
+    if (r.verdict === undefined || r.verdict === 'started') continue;
+    if (r.verdict === 'unavailable') { reviewUnavailable += 1; continue; }
+    reviewRounds += 1;
+  }
+
+  // review 时长：gate/fixer/reviewer-spawn → 连续 review 类事件（review + review 类 infra），止于最后一条
+  // review 类事件——infra-only 的 review 阶段（reviewer 空输出无 verdict，run 1 的 47.7min）也必须计入
+  const isReviewish = (e) => e.type === 'review' || (e.type === 'infra' && REVIEW_INFRA_RE.test(String(e.where || '')));
+  let reviewMs = 0;
+  for (let i = 0; i < events.length; i += 1) {
+    const e = events[i];
+    const trigger = e.type === 'gate' || e.type === 'fixer' || (e.type === 'spawn' && spawnRole(e) === 'reviewer');
+    if (!trigger) continue;
+    let last = null;
+    for (let j = i + 1; j < events.length && isReviewish(events[j]); j += 1) last = events[j];
+    if (last) reviewMs += ts(last) - ts(e);
+  }
+
+  // fixer：fixer → 下一条 gate（无后续 gate = 未收敛，不计时长）
+  let fixerMs = 0;
+  let fixerRounds = 0;
+  for (const e of events) {
+    if (e.type !== 'fixer') continue;
+    fixerRounds += 1;
+    const nextGate = events.find((x) => x.__i > e.__i && x.type === 'gate');
+    if (nextGate) fixerMs += ts(nextGate) - ts(e);
+  }
+
+  const gates = events.filter((e) => e.type === 'gate');
+  const status = finish ? finish.status : null;
+  const r1 = (ms) => Math.round((ms / 60000) * 10) / 10;
+  const declared = start ? start.schema : undefined;
+  const hasSchema2 = rawEvents.some((e) => e.origin !== undefined || (e.type !== 'run_start' && e.feature !== undefined));
+  return {
+    run_id: start ? start.run_id : (events[0] ? events[0].run_id : null),
+    slug: start ? start.slug : null,
+    repo: start && start.target_repo ? path.basename(String(start.target_repo)) : null,
+    schema: declared === 2 || (declared === undefined && hasSchema2) ? '2' : (hasSchema2 ? '1+2' : '1→2'),
+    events: events.length,
+    unfinished: !finish || status === 'aborted',
+    total_min: r1(totalMs),
+    gap_min: r1(gapMs),
+    exec_min: r1(execMs),
+    exec_fallback: spawns.length === 0,
+    review_min: r1(reviewMs),
+    review_rounds: reviewRounds,
+    review_unavailable: reviewUnavailable,
+    fixer_min: r1(fixerMs),
+    fixer_rounds: fixerRounds,
+    human_stops: finish ? (status === 'blocked' || status === 'aborted' ? 1 : 0) : 1,
+    stop_status: status,
+    stop_reason: finish ? (finish.reason ?? null) : 'missing run_finish',
+    final_gate_green: finalGateGreen(events),
+    distill: distillLabel(finish),
+    recall: (() => {
+      const rc = events.find((e) => e.type === 'recall');
+      return rc ? `${rc.status ?? 'unknown'},${rc.hits ?? 0}` : 'missing';
+    })(),
+    review_trigger_rate: gates.length > 0
+      ? `${gates.filter((g) => g.review_required === true).length}/${gates.length}`
+      : 'n/a',
+    weak_topics: [...topicSet].slice(0, 8),
+  };
+}
+
+const COLS = [
+  ['run_id', 44], ['schema', 5], ['total', 7], ['gap', 7], ['exec', 7],
+  ['review', 7], ['轮/un', 6], ['fixer', 7], ['轮', 3], ['stop', 4], ['gate', 4], ['trig', 5],
+];
+
+function fmtMin(v) { return Number.isFinite(v) ? v.toFixed(1) : String(v); }
+
+function gateMark(v) { return v === true ? '✓' : v === false ? '✗' : 'n/a'; }
+
+function reportRows(runs) {
+  return runs.map((r) => [
+    String(r.run_id ?? '(unknown)').slice(0, 44),
+    r.schema,
+    fmtMin(r.total_min),
+    fmtMin(r.gap_min),
+    fmtMin(r.exec_min),
+    fmtMin(r.review_min),
+    `${r.review_rounds}/${r.review_unavailable}`,
+    fmtMin(r.fixer_min),
+    String(r.fixer_rounds),
+    String(r.human_stops),
+    gateMark(r.final_gate_green),
+    r.review_trigger_rate,
+  ]);
+}
+
+function reportTableLines(runs) {
+  const header = COLS.map(([h, w]) => h.padEnd(w)).join('  ');
+  const lines = reportRows(runs).map((row) => row.map((c, i) => String(c).padEnd(COLS[i][1])).join('  ').replace(/\s+$/, ''));
+  return [`    ${header}`, ...lines.map((l) => `    ${l}`)];
+}
+
+function reportMarkdown(runs, meta) {
+  const cols = ['run_id', 'schema', 'repo', 'unfinished', 'total_min', 'gap_min', 'exec_min', 'exec_fallback',
+    'review_min', 'review_rounds', 'review_unavailable', 'fixer_min', 'fixer_rounds', 'human_stops',
+    'stop_status', 'final_gate_green', 'distill', 'recall', 'review_trigger_rate'];
+  const md = [
+    '# socai eval report',
+    '',
+    `- 生成: ${new Date().toISOString().replace(/\.\d+Z$/, 'Z')}（\`node socai-batch.mjs report${meta.howArg}\`）`,
+    `- 日志根: \`${meta.root}\`（jsonl 只读；本文件覆盖写）`,
+    `- run 数: ${runs.length}（候选 ${meta.files} 个 jsonl）`,
+    '',
+    `| ${cols.join(' | ')} | weak_topics(≤8) |`,
+    `|${cols.map(() => '---').join('|')}|---|`,
+    ...runs.map((r) => `| ${cols.map((c) => (c === 'final_gate_green' ? gateMark(r[c]) : String(r[c] ?? ''))).join(' | ')} | ${(r.weak_topics || []).join(',')} |`),
+    '',
+    '## 口径（08 spec 修订版公式，schema:1→2 归一后计算）',
+    '',
+    '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
+    '- exec_min：Σ（executor spawn → 下一条 gate/review）；**run 无 spawn 事件 → 回退 batch_start → 下一条 gate/review**（`exec_fallback:true`，schema:1 旧 run 因此低估）；reviewer spawn 的窗口归 review',
+    '- review_min：Σ（gate/fixer/reviewer-spawn → 连续 review 类事件，**含 review 类 infra**（infra where 命中 review），止于最后一条 review 类事件）；review_rounds = 有 verdict 的 review 事件（`started`/`unavailable` 不计）；`review_unavailable` 单列',
+    '- fixer_min：Σ（fixer → 下一条 gate；无后续 gate = 未收敛不计）；fixer_rounds = fixer 事件数',
+    '- human_stops：run_finish `blocked|aborted`=1、`done`=0、无 run_finish=1；stop_reason 见下',
+    '- final_gate_green：组 = feature（schema:1 归一为 batch:N），组内红 gate 其后同组无 pass → false（I4 口径泛化）；gate 三态：exit → result(scripts_check) → run-3 多键（test_gate/hack_count/commit_msg 全 pass 才绿；spec_sync 仅 fail 记红；skipped/N/A 中性）',
+    '- distill：run_finish.distill 归一（ingested:N | skipped_clean | failed:<r> | missing）；recall：开工 recall 事件 `status,hits`',
+    '- review_trigger_rate：`review_required:true` 的 gate 事件 / 全部 gate 事件',
+    '',
+    '## 停止原因',
+    '',
+    ...(runs.filter((r) => r.stop_reason).map((r) => `- \`${r.run_id}\`（${r.stop_status ?? 'no-finish'}）：${r.stop_reason}`)),
+    '',
+  ];
+  return md.join('\n');
+}
+
+/** report 主流程：选 run → 逐条算 → 人读表 stderr + REPORT.md 覆盖写 +（--json）stdout 单行。 */
+export function runReport(opts, { env, out, err }) {
+  const root = logRoot(env);
+  const runsDir = path.join(root, 'runs');
+  const files = existsSync(runsDir)
+    ? readdirSync(runsDir).filter((f) => f.endsWith('.jsonl')).sort()
+    : [];
+  const how = [
+    opts.run !== undefined ? 'run' : null,
+    opts.all === true ? 'all' : null,
+    opts.last !== undefined ? 'last' : null,
+  ].filter(Boolean);
+  if (how.length > 1) {
+    err.write(`${USAGE}\nreport: --run / --all / --last 只能给一个\n`);
+    return 2;
+  }
+  let selected = files; // 默认 --all
+  if (opts.run !== undefined) {
+    selected = files.filter((f) => f.replace(/\.jsonl$/, '') === opts.run || f.startsWith(opts.run));
+    if (selected.length === 0) {
+      err.write(`report: 无匹配 --run ${opts.run}（${runsDir} 共 ${files.length} 个 jsonl）\n`);
+      return 2;
+    }
+    if (selected.length > 1) {
+      err.write(`report: --run ${opts.run} 前缀歧义，命中 ${selected.length} 条，请给全 run_id\n`);
+      return 2;
+    }
+  } else if (opts.last !== undefined) {
+    const n = Number(opts.last);
+    if (!Number.isInteger(n) || n <= 0) {
+      err.write(`${USAGE}\nreport: --last 须为正整数\n`);
+      return 2;
+    }
+    selected = files.slice(-n);
+  }
+
+  const runs = [];
+  for (const f of selected) {
+    let evs;
+    try {
+      evs = readFileSync(path.join(runsDir, f), 'utf8')
+        .split('\n')
+        .filter((l) => l.trim())
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(Boolean);
+    } catch (e) {
+      err.write(`⚠️ report: 读 ${f} 失败，跳过: ${e.message}\n`);
+      continue;
+    }
+    if (evs.length === 0) {
+      err.write(`⚠️ report: ${f} 无可解析事件，跳过\n`);
+      continue;
+    }
+    runs.push(computeRunMetrics(evs));
+  }
+
+  const howArg = opts.run !== undefined ? ` --run ${opts.run}` : (opts.last !== undefined ? ` --last ${opts.last}` : ' --all');
+  err.write(`socai report — ${runs.length}/${files.length} run（jsonl 只读；*未完见 unfinished；口径详见 REPORT.md）\n`);
+  for (const line of reportTableLines(runs)) err.write(`${line}\n`);
+  err.write(`    gap_min = >2h 中断拆出不计工时；轮/un = review_rounds/review_unavailable；trig = review_trigger_rate\n`);
+
+  const reportPath = path.join(root, 'REPORT.md');
+  try {
+    mkdirSync(root, { recursive: true });
+    writeFileSync(reportPath, reportMarkdown(runs, { root, files: files.length, howArg }));
+    err.write(`report: REPORT.md → ${reportPath}\n`);
+  } catch (e) {
+    err.write(`⚠️ report: REPORT.md 写失败: ${e.message}\n`);
+  }
+  if (opts.json === true) writeJson(out, { runs, count: runs.length });
+  return 0;
+}
+
+// ---------- main ----------
+
+/**
+ * 主入口。返回退出码（不直接 process.exit，便于单测）。
+ * @param {string[]} argv 默认 process.argv.slice(2)
+ * @param {{env?:object, stdout?:object, stderr?:object}} hooks 测试注入
+ */
+export async function main(argv = process.argv.slice(2), hooks = {}) {
+  const env = hooks.env || process.env;
+  const out = hooks.stdout || process.stdout;
+  const err = hooks.stderr || process.stderr;
+
+  const [cmd, ...rest] = argv;
+  if (cmd !== 'plan-next' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report') {
+    err.write(`${USAGE}\n`);
+    return 2;
+  }
+  let opts;
+  try {
+    // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : []);
+  } catch (e) {
+    err.write(`${USAGE}\n${e.message}\n`);
+    return 2;
+  }
+  if (cmd === 'plan-next') return runPlanNext(opts, { env, out, err });
+  if (cmd === 'verify') return runVerify(opts, { env, out, err });
+  if (cmd === 'review-done') return runReviewDone(opts, { env, out, err });
+  if (cmd === 'report') return runReport(opts, { env, out, err });
+  return runFinish(opts, { env, out, err });
+}
+
+// realpathSync 沿 socai-call.mjs:392 模式：经 symlink 调用（~/.local/bin/socai-batch）时
+// argv[1] 是软链路径、import.meta.url 已被 node 解到真实路径，不等会让 main 静默不跑。
+const isMain = (() => {
+  try {
+    return process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1]);
+  } catch {
+    return false;
+  }
+})();
+if (isMain) {
+  main().then((code) => process.exit(code)).catch((e) => {
+    console.error(`[socai-batch] 未捕获: ${e.stack || e.message}`);
+    process.exit(1);
+  });
+}

@@ -274,7 +274,7 @@ PLN
     emit_usage
     ;;
   PlanReviewer)
-    # socai-call plan-review 替身：吐 lt-review plan 的 15 维 markdown 报告（纯文本，extractAgentContent
+    # socai-call plan-review 替身：吐 socai-attack plan 的 15 维 markdown 报告（纯文本，extractAgentContent
     # 对 kimi/claude 都能去尾 usage 行取 body）。MA_FAKE_PLAN_REVIEW_PARTIAL=1 → 只吐 5 维（测 coverageWarn）。
     # MA_FAKE_PLAN_REVIEW_CONCERNS=1 → verdict CONCERNS（测 THEATER_RISK=1 报告头）。
     if [ -n "${MA_FAKE_PLAN_REVIEW_PARTIAL:-}" ]; then
@@ -327,7 +327,7 @@ PR
 - 现状拓扑：✅
 - 对抗式退出条件：✅
 - 结论：通过
-- 下一步：通过 → /lt-execute
+- 下一步：通过 → /socai-run
 PR
     fi
     emit_usage

@@ -9,7 +9,7 @@ import test from 'node:test';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const GATE = path.join(root, '.claude/skills/lt-execute/references/gates/check-file-whitelist.sh');
+const GATE = path.join(root, '.claude/skills/socai-run/references/gates/check-file-whitelist.sh');
 
 const cfg = ['-c', 'user.email=t@t', '-c', 'user.name=t'];
 

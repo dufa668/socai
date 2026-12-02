@@ -14,7 +14,7 @@
 
 ## 背景：5 轮 A/B 都没赢 direct CC
 
-v2 设计为串行 role-play 流水线：`sparring 出方案 → /lt-plan → /lt-review(计划) → 每批 /lt-execute + /lt-review(执行)`，每步 yes 闸门。做了 5 轮 direct vs /ma 公平对比（lexi 租户提示词、open-rush opencode runtime 等），结论：
+v2 设计为串行 role-play 流水线：`sparring 出方案 → /socai-plan → /socai-attack(计划) → 每批 /socai-run + /socai-attack(执行)`，每步 yes 闸门。做了 5 轮 direct vs /ma 公平对比（lexi 租户提示词、open-rush opencode runtime 等），结论：
 
 - **小 / 清晰任务**：direct（仔细的 CC）≈ /ma，甚至略优。/ma 多花一轮 sparring 证伪 out-of-scope，仪式开销。
 - **硬 / 多 package 任务**（open-rush）：/ma 终于显出差异化（深度 + e2e 真跑验证 + 留痕），但**不是碾压**——direct 靠 competence + 简单架构没掉队。

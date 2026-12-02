@@ -29,9 +29,9 @@ And 任一批的代码细节不在主 context（grep 主 transcript 不含该批
 ```
 
 ```GWT
-Given executor subagent 完成一批
+Given executor subagent 完成一个 feature
 When 它返回前
-Then 它必须先 commit 到 socai/<slug> 分支 + 更新 .socai/<slug>/progress
+Then 它必须先 commit 到 socai/<slug> 分支（message 末尾 trailer `Test-Cmd: <test_cmd>` + `E2E: pass <cmd>`|`E2E: n/a`）+ 翻 feature_list.json 该 entry `passes:true, commit:<sha>`（只改这两个字段，I8）+ repo-notes.md 追加 ≤10 行
 Otherwise 状态丢失（subagent context 被丢弃）— 这是 spine 的强制项，不是建议
 ```
 
@@ -60,9 +60,10 @@ And progress.md 记 executor=dsh
 
 ### 持久层：spine（durable + resumable）
 
-中间产物路径：`.socai/<slug>/`（相对 cwd，`.gitignore` 不进 git）。两层 plan 结构（对齐 lt-plan）：
-- **总纲** `00-master.md` — 短 ~100-200 行：目标 + 批次清单 + 依赖；**不含每批详情**。
-- **子 plan** `NN-<topic>.spec.md` — 每批一份 ~100-300 行；**executor 只读本批 spec**。
+中间产物路径：`.socai/<slug>/`（相对 cwd，`.gitignore` 不进 git）。initializer 产物结构（mechanical-loop B6，对齐 Anthropic harness）：
+- **总纲** `00-master.md` — 只留意图（目标 / 拓扑 / Invariants / 非目标 / 根因）；**不在 00-master 含批次清单**。
+- **执行单元** `feature_list.json`（+ `feature_list.orig.json` 快照，I8）— 每条 entry 一个可独立验证行为（预期 diff ≤300 行 / ≤8 文件）；executor 只读本批 entry。
+- **可选 NN-spec** `NN-<topic>.spec.md` — 仅 risk:high 且 steps 写不下时写，路径放 entry.spec_path；executor 只读本批。
 
 ```GWT
 Given 任务跑到第 N 批时会话中断（context 满 / 进程死 / 人为关窗）
@@ -102,7 +103,7 @@ Given socai 流程 executor 已 commit、工作区 clean，且 progress.md 有�
 When 编排者跑看-diff 的 gate（spec-sync / test-gate FAIL_TO_PASS / file-whitelist / contract-change）或 diff-review / is-high-risk
 Then 须设 LT_DIFF_BASE=$batch_base（禁止在本批存在 wip(batch): 时用 HEAD~1）
 And gate / review 用 git diff $LT_DIFF_BASE..HEAD 算本批改动（含多笔 wip 的整窗）
-And 未设 LT_DIFF_BASE 时 gate 仍看暂存/工作区 diff（lt-execute commit 前跑，向后兼容）
+And 未设 LT_DIFF_BASE 时 gate 仍看暂存/工作区 diff（socai-run commit 前跑，向后兼容）
 And commit-msg gate 不受影响（看 log 不看 diff）
 ```
 
@@ -158,12 +159,13 @@ And 不得用 is-high-risk.sh / diff 行数 / 宽关键词派写手（那些是�
 ```
 
 ```GWT
-Given 一批 diff 经 is-high-risk.sh 机械 grep（git diff 内容命中 auth/schema/contract/stream 等关键词 → exit 0）
+Given 一批 diff 经 is-high-risk.sh 机械判定（diff 内容命中 auth/schema/cookie 等关键词 → exit 0 且 stdout 打 rule=kw:<word>；改动文件命中 high-risk-paths.txt 路径规则（如 **/auth/**）→ exit 0 且 stdout 打 rule=path:<glob> file=<f>）
 Or git diff --stat 显示 >300 行大 diff（补充信号）
 When gate 跑完
 Then spawn 异模型 reviewer（socai-reviewer + socai-call diff-review）
-And trivial diff（脚本 exit 非 0 且非大 diff）自动过
-And 编排者不解读 diff --stat 语义判高风险（弱模型 oracle 不可靠，改机械 grep）
+And 关键词基线只含项目无关项（泛词 stream/token/contract 已删，由路径规则兜；目标仓可放自己的 high-risk-keywords.txt 追加）
+And trivial diff（脚本 exit 1 且非大 diff）自动过；exit 2 = 用法/infra 错，不参与判险
+And 编排者不解读 diff --stat 语义判高风险（弱模型 oracle 不可靠，改机械判定）
 ```
 
 ### review：跨模型对抗（仅异模型成立）
@@ -187,6 +189,15 @@ When 两者 backend 属同模型族（claude-glm↔claude-glm、native-glm↔cla
 Then stderr 打 `⚠️ 同模型 theater 风险:executor=X reviewer=Y`（非阻塞，exit code 不变）
 And 报告含 CONCERNS 时 stdout 头部含 `THEATER_RISK=1`
 And 族定义：claude-glm / claude-deepseek / dsh / cursor / codex / kimi / claude / sparring 各算一族；原生会话 glm subagent 与 claude-glm 同属 glm 族
+```
+
+```GWT
+Given reviewer 交卷（mechanical-loop B1 产出方协议；verdict 消费已由 B4a review-done 落地：blocker 才修——concern/nit 永不触发 fixer，concern 按 disposition fix-now|accept|defer 进 carry）
+When diff review 完成（或 diff-review --format=json）
+Then 报告末尾必有 `socai-verdict` JSON 围栏（verdict + blocker/concern/nit，finding 带 file:line；severity 四类白名单由 parseReviewVerdict 机械升降级，I6；concern 带 disposition，缺省 defer）
+And spawn prompt 给 verdict_path 时 reviewer 先用 Bash heredoc 原样落盘，再输出围栏（编排者只传路径、不转录 JSON）
+And spawn prompt 给 delta_base 时只审 delta_base..HEAD 增量，不重复上轮 concern；附 <gate-summary> 时 gate 已绿的测试缺口不重复报
+And 10 分钟内交卷，拿不准的降 concern 标 unsure:true，不许凑数升 blocker
 ```
 
 ### bug-memory：life-kb 召回 + 降级显式 + frontmatter 范式

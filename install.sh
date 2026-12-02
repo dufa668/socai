@@ -11,7 +11,7 @@ CFG_DIR="$HOME/.config/socai"
 LEGACY_CFG_DIR="$HOME/.config/ma"
 HOSTS="all"
 
-SKILLS="socai lt-plan lt-execute lt-review"
+SKILLS="socai socai-plan socai-run socai-attack"
 AGENTS="socai-executor socai-reviewer"
 
 usage() {
@@ -90,13 +90,15 @@ adapt_agent_workbuddy() {
 install_runtime() {
   mkdir -p "$SOCAI_HOME" "$BIN_DIR"
   place "$REPO/.claude/skills/socai/_runtime" "$SOCAI_HOME/runtime"
-  place "$REPO/.claude/skills/lt-execute/references/gates" "$SOCAI_HOME/gates"
+  place "$REPO/.claude/skills/socai-run/references/gates" "$SOCAI_HOME/gates"
   place "$REPO/.claude/agents" "$SOCAI_HOME/agents"
-  place_file "$REPO/.claude/skills/lt-review/references/bug-signatures.md" "$SOCAI_HOME/refs/bug-signatures.md"
+  place_file "$REPO/.claude/skills/socai-attack/references/bug-signatures.md" "$SOCAI_HOME/refs/bug-signatures.md"
   place_file "$REPO/socai-call.mjs" "$BIN_DIR/socai-call"
   chmod +x "$REPO/socai-call.mjs" 2>/dev/null || true
   rm -f "$BIN_DIR/socai" "$BIN_DIR/ma"
   place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"
+  place_file "$REPO/socai-batch.mjs" "$BIN_DIR/socai-batch"
+  chmod +x "$REPO/socai-batch.mjs" 2>/dev/null || true
 
   if [ -f "$LEGACY_CFG_DIR/config.json" ] && [ ! -f "$CFG_DIR/config.json" ]; then
     mkdir -p "$CFG_DIR"
@@ -112,9 +114,17 @@ install_runtime() {
   fi
 }
 
+# 已改名的 skill：旧名 symlink 会悬空，每次安装顺手清掉（只清指向本仓的）
+RETIRED_SKILLS="lt-plan lt-execute lt-review"
+
 install_skills_into() {
   dest_root=$1
   mkdir -p "$dest_root"
+  for old in $RETIRED_SKILLS; do
+    if [ -L "$dest_root/$old" ] && readlink "$dest_root/$old" | grep -q "$REPO/"; then
+      rm -f "$dest_root/$old"
+    fi
+  done
   for s in $SKILLS; do
     place "$REPO/.claude/skills/$s" "$dest_root/$s"
   done
@@ -178,6 +188,7 @@ check() {
 verify_runtime() {
   local rc=0
   command -v socai-call >/dev/null 2>&1 && echo "  ✓ socai-call 在 PATH" || { echo "  ✗ socai-call 不在 PATH（装到 ${BIN_DIR}）"; rc=1; }
+  check "bin socai-batch" "$BIN_DIR/socai-batch" || rc=1
   check "runtime bug-memory" "$SOCAI_HOME/runtime/bug-memory.sh" || rc=1
   check "runtime run-log" "$SOCAI_HOME/runtime/run-log.sh" || rc=1
   check "gates check-test-gate" "$SOCAI_HOME/gates/check-test-gate.sh" || rc=1

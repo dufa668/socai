@@ -1,0 +1,11 @@
+[
+  {
+    "id": "risky",
+    "title": "risk:high 却不填 whitelist（B3 verify 合成不了 gate 参数）",
+    "steps": ["动 auth"],
+    "test_cmd": "node --test test/auth.test.mjs",
+    "risk": "high",
+    "spec_sync": { "exempt": "no-spec" },
+    "passes": false
+  }
+]

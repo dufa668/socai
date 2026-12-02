@@ -1,0 +1,1759 @@
+// socai-batch.test.mjs — mechanical-loop B3: `plan-next` + `verify`（机械 gate / risk / tamper / 决策 / schema:2 事件）
+// 跑法：node --test test-fixtures/socai-batch.test.mjs
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.join(here, '..');
+const BATCH = path.join(root, 'socai-batch.mjs');
+const RUN_LOG = path.join(root, '.claude/skills/socai/_runtime/run-log.sh');
+const REAL_GATES = path.join(root, '.claude/skills/socai-run/references/gates');
+const SKILL_PATH = path.join(root, '.claude/skills/socai/SKILL.md');
+const ORCH_SPEC_PATH = path.join(root, 'specs/socai/orchestration.spec.md');
+
+const GIT_CFG = ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false'];
+
+function git(dir, args) {
+  return spawnSync('git', [...GIT_CFG, ...args], { cwd: dir, encoding: 'utf8' });
+}
+
+function runBatch(args, { cwd, env = {} } = {}) {
+  return spawnSync(process.execPath, [BATCH, ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, ...env },
+    timeout: 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
+function mkTmp(prefix) {
+  return mkdtempSync(path.join(tmpdir(), prefix));
+}
+
+/** 目录快照（相对路径 + 大小），验「不写任何文件」。 */
+function snapDir(d) {
+  const out = [];
+  const walk = (p, rel) => {
+    for (const f of readdirSync(p, { withFileTypes: true })) {
+      const rr = rel ? `${rel}/${f.name}` : f.name;
+      if (f.isDirectory()) walk(path.join(p, f.name), rr);
+      else out.push(`${rr}:${statSync(path.join(p, f.name)).size}`);
+    }
+  };
+  walk(d, '');
+  return out.sort().join('|');
+}
+
+/** fake $SOCAI_HOME：gates/ 下放可控 gate 脚本（缺的脚本 → 走仓内副本/gate_skipped 路径）。 */
+function mkFakeHome(gates = {}) {
+  const home = mkTmp('socai-batch-home-');
+  mkdirSync(path.join(home, 'gates'), { recursive: true });
+  for (const [name, content] of Object.entries(gates)) {
+    const p = path.join(home, 'gates', name);
+    writeFileSync(p, content);
+    chmodSync(p, 0o755);
+  }
+  return home;
+}
+
+const GREEN = '#!/usr/bin/env bash\necho "gate: green"\nexit 0\n';
+const greenTestGate = GREEN;
+
+function startRun(logRoot, slug) {
+  return execFileSync('bash', [RUN_LOG, 'start', '--slug', slug, '--target-repo', logRoot], {
+    encoding: 'utf8',
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+  }).trim();
+}
+
+function readEvents(logRoot, runId) {
+  return readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+/** 红→绿仓：check.js 断言 answer===42；base 版 0（红）、HEAD 版 42（绿）——喂真 check-test-gate 的 FAIL_TO_PASS。
+ *  extraIgnore：追加进 base 版 .gitignore（fixture 里 untracked 的 vendored gate/runtime 副本不算脏树）。 */
+function mkRedGreenRepo({ extraIgnore = '' } = {}) {
+  const dir = mkTmp('socai-batch-rg-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), `.socai/\n${extraIgnore}`);
+  writeFileSync(
+    path.join(dir, 'check.js'),
+    "const { answer } = require('./app/feature.js');\n"
+      + "if (answer !== 42) { console.error('answer !== 42: ' + answer); process.exit(1); }\n"
+      + "console.log('answer ok');\n",
+  );
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 0 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  git(dir, ['add', '-A']);
+  // B7 起 verify 扫 base..HEAD 的 commit body（非治理 commit）查 trailer——fixture 的 feature commit
+  // 按 executor 收工纪律带 `Test-Cmd:`（无 e2e_cmd → `E2E: n/a`）。
+  git(dir, ['commit', '-q', '-m', 'feat: answer 42', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+  return { dir, base };
+}
+
+const ENTRY = {
+  id: 'fix-answer',
+  title: 'answer=42',
+  steps: ['改 app/feature.js：answer 0→42'],
+  test_cmd: 'node check.js',
+  risk: 'low',
+  whitelist: ['app/feature.js'],
+  spec_sync: { exempt: 'tooling' },
+  contract: 'none',
+  tags: ['smoke'],
+  passes: false,
+};
+
+function writeFeatureList(dir, slug, { entries = [ENTRY], orig = null, mutate = null } = {}) {
+  const sdir = path.join(dir, '.socai', slug);
+  mkdirSync(sdir, { recursive: true });
+  const cur = structuredClone(entries);
+  if (mutate) mutate(cur);
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify(cur, null, 2));
+  if (orig !== null) writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify(orig, null, 2));
+}
+
+// ---------- plan-next ----------
+
+test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 feature-<id>.prompt.md 且只写它', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
+  writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
+    { id: 'a', ...base, passes: true },
+    { id: 'b', ...base, depends_on: ['a'], passes: false, tags: ['smoke', 'b7'] },
+    { id: 'c', ...base, passes: false },
+  ]));
+  const before = snapDir(dir);
+  try {
+    const r = runBatch(['plan-next', '--slug', 's1', '--cwd', dir]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'b');
+    assert.equal(j.source, 'json');
+    assert.equal(j.remaining, 2);
+    assert.equal(j.feature.id, 'b');
+    assert.deepEqual(j.feature.depends_on, ['a']);
+    // B7 唯一写行为：spawn prompt 文件（首行 risk: / 次行 tags:，外部模式 extractRiskField 只认 ^risk: 行）
+    assert.match(j.spawn_prompt_path, /feature-b\.prompt\.md$/, 'stdout 带 spawn_prompt_path');
+    const added = snapDir(dir).split('|').filter((x) => !before.split('|').includes(x));
+    assert.equal(added.length, 1, `只许新增 prompt 文件一个，实际: ${added.join(', ')}`);
+    assert.ok(added[0].startsWith('.socai/s1/feature-b.prompt.md'), `新增的须是 prompt 文件: ${added[0]}`);
+    const prompt = readFileSync(j.spawn_prompt_path, 'utf8');
+    const pl = prompt.split('\n');
+    assert.match(pl[0], /^risk: low$/, 'prompt 首行必须 risk: low（extractRiskField 只认 ^risk: 行）');
+    assert.match(pl[1], /^tags: smoke, b7$/, 'prompt 次行必须 tags:');
+    assert.match(prompt, /# feature b — T/, 'prompt 含 entry id + title');
+    assert.match(prompt, /- steps:/, 'prompt 含 steps');
+    assert.match(prompt, /- test_cmd: `true`/, 'prompt 含 test_cmd');
+    assert.match(prompt, /repo-notes\.md/, 'prompt 含 repo-notes 路径');
+    assert.match(prompt, /init\.sh/, 'prompt 含 init.sh 路径');
+    assert.match(prompt, /socai\/s1/, 'prompt 含分支');
+    assert.match(prompt, /<gate-summary>/, 'prompt 含 <gate-summary> 占位');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: bug-memory.md 范式保底检索命中 → paradigm_review:true 进 prompt 与 stdout；无命中不标', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
+  writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
+    { id: 'a', ...base, passes: false },
+  ]));
+  try {
+    const hit = [
+      '## 范式保底检索（control-paradigm，绕 CJK 分词缺陷）',
+      'symptom: 选对却标红（coffee-quiz）',
+      'fix: mustNotExist 对抗断言',
+      '',
+    ].join('\n');
+    writeFileSync(path.join(dir, '.socai', 's1', 'bug-memory.md'), hit);
+    const r1 = runBatch(['plan-next', '--slug', 's1', '--cwd', dir]);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.paradigm_review, true, '命中 → stdout paradigm_review:true');
+    assert.match(readFileSync(j1.spawn_prompt_path, 'utf8'), /paradigm_review: true/, 'prompt 带 paradigm_review 行');
+
+    const miss = '## 范式保底检索（control-paradigm，绕 CJK 分词缺陷）\n（control-paradigm 无命中）\n';
+    writeFileSync(path.join(dir, '.socai', 's1', 'bug-memory.md'), miss);
+    const r2 = runBatch(['plan-next', '--slug', 's1', '--cwd', dir]);
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal('paradigm_review' in j2, false, '无命中不标');
+    assert.doesNotMatch(readFileSync(j2.spawn_prompt_path, 'utf8'), /paradigm_review/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: 依赖未满足的 entry 跳过，选拓扑上可做的下一条', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's2'), { recursive: true });
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
+  writeFileSync(path.join(dir, '.socai', 's2', 'feature_list.json'), JSON.stringify([
+    { id: 'x', ...base, depends_on: ['y'], passes: false },
+    { id: 'y', ...base, passes: false },
+    { id: 'z', ...base, depends_on: ['y'], passes: false },
+  ]));
+  try {
+    const r = runBatch(['plan-next', '--slug', 's2', '--cwd', dir]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'y');
+    assert.equal(j.remaining, 3);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: 全部完成 → {next:"none", remaining:0}', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's3'), { recursive: true });
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: true };
+  writeFileSync(path.join(dir, '.socai', 's3', 'feature_list.json'), JSON.stringify([
+    { id: 'a', ...base },
+    { id: 'b', ...base },
+  ]));
+  try {
+    const r = runBatch(['plan-next', '--slug', 's3', '--cwd', dir]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'none');
+    assert.equal(j.remaining, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: 无 JSON 而 progress.md 有批次表 → Markdown 退路 + stderr warn', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's4'), { recursive: true });
+  writeFileSync(path.join(dir, '.socai', 's4', 'progress.md'), [
+    '# progress', '',
+    '| 批次 | 主题 | 状态 |',
+    '|------|------|------|',
+    '| B1 | alpha | ✅ |',
+    '| B2 | beta |  |',
+    '| B3 | gamma | done |',
+    '',
+  ].join('\n'));
+  try {
+    const r = runBatch(['plan-next', '--slug', 's4', '--cwd', dir]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.source, 'markdown');
+    assert.equal(j.next, 'B2');
+    assert.equal(j.remaining, 1);
+    assert.match(r.stderr, /退回|markdown/, '债 #1 退路须 stderr warn');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: 非法 feature_list（validator 非 ok）/ 坏 JSON / 无输入 → exit 2', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  mkdirSync(path.join(dir, '.socai', 's5'), { recursive: true });
+  writeFileSync(path.join(dir, '.socai', 's5', 'feature_list.json'), JSON.stringify([
+    { id: 'a', title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: false },
+    { id: 'a', title: 'T2', steps: ['s'], test_cmd: 'true', risk: 'low', passes: false },
+  ]));
+  try {
+    const dup = runBatch(['plan-next', '--slug', 's5', '--cwd', dir]);
+    assert.equal(dup.status, 2);
+    assert.match(dup.stderr, /error:/);
+    assert.equal(dup.stdout, '');
+
+    writeFileSync(path.join(dir, '.socai', 's5', 'feature_list.json'), 'not json at all');
+    const bad = runBatch(['plan-next', '--slug', 's5', '--cwd', dir]);
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /合法 JSON/);
+
+    const none = runBatch(['plan-next', '--slug', 'no-such', '--cwd', dir]);
+    assert.equal(none.status, 2);
+    assert.match(none.stderr, /feature_list\.json/);
+
+    assert.equal(runBatch(['plan-next', '--cwd', dir]).status, 2, '缺 --slug 是用法错');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- verify ----------
+
+test('verify: 全绿低风险（真 gate + FAIL_TO_PASS）→ next:next + 事件 schema:2/head/feature', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run1', {
+    orig: [ENTRY],
+    mutate: (es) => { es[0].passes = true; es[0].commit = 'deadbeef'; },
+  });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run1');
+  const home = mkTmp('socai-batch-home-');
+  cpSync(REAL_GATES, path.join(home, 'gates'), { recursive: true });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run1', '--base', base, '--feature', 'fix-answer', '--batch', '2', '--gate-timeout', '60'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next');
+    assert.equal(j.tamper, 'ok', 'passes/commit 翻转不算篡改（I8）');
+    assert.equal(j.risk.high, false);
+    assert.equal(j.feature, 'fix-answer');
+    assert.equal(j.batch, 2);
+    const tg = j.gates.find((g) => g.name === 'test_gate');
+    assert.equal(tg.exit, 0, JSON.stringify(tg));
+    assert.match(tg.tail.join('\n'), /FAIL_TO_PASS/, '真 test gate 须过 FAIL_TO_PASS');
+    assert.ok(j.gates.find((g) => g.name === 'file_whitelist' && g.exit === 0));
+    assert.ok(j.gates.find((g) => g.name === 'source_contract' && g.exit === 0), 'contract: none → 合同门跑且绿');
+    assert.ok(j.gates.find((g) => g.name === 'hack_count' && g.result === 'n/a'));
+    assert.ok(j.gates.find((g) => g.name === 'spec_sync' && g.result === 'n/a'));
+
+    const gate = readEvents(logRoot, runId).filter((e) => e.type === 'gate').pop();
+    assert.equal(gate.schema, 2);
+    assert.equal(gate.origin, 'batch');
+    assert.equal(gate.feature, 'fix-answer', 'feature 走 --json payload');
+    assert.equal(gate.head, git(dir, ['rev-parse', 'HEAD']).stdout.trim(), '事件带 head sha');
+    assert.equal(gate.exit, 0);
+    assert.equal(gate.batch, '2');
+    assert.equal(gate.next, 'next');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 目标仓 specs/ 存在 → spec-sync 真跑（真 gate + LT_DIFF_BASE）', () => {
+  const dir = mkTmp('socai-batch-ss-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  writeFileSync(
+    path.join(dir, 'check.js'),
+    "const { answer } = require('./app/feature.js');\n"
+      + "if (answer !== 42) { console.error('answer !== 42'); process.exit(1); }\n",
+  );
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 0 };\n');
+  mkdirSync(path.join(dir, 'specs'), { recursive: true });
+  writeFileSync(path.join(dir, 'specs', 'README.md'), '# specs\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  writeFileSync(path.join(dir, 'specs', 'foo.spec.md'), '# foo\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'feat: answer 42 + sync spec', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkTmp('socai-batch-home-');
+  cpSync(REAL_GATES, path.join(home, 'gates'), { recursive: true });
+  const entryWith = (specSync) => [
+    { ...ENTRY, whitelist: ['app/feature.js', 'specs/foo.spec.md'], spec_sync: specSync },
+  ];
+  const flipped = (specSync) => entryWith(specSync).map((e) => ({ ...e, passes: true, commit: 'spec0000' }));
+  try {
+    // 声明的 spec 在 diff 里 → 真 spec-sync 绿（B7：executor 已收工 → passes 已翻）
+    writeFeatureList(dir, 'ss1', {
+      entries: flipped({ specs: ['specs/foo.spec.md'] }),
+      orig: entryWith({ specs: ['specs/foo.spec.md'] }),
+    });
+    const ok = runBatch(
+      ['verify', '--slug', 'ss1', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '60'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(ok.status, 0, ok.stderr);
+    const jOk = JSON.parse(ok.stdout);
+    const gOk = jOk.gates.find((g) => g.name === 'spec_sync');
+    assert.equal(gOk.exit, 0, JSON.stringify(gOk));
+    assert.equal(gOk.result, undefined, '真跑了 spec-sync，不是 n/a');
+
+    // 声明了但 diff 没改 → spec-sync 红 → fixer
+    writeFeatureList(dir, 'ss1', {
+      entries: entryWith({ specs: ['specs/other.spec.md'] }),
+      orig: entryWith({ specs: ['specs/other.spec.md'] }),
+    });
+    const bad = runBatch(
+      ['verify', '--slug', 'ss1', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '60'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(bad.status, 0, bad.stderr);
+    const jBad = JSON.parse(bad.stdout);
+    assert.equal(jBad.next, 'fixer');
+    assert.equal(jBad.reason, 'gate:spec_sync');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: test_gate fail → next:fixer + fixer 事件 reason:gate:test_gate attempts（真源 jsonl）', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run2', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run2');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\necho "test gate: forced red" >&2\nexit 1\n',
+  });
+  try {
+    const r1 = runBatch(
+      ['verify', '--slug', 'run2', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r1.status, 0, 'gate 红 = 决策 fixer，不是 exit 2 死路');
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'fixer');
+    assert.equal(j1.reason, 'gate:test_gate');
+    assert.equal(j1.attempts, 1);
+    const ev1 = readEvents(logRoot, runId);
+    const fixer1 = ev1.filter((e) => e.type === 'fixer').pop();
+    assert.equal(fixer1.reason, 'gate:test_gate');
+    assert.equal(fixer1.attempts, 1);
+    assert.equal(fixer1.feature, 'fix-answer');
+    assert.equal(fixer1.origin, 'batch');
+    assert.equal(fixer1.schema, 2);
+    const gate1 = ev1.filter((e) => e.type === 'gate').pop();
+    assert.equal(gate1.next, 'fixer');
+    assert.equal(gate1.exit, 1);
+
+    // 第二轮 fail：attempts 真源 = jsonl 已有 fixer 事件数
+    const r2 = runBatch(
+      ['verify', '--slug', 'run2', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'fixer');
+    assert.equal(j2.attempts, 2, 'attempts 从 jsonl 数，不是重置');
+    const fixer2 = readEvents(logRoot, runId).filter((e) => e.type === 'fixer').pop();
+    assert.equal(fixer2.attempts, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: diff 触 high-risk 路径规则（auth/）→ next:review + rule=path: + delta_base', () => {
+  const dir = mkTmp('socai-batch-risk-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  writeFileSync(path.join(dir, 'check.js'), 'process.exit(0);\n');
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 0 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  mkdirSync(path.join(dir, 'auth'), { recursive: true });
+  writeFileSync(path.join(dir, 'auth', 'x.ts'), 'export const x = 1;\n');
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'feat: touch auth', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+  // B7：verify 预期 executor 已收工三件套（commit + trailer + 翻 passes）——高风险在 verify 之后判
+  writeFeatureList(dir, 'run3', { orig: [ENTRY], mutate: (es) => { es[0].passes = true; es[0].commit = 'auth0000'; } });
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run3', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'review');
+    assert.equal(j.delta_base, base);
+    assert.equal(j.risk.high, true);
+    assert.ok(j.risk.rule.startsWith('path:'), `rule 须 path: 前缀，实际 ${j.risk.rule}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: wip_head（非治理 commit 的 wip(batch):）→ gate 事件 + next:fixer（非 exit 2）', () => {
+  const dir = mkTmp('socai-batch-wip-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 0 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  mkdirSync(path.join(dir, 'plans'), { recursive: true });
+  writeFileSync(path.join(dir, 'plans', 'notes.md'), '# gov\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'wip(batch): gov notes']);
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'wip(batch): real work']);
+  writeFeatureList(dir, 'run4', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run4');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run4', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:wip_head');
+    const wip = j.gates.find((g) => g.name === 'wip_head');
+    assert.equal(wip.exit, 2);
+    assert.match(wip.tail.join(' '), /real work/);
+    assert.doesNotMatch(wip.tail.join(' '), /gov notes/, 'plans/ 治理 commit 不卡 wip_head');
+    const ev = readEvents(logRoot, runId);
+    assert.ok(ev.some((e) => e.type === 'gate' && e.next === 'fixer'), '脏/WIP 必记 gate 事件，不是静默');
+    assert.ok(ev.some((e) => e.type === 'fixer' && e.reason === 'gate:wip_head'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 脏工作区（非 .socai）→ gate:tree_clean + next:fixer', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run5', { orig: [ENTRY] });
+  writeFileSync(path.join(dir, 'stray-wip.txt'), 'half done\n');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run5', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:tree_clean');
+    assert.ok(j.gates.find((g) => g.name === 'tree_clean' && g.exit === 2));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: gate 把工作区弄脏 → TREE_NOT_RESTORED 复查 fail', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run6', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\ntouch stray-after-gate.txt\necho "test gate green but leaks"\nexit 0\n',
+  });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run6', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:TREE_NOT_RESTORED');
+    assert.ok(j.gates.find((g) => g.name === 'TREE_NOT_RESTORED' && g.exit === 1));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: tamper（steps 被改）→ fail FEATURE_LIST_TAMPERED 且不 eval test_cmd', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run7', {
+    orig: [ENTRY],
+    mutate: (es) => { es[0].steps = ['偷偷改了步骤']; },
+  });
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\ntouch gate-eval-marker.txt\necho "eval happened"\nexit 0\n',
+  });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run7', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.tamper, 'tampered');
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:FEATURE_LIST_TAMPERED');
+    assert.equal(existsSync(path.join(dir, 'gate-eval-marker.txt')), false, '被篡改的 test_cmd 不许先 eval');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: JSON 在而 orig 缺 → fail missing_orig + tamper:skipped_no_orig warn', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run8', {}); // 只写 JSON，不写 orig
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run8', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.tamper, 'skipped_no_orig');
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:missing_orig');
+    assert.match(r.stderr, /skipped_no_orig/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 无 feature_list.json（B6 前降级）→ skipped_no_orig warn 但继续跑', () => {
+  const { dir, base } = mkRedGreenRepo();
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run9', '--base', base, '--feature', 'legacy-batch', '--test-cmd', 'true', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.tamper, 'skipped_no_orig');
+    assert.equal(j.feature, 'legacy-batch');
+    assert.equal(j.next, 'next');
+    assert.match(r.stderr, /skipped_no_orig/);
+    assert.ok(j.gates.find((g) => g.name === 'file_whitelist' && g.result === 'n/a'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 仓内副本无 LT_DIFF_BASE → gate_skipped:<name>（不假绿也不 fail）', () => {
+  const { dir, base } = mkRedGreenRepo({ extraIgnore: '.claude/\n' });
+  const staleGates = path.join(dir, '.claude', 'skills', 'socai-run', 'references', 'gates');
+  mkdirSync(staleGates, { recursive: true });
+  writeFileSync(path.join(staleGates, 'check-test-gate.sh'), '#!/usr/bin/env bash\necho "stale vendored gate"\n');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({}); // 空 gates/ → 无全局副本
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run10', '--base', base, '--feature', 'fix-answer', '--test-cmd', 'true', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const skipped = j.gates.find((g) => g.name === 'gate_skipped:test_gate');
+    assert.ok(skipped, JSON.stringify(j.gates));
+    assert.match(r.stderr, /gate_skipped:test_gate/);
+    assert.equal(j.next, 'next', 'skipped 不算 fail，其余信号照常');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: fake $SOCAI_HOME/gates 优先于仓内 vendored 副本', () => {
+  const { dir, base } = mkRedGreenRepo({ extraIgnore: '.claude/\n' });
+  const vendored = path.join(dir, '.claude', 'skills', 'socai-run', 'references', 'gates');
+  mkdirSync(vendored, { recursive: true });
+  writeFileSync(path.join(vendored, 'check-test-gate.sh'), '#!/usr/bin/env bash\n# LT_DIFF_BASE ok\necho "VENDORED-RAN"\nexit 0\n');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\necho "FAKE-GATE-RAN"\nexit 0\n',
+  });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run11', '--base', base, '--feature', 'fix-answer', '--test-cmd', 'true', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const tg = j.gates.find((g) => g.name === 'test_gate');
+    assert.equal(tg.exit, 0);
+    assert.match(tg.tail.join('\n'), /FAKE-GATE-RAN/);
+    assert.doesNotMatch(tg.tail.join('\n'), /VENDORED-RAN/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: is-high-risk exit 2（fake vendored）→ gate 错误 → next:fixer', () => {
+  const { dir, base } = mkRedGreenRepo({ extraIgnore: '.claude/\n' });
+  const rt = path.join(dir, '.claude', 'skills', 'socai', '_runtime');
+  mkdirSync(rt, { recursive: true });
+  writeFileSync(path.join(rt, 'is-high-risk.sh'), '#!/usr/bin/env bash\necho "fake is-high-risk: boom" >&2\nexit 2\n');
+  writeFeatureList(dir, 'run12', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run12', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:is_high_risk');
+    assert.ok(j.gates.find((g) => g.name === 'is_high_risk' && g.exit === 2));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 用法错 → exit 2 且不记事件', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run13', {
+    orig: [ENTRY],
+    mutate: (es) => { delete es[0].test_cmd; },
+  });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run13');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  const env = { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } };
+  const ok = ['verify', '--slug', 'run13', '--base', base, '--feature', 'fix-answer'];
+  try {
+    assert.equal(runBatch(['verify', '--base', base, '--feature', 'x'], env).status, 2, '缺 --slug');
+    assert.equal(runBatch(['verify', '--slug', 'run13', '--feature', 'x'], env).status, 2, '缺 --base');
+    assert.equal(runBatch(['verify', '--slug', 'run13', '--base', base], env).status, 2, '缺 --feature');
+    assert.equal(runBatch([...ok, '--wat', '1'], env).status, 2, '未知 flag');
+    assert.equal(runBatch(['verify', '--slug', 'run13', '--base', base, '--feature', 'nope'], env).status, 2, 'feature 不在列表');
+    const noCmd = runBatch(ok, env);
+    assert.equal(noCmd.status, 2, 'entry 无 test_cmd 又无 --test-cmd → NO_TEST_CMD');
+    assert.match(noCmd.stderr, /NO_TEST_CMD/);
+
+    writeFileSync(path.join(dir, '.socai', 'run13', 'feature_list.json'), 'broken');
+    assert.equal(runBatch(ok, env).status, 2, 'feature_list 坏 JSON');
+
+    assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法错不得记事件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------- verify B7 扩：e2e trailer / 翻 passes / isChoiceApp（executor 收工三件套的机械面） ----------
+
+/** B7 fixture：base → feature commit（可控 trailer）→（可选）plans/ 治理 commit（无 feature trailer）。 */
+function mkB7Repo({ withGov = false, featureTrailers = ['Test-Cmd: node check.js', 'E2E: pass node e2e.sh'] } = {}) {
+  const dir = mkTmp('socai-batch-b7-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  writeFileSync(path.join(dir, 'check.js'), 'process.exit(0);\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  // artifact 产物（executor 已 commit，否则 untracked dist/ 会卡 tree_clean）
+  mkdirSync(path.join(dir, 'dist'), { recursive: true });
+  writeFileSync(path.join(dir, 'dist', 'quiz.html'), '<div data-i="1" class="opt picked-ok">A</div>\n');
+  writeFileSync(path.join(dir, 'dist', 'panel.html'), '<div class="panel">静态面板</div>\n');
+  git(dir, ['add', '-A']);
+  const args = ['commit', '-q', '-m', 'feat: answer 42'];
+  for (const t of featureTrailers) args.push('-m', t);
+  git(dir, args);
+  if (withGov) {
+    mkdirSync(path.join(dir, 'plans'), { recursive: true });
+    writeFileSync(path.join(dir, 'plans', 'notes.md'), '# gov\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'docs: governance plans update', '-m', 'E2E: pass node e2e.sh', '-m', 'Test-Cmd: node check.js']);
+  }
+  return { dir, base };
+}
+
+const B7_ORIG = { ...ENTRY, e2e_cmd: 'node e2e.sh' }; // executor 收工前：passes:false、无 commit
+const b7Home = () => mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+/** 写「executor 已收工」的 feature_list：current 翻 passes/commit，orig 留收工前基线（I8）。 */
+function writeFlipped(dir, slug, entry = B7_ORIG, mutate = (es) => { es[0].passes = true; es[0].commit = 'b7000000'; }) {
+  writeFeatureList(dir, slug, { entries: [structuredClone(entry)], orig: [structuredClone(entry)], mutate });
+}
+
+test('verify B7: e2e_cmd + range 内有 Test-Cmd:/E2E: pass → next（编排者治理 commit 在后不假红）', () => {
+  const { dir, base } = mkB7Repo({ withGov: true });
+  writeFlipped(dir, 'b7a');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7a', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next', `trailer 在 feature commit（非 HEAD）也能扫到: ${JSON.stringify(j.gates)}`);
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING') === undefined);
+    assert.ok(j.gates.find((g) => g.name === 'TRAILER_MISSING') === undefined);
+    assert.ok(j.gates.find((g) => g.name === 'PASSES_NOT_FLIPPED') === undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: e2e_cmd 存在而 range 缺 E2E: pass → E2E_MISSING；trailer 只在治理 commit → 仍缺（排除治理 commit）', () => {
+  // feature commit 只有 Test-Cmd；E2E: pass 只出现在后面的 plans/ 治理 commit body —— 不算数
+  const { dir, base } = mkB7Repo({ withGov: true, featureTrailers: ['Test-Cmd: node check.js'] });
+  writeFlipped(dir, 'b7b');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7b', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:E2E_MISSING');
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING' && g.exit === 1), JSON.stringify(j.gates));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: 无 Test-Cmd: trailer → TRAILER_MISSING（entry 存在即查，不看 e2e_cmd 有无）', () => {
+  const { dir, base } = mkB7Repo({ featureTrailers: ['E2E: pass node e2e.sh'] });
+  writeFlipped(dir, 'b7c');
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7c', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:TRAILER_MISSING');
+    // e2e_cmd 存在且 E2E: pass 在 → 只缺 Test-Cmd 一条
+    assert.ok(j.gates.find((g) => g.name === 'E2E_MISSING') === undefined, 'E2E: pass 在 → 不缺');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: entry 传了而 passes 仍 false → PASSES_NOT_FLIPPED；test_gate 红时不遮真因', () => {
+  const { dir, base } = mkB7Repo();
+  writeFlipped(dir, 'b7d', B7_ORIG, () => {}); // current 不翻（executor 没收工就跑 verify）
+  const logRoot = mkTmp('socai-batch-log-');
+  const homeGreen = b7Home();
+  const homeRed = mkFakeHome({ 'check-test-gate.sh': '#!/usr/bin/env bash\necho "forced red" >&2\nexit 1\n' });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'b7d', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: homeGreen } },
+    );
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer');
+    assert.equal(j.reason, 'gate:PASSES_NOT_FLIPPED', 'trailer 齐、gate 绿，只差翻 passes');
+    assert.ok(j.gates.find((g) => g.name === 'PASSES_NOT_FLIPPED' && g.exit === 1));
+
+    // test_gate 红在先 → fail-fast 保持 gate:test_gate，不被 PASSES_NOT_FLIPPED 遮
+    const r2 = runBatch(
+      ['verify', '--slug', 'b7d', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: homeRed } },
+    );
+    assert.equal(JSON.parse(r2.stdout).reason, 'gate:test_gate', 'fail-fast：真因优先');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(homeGreen, { recursive: true, force: true });
+    rmSync(homeRed, { recursive: true, force: true });
+  }
+});
+
+test('verify B7: entry.artifact → isChoiceApp 观测 risk.paradigm（choice / n/a），不 fail', () => {
+  const { dir, base } = mkB7Repo();
+  const entryChoice = { ...B7_ORIG, artifact: 'dist/quiz.html' };
+  const entryPlain = { ...B7_ORIG, artifact: 'dist/panel.html' };
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = b7Home();
+  const arg = (slug) => ['verify', '--slug', slug, '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'];
+  try {
+    writeFlipped(dir, 'b7e', entryChoice);
+    const r1 = runBatch(arg('b7e'), { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'next', '范式观测只记信号不 fail');
+    assert.equal(j1.risk.paradigm, 'choice', `选择类产物 → choice: ${JSON.stringify(j1.risk)}`);
+
+    writeFlipped(dir, 'b7f', entryPlain);
+    const r2 = runBatch(arg('b7f'), { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next');
+    assert.equal(j2.risk.paradigm, 'n/a', `非选择类 UI → n/a: ${JSON.stringify(j2.risk)}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ---------- 协议锚点 ----------
+
+test('协议锚点：SKILL.md 步骤 2.2 走 socai-batch verify；orchestration.spec 有 socai-batch 协议节', () => {
+  const skill = readFileSync(SKILL_PATH, 'utf8');
+  assert.match(skill, /socai-batch\.mjs verify/, 'SKILL.md 2.2 须改为跑 socai-batch verify 读 next');
+  assert.match(skill, /socai-batch\.mjs plan-next/, 'SKILL.md 2.1 须提 plan-next');
+  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.match(spec, /socai-batch 协议/, 'orchestration.spec.md 缺 socai-batch 协议节');
+});
+
+// ---------- review-done（mechanical-loop B4a：I5 blocker-only + carry disposition + I12） ----------
+
+const BLOCKER_VERDICT = JSON.stringify({
+  verdict: 'CONCERNS',
+  blocker: [{ id: 'b1', severity: 'crash', file: 'a.ts', line: 1, title: 'boom' }],
+  concern: [],
+  nit: [],
+});
+
+function cleanup(...dirs) {
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+}
+
+function carryPathOf(dir, slug) {
+  return path.join(dir, '.socai', slug, 'carry.md');
+}
+
+test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts 真源 jsonl 含 gate 触发的）；第 4 次 → STOP fixer_exhausted', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd1', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd1');
+  const args = ['review-done', '--slug', 'rd1', '--feature', 'fix-answer', '--verdict-json', BLOCKER_VERDICT];
+  try {
+    const r1 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(r1.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'fixer');
+    assert.equal(j1.reason, 'blocker:b1');
+    assert.equal(j1.attempts, 1);
+    assert.equal(j1.carry_count, 0);
+    assert.equal(existsSync(carryPathOf(dir, 'rd1')), false, 'blocker 不进 carry（I5）');
+    const ev1 = readEvents(logRoot, runId);
+    const review1 = ev1.filter((e) => e.type === 'review').pop();
+    assert.equal(review1.schema, 2, 'review 事件 schema:2（I3）');
+    assert.equal(review1.origin, 'batch');
+    assert.equal(review1.verdict, 'CONCERNS');
+    assert.equal(review1.feature, 'fix-answer');
+    assert.equal(review1.next, 'fixer');
+    assert.equal(review1.delta, 0, 'delta=0 = 全量首审');
+    assert.ok(Array.isArray(review1.blocker) && review1.blocker[0].id === 'b1');
+    assert.ok(Array.isArray(review1.topics) && review1.topics.length <= 5);
+    const fixer1 = ev1.filter((e) => e.type === 'fixer').pop();
+    assert.equal(fixer1.reason, 'blocker:b1', 'I5：fixer 事件 reason 必须 gate:<name>|blocker:<id>');
+    assert.equal(fixer1.attempts, 1);
+    assert.equal(fixer1.feature, 'fix-answer');
+    assert.equal(fixer1.origin, 'batch');
+
+    // 第 2/3 次 attempts 从 jsonl 数；第 4 次 → STOP，不再记 fixer 事件
+    const r2 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r2.stdout).attempts, 2, 'attempts 真源 = jsonl（含 gate 触发的 fixer）');
+    const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r3.stdout).attempts, 3);
+    const r4 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r4.status, 0, r4.stderr);
+    const j4 = JSON.parse(r4.stdout);
+    assert.equal(j4.next, 'STOP');
+    assert.equal(j4.reason, 'fixer_exhausted');
+    assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, '封顶 3，第 4 次不记 fixer 事件');
+    const progress = readFileSync(path.join(dir, '.socai', 'rd1', 'progress.md'), 'utf8');
+    assert.match(progress, /review fix-answer verdict=CONCERNS blocker=1 concern=0 nit=0 next=fixer/, 'progress.md 镜像一行');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: concern disposition — accept 不进 carry / defer → [~] / fix-now → [ ] / 缺省与非法 → defer+warning；concern 永不触发 fixer', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd2', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd2');
+  const verdict = JSON.stringify({
+    verdict: 'CONCERNS',
+    blocker: [],
+    concern: [
+      { id: 'c1', severity: 'acceptance', disposition: 'accept', file: 'a.ts', line: 1, title: '接受不改' },
+      { id: 'c2', severity: 'crash', disposition: 'defer', file: 'b.ts', line: 2, title: '晚点修' },
+      { id: 'c3', severity: 'data-loss', disposition: 'fix-now', file: 'c.ts', line: 3, title: '必须修' },
+      { id: 'c4', severity: 'crash', file: 'd.ts', line: 4, title: '没写 disposition' },
+      { id: 'c5', severity: 'crash', disposition: 'whatever', file: 'e.ts', line: 5, title: '乱写 disposition' },
+    ],
+    nit: [],
+  });
+  try {
+    const r = runBatch(['review-done', '--slug', 'rd2', '--feature', 'fix-answer', '--verdict-json', verdict], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next', 'concern/nit 永不触发 fixer（I5）');
+    assert.equal(j.carry_count, 4, 'defer/fix-now/缺省/非法 各一行；accept 不进 carry');
+    const carry = readFileSync(carryPathOf(dir, 'rd2'), 'utf8');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c2 crash b\.ts:2 晚点修$/m, 'defer → `- [~]`');
+    assert.match(carry, /^- \[ \] \[fix-answer\] c3 data-loss c\.ts:3 必须修$/m, 'fix-now → `- [ ]`');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c4 crash d\.ts:4 没写 disposition$/m, '缺 disposition → defer');
+    assert.match(carry, /^- \[~\] \[fix-answer\] c5 crash e\.ts:5 乱写 disposition$/m, '非法 disposition → defer');
+    assert.doesNotMatch(carry, /c1 /, 'accept 只进事件不进 carry');
+    assert.ok(j.warnings.includes('no-disposition:c4'), `warnings=${JSON.stringify(j.warnings)}`);
+    assert.ok(j.warnings.includes('invalid-disposition:c5'));
+    const evs = readEvents(logRoot, runId);
+    assert.equal(evs.filter((e) => e.type === 'fixer').length, 0, '无 fixer 事件');
+    const review = evs.filter((e) => e.type === 'review').pop();
+    assert.equal(review.concern.length, 5, 'concern 全量进事件');
+    assert.equal(review.concern[0].disposition, 'accept');
+    assert.ok(review.topics.length > 0 && review.topics.length <= 5, 'topics ≤5');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: APPROVE → next；topics 取 verdict 顶层截 ≤5；缺 topics 从标题派生；progress 镜像', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd3', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd3');
+  try {
+    const v1 = JSON.stringify({
+      verdict: 'APPROVE', blocker: [], concern: [], nit: [],
+      topics: ['t1', 't2', 't3', 't4', 't5', 't6'],
+    });
+    const r1 = runBatch(['review-done', '--slug', 'rd3', '--feature', 'fix-answer', '--verdict-json', v1], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'next');
+    assert.equal(j1.verdict, 'APPROVE');
+    assert.deepEqual(j1.topics, ['t1', 't2', 't3', 't4', 't5'], 'topics 截 ≤5');
+    assert.equal(existsSync(carryPathOf(dir, 'rd3')), false, 'APPROVE 不建 carry.md');
+    const review1 = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.deepEqual(review1.topics, ['t1', 't2', 't3', 't4', 't5']);
+
+    // reviewer 未给 topics → 从 blocker/concern 标题机械派生
+    const v2 = JSON.stringify({
+      verdict: 'CONCERNS', blocker: [],
+      concern: [{ id: 'c1', severity: 'crash', disposition: 'accept', file: 'x.ts', line: 1, title: 'sqlite FTS5 tokenizer breaks CJK search' }],
+      nit: [],
+    });
+    const r2 = runBatch(['review-done', '--slug', 'rd3', '--feature', 'fix-answer', '--verdict-json', v2], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    const review2 = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.equal(review2.delta, 1, '同一 feature 第 2 次 review → delta=1（delta 重审）');
+    assert.ok(review2.topics.length <= 5);
+    assert.equal(review2.topics[0], 'sqlite', `topics 派生自标题: ${JSON.stringify(review2.topics)}`);
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next');
+    const progress = readFileSync(path.join(dir, '.socai', 'rd3', 'progress.md'), 'utf8');
+    assert.match(progress, /review fix-answer verdict=APPROVE .* next=next \(review-done\)/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: verdict 文件协议 — 默认 .review/<feature>.json；--verdict-file 显式；垃圾文件回落 --verdict-json', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd4', { orig: [ENTRY] });
+  startRun(logRoot, 'rd4');
+  const reviewDir = path.join(dir, '.socai', 'rd4', '.review');
+  mkdirSync(reviewDir, { recursive: true });
+  try {
+    const approve = JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [] });
+    // reviewer 按 B1 协议 Bash heredoc 落盘的围栏文件（默认路径，无需 --verdict-file）
+    writeFileSync(path.join(reviewDir, 'fix-answer.json'), `分析如下。\n\n\`\`\`socai-verdict\n${approve}\n\`\`\`\n`);
+    const r1 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer'], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(JSON.parse(r1.stdout).verdict, 'APPROVE', '默认读 .review/<feature>.json');
+
+    // 显式 --verdict-file 优先
+    const blockerFile = JSON.stringify({
+      verdict: 'CONCERNS',
+      blocker: [{ id: 'b9', severity: 'security', file: 'z.ts', line: 9, title: 'inj' }],
+      concern: [], nit: [],
+    });
+    writeFileSync(path.join(reviewDir, 'other.json'), blockerFile);
+    const r2 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer', '--verdict-file', path.join(reviewDir, 'other.json')], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(JSON.parse(r2.stdout).verdict, 'CONCERNS', '显式 --verdict-file 生效');
+
+    // 文件是垃圾 → 回落 --verdict-json（attended 兜底）
+    writeFileSync(path.join(reviewDir, 'fix-answer.json'), 'garbage, no json here');
+    const r3 = runBatch(['review-done', '--slug', 'rd4', '--feature', 'fix-answer', '--verdict-json', approve], {
+      cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(JSON.parse(r3.stdout).verdict, 'APPROVE', '垃圾文件回落 --verdict-json');
+    assert.match(r3.stderr, /回落 --verdict-json/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: 垃圾 verdict 第 1 次 → review_retry（全量，无 delta 基准）；第 2 次 → next + ⚠️ 行 + unavailable 事件，不计 infra_fails', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd5', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd5');
+  const args = ['review-done', '--slug', 'rd5', '--feature', 'fix-answer', '--verdict-json', '纯 prose，模型忘了吐围栏'];
+  try {
+    const r1 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'review_retry', '第 1 次 → 全量重试');
+    assert.equal(j1.retry, 1);
+    assert.equal(j1.reason, 'review_unavailable');
+    assert.equal(j1.carry_count, 0);
+    assert.equal(existsSync(carryPathOf(dir, 'rd5')), false, '第 1 次不写 carry');
+    assert.equal('delta_base' in j1, false, 'review_retry 全量（首审没有 delta 基准）');
+
+    const r2 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'next', '第 2 次 → 继续（不 STOP）');
+    assert.equal(j2.retry, 2);
+    assert.equal(j2.carry_count, 1);
+    assert.match(readFileSync(carryPathOf(dir, 'rd5'), 'utf8'), /^⚠️ review_unavailable fix-answer$/m, 'carry 追加 ⚠️ 行（feature id）');
+    const evs = readEvents(logRoot, runId);
+    assert.ok(evs.some((e) => e.type === 'review' && e.verdict === 'unavailable' && e.next === 'next'), 'unavailable 事件');
+    assert.equal(evs.some((e) => e.type === 'infra'), false, 'reviewer 不可用不计 infra_fails（I12）');
+    assert.equal(evs.some((e) => e.type === 'fixer'), false, 'reviewer 不可用不触发 fixer');
+
+    const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(JSON.parse(r3.stdout).carry_count, 1, '⚠️ 行去重不重复追加');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('review-done: 用法错 → exit 2 且不记事件', () => {
+  const dir = mkTmp('socai-batch-rd-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'rd6', { orig: [ENTRY] });
+  const runId = startRun(logRoot, 'rd6');
+  const env = { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } };
+  try {
+    assert.equal(runBatch(['review-done', '--feature', 'fix-answer'], env).status, 2, '缺 --slug');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6'], env).status, 2, '缺 --feature');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'nope'], env).status, 2, 'feature 不在列表');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'fix-answer', '--wat', '1'], env).status, 2, '未知 flag');
+    writeFileSync(path.join(dir, '.socai', 'rd6', 'feature_list.json'), 'broken');
+    assert.equal(runBatch(['review-done', '--slug', 'rd6', '--feature', 'fix-answer'], env).status, 2, 'feature_list 坏 JSON');
+    assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法错不得记事件');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+// ---------- finish（mechanical-loop B4b：I4 前置 + distill 三段式 + lesson 断言） ----------
+
+function addEvent(logRoot, slug, type, payload, batch) {
+  const args = ['event', '--slug', slug, '--type', type];
+  if (batch !== undefined) args.push('--batch', String(batch));
+  args.push('--json', JSON.stringify(payload));
+  execFileSync('bash', [RUN_LOG, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+  });
+}
+
+const doneEntry = (id, commit) => ({
+  id,
+  title: `feature ${id}`,
+  steps: ['s'],
+  test_cmd: 'true',
+  risk: 'low',
+  passes: true,
+  ...(commit ? { commit } : {}),
+});
+
+function mkDoneRun(slug, { entries, gates, carry = null } = {}) {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, slug, { entries });
+  const runId = startRun(logRoot, slug);
+  for (const g of gates || []) addEvent(logRoot, slug, 'gate', g, 1);
+  if (carry) {
+    mkdirSync(path.join(dir, '.socai', slug), { recursive: true });
+    writeFileSync(carryPathOf(dir, slug), carry);
+  }
+  return { dir, logRoot, runId };
+}
+
+test('finish: 全 passes + gate 全 pass（head==entry.commit）+ carry 空 → exit 0 + run_finish 必带 distill 等字段', () => {
+  const { dir, logRoot, runId } = mkDoneRun('fn1', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { schema: 2, origin: 'batch', feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { schema: 2, origin: 'batch', feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  addEvent(logRoot, 'fn1', 'plan_review', { mode: 'plan', verdict: 'APPROVE' }, 0); // 非 trivial run（features_total>1）须有 plan-review
+  try {
+    const r = runBatch(['finish', '--slug', 'fn1', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.distill, 'skipped_clean', '全绿无波折 → skipped_clean 直接收口');
+    assert.equal(j.features_total, 2);
+    assert.equal(j.features_passed, 2);
+    assert.equal(j.carry_open, 0);
+    assert.equal(j.unreviewed, 0);
+    assert.equal(j.attempts_total, 0);
+    const evs = readEvents(logRoot, runId);
+    const fin = evs.at(-1);
+    assert.equal(fin.type, 'run_finish');
+    assert.equal(fin.status, 'done');
+    assert.equal(fin.distill, 'skipped_clean');
+    assert.equal(fin.carry_open, 0);
+    assert.equal(fin.attempts_total, 0);
+    assert.equal(fin.features_total, 2);
+    assert.equal(fin.features_passed, 2);
+    assert.equal(fin.unreviewed, 0);
+    assert.ok(Array.isArray(fin.lesson_assertions) && fin.lesson_assertions.length === 3, 'run_finish 必带 lesson_assertions');
+    for (const a of fin.lesson_assertions) assert.equal(a.ok, true, `${a.id} 应绿: ${JSON.stringify(a)}`);
+    assert.equal(existsSync(path.join(logRoot, 'current', 'fn1')), false, 'run-log finish 清 current/ 指针');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: NO_GATE_EVENT（passes:true 无 gate 事件）/ HEAD_MISMATCH（head≠entry.commit）/ GATE_RED → exit 1 列出哪条', () => {
+  const a = mkDoneRun('fn2', { entries: [doneEntry('f1', 'aaaa1111')], gates: [] });
+  const b = mkDoneRun('fn3', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'ffff0000', exit: 0 }],
+  });
+  const c = mkDoneRun('fn4', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'aaaa1111', exit: 1 }],
+  });
+  try {
+    const ra = runBatch(['finish', '--slug', 'fn2', '--status', 'done'], { cwd: a.dir, env: { SOCAI_LOG_ROOT: a.logRoot } });
+    assert.equal(ra.status, 1, 'passes:true 无 gate 事件须拒');
+    assert.match(ra.stderr, /NO_GATE_EVENT:f1/);
+    const rb = runBatch(['finish', '--slug', 'fn3', '--status', 'done'], { cwd: b.dir, env: { SOCAI_LOG_ROOT: b.logRoot } });
+    assert.equal(rb.status, 1, 'head 不匹配须拒');
+    assert.match(rb.stderr, /HEAD_MISMATCH:f1/);
+    const rc = runBatch(['finish', '--slug', 'fn4', '--status', 'done'], { cwd: c.dir, env: { SOCAI_LOG_ROOT: c.logRoot } });
+    assert.equal(rc.status, 1, '最后一条 gate 红须拒');
+    assert.match(rc.stderr, /GATE_RED:f1/);
+  } finally {
+    cleanup(a.dir, a.logRoot, b.dir, b.logRoot, c.dir, c.logRoot);
+  }
+});
+
+test('finish: carry 守卫 — `- [ ]` 拒 / `- [~]` 过 / `⚠️` 行需 --accept-unreviewed（accept 后 `- [ ]` 仍拒）', () => {
+  const gates = [{ feature: 'f1', head: 'aaaa1111', exit: 0 }];
+  const entries = [doneEntry('f1', 'aaaa1111')];
+  const open = mkDoneRun('fn5', { entries, gates, carry: '- [ ] [fn5] c1 crash a.ts:1 未清\n' });
+  const deferred = mkDoneRun('fn6', { entries, gates, carry: '- [~] [fn6] c2 crash b.ts:2 合法遗留\n' });
+  const unreviewed = mkDoneRun('fn7', { entries, gates, carry: '⚠️ review_unavailable fn7\n' });
+  try {
+    const rOpen = runBatch(['finish', '--slug', 'fn5', '--status', 'done'], { cwd: open.dir, env: { SOCAI_LOG_ROOT: open.logRoot } });
+    assert.equal(rOpen.status, 1, 'carry 有 `- [ ]` 须拒');
+    assert.match(rOpen.stderr, /CARRY_OPEN/);
+    const rDefer = runBatch(['finish', '--slug', 'fn6', '--status', 'done'], { cwd: deferred.dir, env: { SOCAI_LOG_ROOT: deferred.logRoot } });
+    assert.equal(rDefer.status, 0, rDefer.stderr, '`- [~]` defer 合法');
+    const rUn1 = runBatch(['finish', '--slug', 'fn7', '--status', 'done'], { cwd: unreviewed.dir, env: { SOCAI_LOG_ROOT: unreviewed.logRoot } });
+    assert.equal(rUn1.status, 1, '⚠️ review_unavailable 须拒');
+    assert.match(rUn1.stderr, /UNREVIEWED/);
+    const rUn2 = runBatch(['finish', '--slug', 'fn7', '--status', 'done', '--accept-unreviewed'], { cwd: unreviewed.dir, env: { SOCAI_LOG_ROOT: unreviewed.logRoot } });
+    assert.equal(rUn2.status, 0, rUn2.stderr, '--accept-unreviewed 显式接受');
+    assert.equal(JSON.parse(rUn2.stdout).unreviewed, 1, 'unreviewed 诚实记账');
+    // accept 过了 ⚠️ 但 `- [ ]` 仍拒
+    writeFileSync(carryPathOf(open.dir, 'fn5'), '⚠️ review_unavailable fn5\n- [ ] [fn5] c1 crash a.ts:1 未清\n');
+    const rBoth = runBatch(['finish', '--slug', 'fn5', '--status', 'done', '--accept-unreviewed'], { cwd: open.dir, env: { SOCAI_LOG_ROOT: open.logRoot } });
+    assert.equal(rBoth.status, 1, '--accept-unreviewed 只豁免 ⚠️，不豁免 `- [ ]`');
+    assert.match(rBoth.stderr, /CARRY_OPEN/);
+  } finally {
+    cleanup(open.dir, open.logRoot, deferred.dir, deferred.logRoot, unreviewed.dir, unreviewed.logRoot);
+  }
+});
+
+test('finish: FIXER_UNRESOLVED — 最后一条 fixer 后无 gate pass → 拒；补 gate pass → 过', () => {
+  const { dir, logRoot, runId } = mkDoneRun('fn8', {
+    entries: [doneEntry('f1', 'aaaa1111')],
+    gates: [{ feature: 'f1', head: 'aaaa1111', exit: 0 }],
+  });
+  try {
+    addEvent(logRoot, 'fn8', 'fixer', { feature: 'f1', reason: 'gate:test_gate', attempts: 1 }, 1);
+    const r = runBatch(['finish', '--slug', 'fn8', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 1, 'fixer 后无 gate pass 须拒');
+    assert.match(r.stderr, /FIXER_UNRESOLVED/);
+    addEvent(logRoot, 'fn8', 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+    const r2 = runBatch(['finish', '--slug', 'fn8', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r2.status, 0, r2.stderr, 'fixer 已被 gate pass 收敛（有 fixer 事件 → 蒸馏 owed，显式 skip 跳过）');
+    assert.equal(JSON.parse(r2.stdout).attempts_total, 1);
+    assert.equal(readEvents(logRoot, runId).at(-1).type, 'run_finish');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: distill=prepare（默认）— required 四触发各一例 → 只落 prompt 不收口不记事件；蒸馏完 --distill=done 收口', () => {
+  const triggers = [
+    ['gate 红', ['gate', { feature: 'f1', head: '0000ff00', exit: 1 }]],
+    ['fixer', ['fixer', { feature: 'f1', reason: 'gate:test_gate', attempts: 1 }]],
+    ['review CONCERNS', ['review', { feature: 'f1', verdict: 'CONCERNS', blocker: [], concern: [], nit: [], topics: [] }]],
+    ['infra', ['infra', { backend: 'dsh', reason: 'RATE_LIMIT 429' }]],
+  ];
+  const made = [];
+  try {
+    for (const [label, [type, payload]] of triggers) {
+      const { dir, logRoot, runId } = mkDoneRun(`fnp-${type}`, {
+        entries: [doneEntry('f1', 'aaaa1111')],
+        gates: [{ feature: 'f1', head: 'aaaa1111', exit: 0 }],
+      });
+      made.push({ dir, logRoot });
+      // 触发事件在前、gate pass 在后 → I4 前置仍全过，distill 仍判 required
+      addEvent(logRoot, `fnp-${type}`, type, payload, 1);
+      addEvent(logRoot, `fnp-${type}`, 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+      const slug = `fnp-${type}`;
+      const r = runBatch(['finish', '--slug', slug, '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+      assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+      const j = JSON.parse(r.stdout);
+      assert.equal(j.next, 'distill', `${label}: required → next:"distill"`);
+      assert.equal(j.distill, 'required', `${label}: 机械判 required`);
+      assert.equal(existsSync(j.prompt), true, `${label}: prompt 落盘`);
+      const prompt = readFileSync(j.prompt, 'utf8');
+      assert.match(prompt, /runs\/.*\.jsonl/, 'prompt 带 run jsonl 路径');
+      assert.match(prompt, /症状/, 'prompt 含蒸馏模板四元组指引');
+      assert.match(prompt, /本任务不 ingest/, 'prompt 注明 ingest 归 finish --distill=done');
+      assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'run_finish'), false, `${label}: prepare 不收口`);
+      assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'spawn'), false, 'socai-batch 不 spawn 任何 agent（铁律）');
+      assert.equal(existsSync(path.join(logRoot, 'current', slug)), true, 'prepare-required 不清指针（编排者蒸馏后回来收口）');
+
+      // 编排者蒸馏完 → --distill=done 收口
+      const r2 = runBatch(['finish', '--slug', slug, '--status', 'done', '--distill=done', '--json', '{"distill_files":[]}'], {
+        cwd: dir, env: { SOCAI_LOG_ROOT: logRoot },
+      });
+      assert.equal(r2.status, 0, r2.stderr);
+      const j2 = JSON.parse(r2.stdout);
+      assert.equal(j2.next, 'finish');
+      assert.equal(j2.distill, 'ingested:0', '空清单无 lessons → ingested:0');
+      assert.equal(readEvents(logRoot, runId).at(-1).type, 'run_finish');
+      assert.equal(existsSync(path.join(logRoot, 'current', slug)), false);
+    }
+  } finally {
+    for (const m of made) cleanup(m.dir, m.logRoot);
+  }
+});
+
+test('finish: --distill=done — bug-memory.sh ingest 计数 ingested:N / 失败降级 ingest_failed 不阻塞收口', () => {
+  const mk = (scriptBody) => {
+    const dir = mkTmp('socai-batch-fin-');
+    const rt = path.join(dir, '.claude', 'skills', 'socai', '_runtime');
+    mkdirSync(rt, { recursive: true });
+    writeFileSync(path.join(rt, 'bug-memory.sh'), scriptBody);
+    chmodSync(path.join(rt, 'bug-memory.sh'), 0o755);
+    const logRoot = mkTmp('socai-batch-log-');
+    writeFeatureList(dir, 'fnd', { entries: [doneEntry('f1', 'aaaa1111')] });
+    startRun(logRoot, 'fnd');
+    addEvent(logRoot, 'fnd', 'gate', { feature: 'f1', head: 'aaaa1111', exit: 0 }, 1);
+    mkdirSync(path.join(logRoot, 'lessons'), { recursive: true });
+    writeFileSync(path.join(logRoot, 'lessons', 'a.md'), '---\nparadigm_class: socai-orchestration\n---\n症状：x\n');
+    writeFileSync(path.join(logRoot, 'lessons', 'b.md'), '---\nparadigm_class: socai-orchestration\n---\n症状：y\n');
+    return { dir, logRoot };
+  };
+  const okCase = mk('#!/usr/bin/env bash\ncase "$2" in *a.md) echo "inserted=true";; *) echo "inserted=false";; esac\nexit 0\n');
+  const failCase = mk('#!/usr/bin/env bash\necho "ingest failed" >&2\nexit 1\n');
+  try {
+    const r = runBatch(['finish', '--slug', 'fnd', '--status', 'done', '--distill=done', '--json', '{"distill_files":["a.md","b.md"]}'], {
+      cwd: okCase.dir, env: { SOCAI_LOG_ROOT: okCase.logRoot },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.distill, 'ingested:2', 'ingest exit 0 → 计数 2');
+    const fin = readEvents(okCase.logRoot, j.run_id).at(-1);
+    assert.equal(fin.distill, 'ingested:2');
+    assert.deepEqual(fin.distill_detail, { files: 2, inserted: 1, failed: 0 }, 'inserted=true 1 条 + inserted=false（去重）1 条');
+
+    const rf = runBatch(['finish', '--slug', 'fnd', '--status', 'done', '--distill=done', '--json', '{"distill_files":["a.md"]}'], {
+      cwd: failCase.dir, env: { SOCAI_LOG_ROOT: failCase.logRoot },
+    });
+    assert.equal(rf.status, 0, rf.stderr, 'ingest 失败降级不阻塞收口');
+    assert.equal(JSON.parse(rf.stdout).distill, 'ingest_failed');
+    assert.equal(readEvents(failCase.logRoot, JSON.parse(rf.stdout).run_id).at(-1).distill, 'ingest_failed');
+  } finally {
+    cleanup(okCase.dir, okCase.logRoot, failCase.dir, failCase.logRoot);
+  }
+});
+
+test('finish: lesson 断言红 — stale 指针 >48h 无 finish / 同后端 60s 内连续两条 RATE_LIMIT / 非 trivial 无 plan-review', () => {
+  const { dir, logRoot } = mkDoneRun('fnl', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  try {
+    // 伪造 >48h 无 finish 的烂尾 run（current 指针 + jsonl，ts 动态回拨 72h）
+    const staleId = '20240101T000000Z-stale-fixture';
+    const staleTs = new Date(Date.now() - 72 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    writeFileSync(path.join(logRoot, 'runs', `${staleId}.jsonl`), `${JSON.stringify({ ts: staleTs, run_id: staleId, slug: 'stale', type: 'run_start' })}\n`);
+    writeFileSync(path.join(logRoot, 'current', 'stale'), `${staleId}\n`);
+    // 同后端 60s 内连续两条 RATE_LIMIT（infra 事件；显式 ts 注入，不依赖 Wall-clock 测速）
+    const rlBase = Date.now() - 5 * 60 * 1000;
+    const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+    addEvent(logRoot, 'fnl', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429', ts: iso(rlBase) }, 1);
+    addEvent(logRoot, 'fnl', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429', ts: iso(rlBase + 30_000) }, 1);
+    const r = runBatch(['finish', '--slug', 'fnl', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr, '断言违规不阻塞收口');
+    const fin = readEvents(logRoot, JSON.parse(r.stdout).run_id).at(-1);
+    const byId = Object.fromEntries(fin.lesson_assertions.map((a) => [a.id, a]));
+    assert.equal(byId['socai-run-finish-completeness'].ok, false, 'stale 指针须红');
+    assert.ok(byId['socai-run-finish-completeness'].violations.includes(staleId));
+    assert.equal(byId['socai-dsh-rate-limit-fallback'].ok, false, '60s 内连续两条 RATE_LIMIT 须红');
+    assert.equal(byId['socai-plan-review-default'].ok, false, 'features_total>1 无 plan-review 须红');
+    for (const v of (r.stderr.match(/⚠️ lesson 断言违规.*/g) || [])) assert.match(v, /lesson 断言违规/);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: lesson 断言绿 — 无 stale 指针 / 单条 RATE_LIMIT / 非 trivial 有 plan-review 事件', () => {
+  const { dir, logRoot } = mkDoneRun('fng', {
+    entries: [doneEntry('f1', 'aaaa1111'), doneEntry('f2', 'bbbb2222')],
+    gates: [
+      { feature: 'f1', head: 'aaaa1111', exit: 0 },
+      { feature: 'f2', head: 'bbbb2222', exit: 0 },
+    ],
+  });
+  try {
+    addEvent(logRoot, 'fng', 'plan_review', { mode: 'plan', verdict: 'APPROVE' }, 0);
+    addEvent(logRoot, 'fng', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429' }, 1);
+    const r = runBatch(['finish', '--slug', 'fng', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const fin = readEvents(logRoot, JSON.parse(r.stdout).run_id).at(-1);
+    for (const a of fin.lesson_assertions) {
+      assert.equal(a.ok, true, `${a.id} 应绿: ${JSON.stringify(a)}`);
+    }
+    assert.equal(fin.distill, 'skipped', '--distill=skip 显式跳过');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('finish: blocked/aborted — 无前置但 --reason 必填；blocked 收口清指针', () => {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'fnb', { entries: [{ ...ENTRY }] }); // passes:false —— blocked 不查前置
+  const runId = startRun(logRoot, 'fnb');
+  const dir2 = mkTmp('socai-batch-fin-');
+  const logRoot2 = mkTmp('socai-batch-log-');
+  writeFeatureList(dir2, 'fna', { entries: [{ ...ENTRY }] });
+  const runId2 = startRun(logRoot2, 'fna');
+  try {
+    const noReason = runBatch(['finish', '--slug', 'fnb', '--status', 'blocked'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(noReason.status, 2, 'blocked 缺 --reason 是用法错');
+    const r = runBatch(['finish', '--slug', 'fnb', '--status', 'blocked', '--reason', 'unreviewed:1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'finish');
+    assert.equal(j.status, 'blocked');
+    assert.equal(j.reason, 'unreviewed:1');
+    const fin = readEvents(logRoot, runId).at(-1);
+    assert.equal(fin.type, 'run_finish');
+    assert.equal(fin.status, 'blocked');
+    assert.equal(fin.distill, 'skipped_clean', '无波折的 blocked 也带 distill 字段');
+    assert.equal(existsSync(path.join(logRoot, 'current', 'fnb')), false);
+    const r2 = runBatch(['finish', '--slug', 'fna', '--status', 'aborted', '--reason', 'superseded'], { cwd: dir2, env: { SOCAI_LOG_ROOT: logRoot2 } });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(readEvents(logRoot2, runId2).at(-1).status, 'aborted');
+  } finally {
+    cleanup(dir, logRoot, dir2, logRoot2);
+  }
+});
+
+test('finish: 用法/状态错 — 无 current 指针 → exit 1；--json 坏 JSON / --distill 非法值 / 缺 --slug / --status 非法 → exit 2', () => {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  writeFeatureList(dir, 'fnu', { entries: [doneEntry('f1', 'aaaa1111')] });
+  const runId = startRun(logRoot, 'fnu');
+  const env = { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } };
+  try {
+    assert.equal(runBatch(['finish', '--slug', 'no-such-run'], env).status, 1, '无 current 指针 → exit 1');
+    assert.match(runBatch(['finish', '--slug', 'no-such-run'], env).stderr, /current\/no-such-run/);
+    assert.equal(runBatch(['finish'], env).status, 2, '缺 --slug');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--status', 'wat'], env).status, 2, '非法 status');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--distill=nope'], env).status, 2, '非法 distill 值');
+    assert.equal(runBatch(['finish', '--slug', 'fnu', '--json', 'not json'], env).status, 2, '坏 --json');
+    assert.deepEqual(readEvents(logRoot, runId).map((e) => e.type), ['run_start'], '用法/状态错不记事件');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+// ---------- report（B8）：9 指标从 jsonl 出表，schema:1→2 映射，对照 eval 基线 ----------
+
+const REPORT_FIXTURES = path.join(here, 'report');
+
+/** report fixture 日志根：test-fixtures/report/*.jsonl（真实 3 条 run 脱敏复制，文件名 = run_id）拷进 tmp/runs。 */
+function mkReportRoot(prefix) {
+  const root = mkTmp(prefix);
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  for (const f of readdirSync(REPORT_FIXTURES)) {
+    if (f.endsWith('.jsonl')) cpSync(path.join(REPORT_FIXTURES, f), path.join(root, 'runs', f));
+  }
+  return root;
+}
+
+function runReport(args, logRoot, cwd) {
+  return runBatch(['report', ...args], { cwd, env: { SOCAI_LOG_ROOT: logRoot } });
+}
+
+/** 目录快照（相对路径 + 字节内容哈希），验「只写 REPORT.md、jsonl 只读」。 */
+function snapHash(d) {
+  const out = [];
+  const walk = (p, rel) => {
+    for (const f of readdirSync(p, { withFileTypes: true })) {
+      const rr = rel ? `${rel}/${f.name}` : f.name;
+      if (f.isDirectory()) walk(path.join(p, f.name), rr);
+      else out.push(`${rr}:${createHash('sha256').update(readFileSync(path.join(p, f.name))).digest('hex').slice(0, 12)}`);
+    }
+  };
+  walk(d, '');
+  return out.sort().join('|');
+}
+
+test('report: run 1 fixture 基线数字 — total 300±2 / exec 131±3 / review 122±5 / fixer 41±2（与 00-master 手算一致）；--json 单行可 parse', () => {
+  const root = mkReportRoot('socai-report-');
+  try {
+    const r = runReport(['--run', '20261119T031536Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.count, 1);
+    const m = j.runs[0];
+    assert.equal(m.run_id, '20261119T031536Z-pg-service-migration');
+    assert.equal(m.schema, '1→2', 'schema:1 旧事件 → 标 1→2 映射');
+    assert.ok(Math.abs(m.total_min - 300) <= 2, `total_min=${m.total_min} 应 300±2`);
+    assert.ok(Math.abs(m.exec_min - 131) <= 3, `exec_min=${m.exec_min} 应 131±3`);
+    assert.ok(Math.abs(m.review_min - 122) <= 5, `review_min=${m.review_min} 应 122±5（含 infra final_diff_review 的 47.7min）`);
+    assert.ok(Math.abs(m.fixer_min - 41) <= 2, `fixer_min=${m.fixer_min} 应 41±2`);
+    assert.equal(m.fixer_rounds, 5);
+    assert.equal(m.review_rounds, 9, 'review started 不计轮');
+    assert.equal(m.review_unavailable, 0);
+    assert.equal(m.gap_min, 0, '无 >2h 中断');
+    assert.equal(m.unfinished, false, 'blocked 是机械循环自身停点，不算 unfinished');
+    assert.equal(m.human_stops, 1, 'blocked = 1');
+    assert.match(m.stop_reason, /empty output twice/);
+    assert.equal(m.final_gate_green, true);
+    assert.equal(m.distill, 'failed:no_life_kb', 'ingest_failed:no_life_kb → failed:<r>');
+    assert.equal(m.recall, 'degraded,0');
+    assert.equal(m.review_trigger_rate, '0/10', 'schema:1 gate 无 review_required → 0/全部');
+    assert.ok(Array.isArray(m.weak_topics) && m.weak_topics.length > 0, 'concerns_topics 归一进 weak_topics');
+    assert.equal(m.exec_fallback, false);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: schema:1 旧字段映射 — scripts_check→gate 红/绿、fixer round→轮数、无 spawn 回退 batch_start→首条 gate、无 run_finish → unfinished', () => {
+  const root = mkTmp('socai-report-map-');
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  // 纯 schema:1 形状：scripts_check gate、fixer round、concerns_topics、无 spawn、无 run_finish
+  const lines = [
+    { ts: '2026-01-01T00:00:00Z', run_id: '20260101T000000Z-legacy', slug: 'legacy', type: 'run_start', schema: 1, target_repo: '/some/repo-x' },
+    { ts: '2026-01-01T00:01:00Z', run_id: '20260101T000000Z-legacy', type: 'batch_start', batch: '1' },
+    { ts: '2026-01-01T00:30:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'fail', batch: '1' },
+    { ts: '2026-01-01T00:31:00Z', run_id: '20260101T000000Z-legacy', type: 'fixer', round: 2, reason: 'gate:scripts_check', batch: '1' },
+    { ts: '2026-01-01T01:00:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'pass', batch: '1' },
+    { ts: '2026-01-01T01:01:00Z', run_id: '20260101T000000Z-legacy', type: 'review', verdict: 'CONCERNS', concerns_topics: ['a', 'b'], batch: '1' },
+  ];
+  writeFileSync(path.join(root, 'runs', '20260101T000000Z-legacy.jsonl'), lines.map((l) => JSON.stringify(l)).join('\n'));
+  try {
+    const r = runReport(['--run', '20260101T000000Z-legacy', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.final_gate_green, true, '红 gate 后同批有 pass → 清（scripts_check 归一为 result 后参与判定）');
+    assert.equal(m.fixer_rounds, 1, 'fixer round:2 → 事件数计轮');
+    assert.equal(m.fixer_min, 29, 'fixer → 下一条 gate: 00:31→01:00 = 29min');
+    assert.equal(m.review_rounds, 1);
+    assert.deepEqual(m.weak_topics, ['a', 'b'], 'concerns_topics→topics');
+    assert.equal(m.unfinished, true, '无 run_finish → unfinished');
+    assert.equal(m.human_stops, 1, '无 run_finish 记 1 次人工停');
+    assert.equal(m.stop_reason, 'missing run_finish');
+    assert.equal(m.exec_fallback, true, '无 spawn 事件 → 回退');
+    assert.ok(Math.abs(m.exec_min - 29) <= 0.01, `回退 batch_start→首条 gate: 00:01→00:30 = 29min，实际 ${m.exec_min}`);
+    assert.equal(m.distill, 'missing');
+    assert.equal(m.recall, 'missing');
+
+    // 红 gate 未清 → final_gate_green false
+    const lines2 = [
+      lines[0],
+      { ts: '2026-01-01T00:01:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'pass', batch: '1' },
+      { ts: '2026-01-01T00:02:00Z', run_id: '20260101T000000Z-legacy', type: 'gate', scripts_check: 'fail', batch: '1' },
+    ];
+    writeFileSync(path.join(root, 'runs', '20260101T000000Z-legacy.jsonl'), lines2.map((l) => JSON.stringify(l)).join('\n'));
+    const r2 = runReport(['--run', '20260101T000000Z-legacy', '--json'], root);
+    assert.equal(JSON.parse(r2.stdout).runs[0].final_gate_green, false, '红 gate 其后同批无 pass → 不绿');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: run 2 fixture — unfinished:true + gap_min 拆 >2h 中断 + exec_fallback + stop_reason 429', () => {
+  const root = mkReportRoot('socai-report-r2-');
+  try {
+    const r = runReport(['--run', '20261127T005818Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.unfinished, true, 'aborted → unfinished');
+    assert.equal(m.human_stops, 1);
+    assert.match(m.stop_reason, /429 quota kill/);
+    assert.ok(m.gap_min > 4000, `gap_min=${m.gap_min}（三天中断不计工时）`);
+    assert.ok(m.total_min < 300, `total_min=${m.total_min} 拆 gap 后 ≈252`);
+    assert.ok(Math.abs(m.total_min - 252) <= 2, `total_min=${m.total_min} 应 ≈252`);
+    assert.equal(m.exec_fallback, true, 'schema:1 run 2 零 spawn → 回退 batch_start→首条 gate');
+    assert.ok(Math.abs(m.exec_min - 5) <= 1, `exec_min=${m.exec_min}（回退只覆盖 batch 1，口径降级）`);
+    assert.equal(m.review_trigger_rate, '0/4');
+    assert.equal(m.distill, 'missing', 'run_finish 无 distill 字段 → missing');
+    assert.equal(m.recall, 'degraded,2');
+    assert.equal(m.final_gate_green, true, 'batch 1 gate skipped 中性不红（I4 口径：无未清红 gate）');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: run 3 fixture 键形状不崩 — run-3 多键 gate / role:reviewer|executor spawn / 双 run_finish；role 映射 reviewer spawn 归 review 不进 exec', () => {
+  const root = mkReportRoot('socai-report-r3-');
+  try {
+    const r = runReport(['--run', '20261130T035343Z', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const m = JSON.parse(r.stdout).runs[0];
+    assert.equal(m.events, 36);
+    assert.equal(m.final_gate_green, true, 'test_gate/hack_count/commit_msg 各自 pass 的 run-3 gate → 绿（spec_sync 自由文本不红）');
+    assert.equal(m.review_rounds, 7);
+    assert.equal(m.fixer_rounds, 6);
+    assert.ok(Math.abs(m.fixer_min - 74.1) <= 0.2, `fixer_min=${m.fixer_min}（末条 fixer 无后续 gate 不计）`);
+    assert.ok(Math.abs(m.exec_min - 107.1) <= 3, `exec_min=${m.exec_min} 只含 role:executor 的 spawn（05:48→06:56 + 07:39→08:18）`);
+    assert.ok(m.review_min > 130, `review_min=${m.review_min} 含 reviewer spawn 窗口与 71min 离群（04:36→05:48）`);
+    assert.equal(m.unfinished, true, 'aborted → unfinished');
+    assert.equal(m.distill, 'ingested:2');
+    assert.equal(m.recall, 'degraded,0');
+    assert.equal(m.review_trigger_rate, '0/7');
+    assert.match(m.stop_reason, /user stop directive/);
+    assert.ok(Math.abs(m.total_min - 328.5) <= 2, `total_min=${m.total_min}（到最后一条 run_finish）`);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: --all/--last N/默认全选、--run 前缀唯一命中、互斥与坏参数 → exit 2', () => {
+  const root = mkReportRoot('socai-report-sel-');
+  try {
+    const all = runReport(['--json'], root); // 默认 = --all
+    assert.equal(all.status, 0, all.stderr);
+    assert.equal(JSON.parse(all.stdout).count, 3);
+    const explicit = runReport(['--all', '--json'], root);
+    assert.equal(JSON.parse(explicit.stdout).count, 3);
+    const last1 = runReport(['--last', '1', '--json'], root);
+    assert.equal(JSON.parse(last1.stdout).runs[0].run_id, '20261130T035343Z-site-fde-a2e_cy_1127', '文件名序取最后 1 条');
+    const last2 = runReport(['--last', '2', '--json'], root);
+    assert.equal(JSON.parse(last2.stdout).count, 2);
+    assert.equal(runReport(['--run', '20261127T005818Z-site-fde-a2e_cy_1127', '--json'], root).status, 0, '全 run_id 精确命中');
+    assert.equal(runReport(['--run', 'no-such'], root).status, 2, '无命中 → 用法错');
+    assert.equal(runReport(['--run', '2026', '--json'], root).status, 2, '前缀歧义（3 条命中）→ 用法错');
+    assert.equal(runReport(['--run', 'x', '--all'], root).status, 2, '--run 与 --all 互斥');
+    assert.equal(runReport(['--all', '--last', '1'], root).status, 2, '--all 与 --last 互斥');
+    assert.equal(runReport(['--last', '0'], root).status, 2, '--last 须正整数');
+    assert.equal(runReport(['--last', 'abc'], root).status, 2, '--last 非数字');
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: 只读 jsonl + REPORT.md 生成且覆盖写；空 runs/ 不崩', () => {
+  const root = mkReportRoot('socai-report-io-');
+  try {
+    const before = snapHash(root);
+    const r1 = runReport(['--all'], root);
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.match(r1.stderr, /REPORT\.md/, 'stderr 提示 REPORT.md 落点');
+    const reportPath = path.join(root, 'REPORT.md');
+    assert.equal(existsSync(reportPath), true, 'REPORT.md 生成');
+    const md1 = readFileSync(reportPath, 'utf8');
+    for (const runId of ['20261119T031536Z-pg-service-migration', '20261127T005818Z-site-fde-a2e_cy_1127', '20261130T035343Z-site-fde-a2e_cy_1127']) {
+      assert.ok(md1.includes(runId), `REPORT.md 含 ${runId}`);
+    }
+    assert.match(md1, /## 口径/, 'REPORT.md 带口径说明');
+    assert.match(md1, /## 停止原因/, 'REPORT.md 带停止原因');
+    assert.equal(r1.stdout, '', '无 --json → stdout 空（表在 stderr）');
+    const after1 = snapHash(root);
+    const pathOf = (x) => x.slice(0, x.lastIndexOf(':'));
+    const added = after1.split('|').map(pathOf).filter((p) => !before.split('|').map(pathOf).includes(p));
+    assert.deepEqual(added, ['REPORT.md'], `只新增 REPORT.md，实际: ${added.join(', ')}`);
+    const kept = before.split('|').filter((x) => after1.split('|').includes(x));
+    assert.equal(kept.length, before.split('|').length, 'jsonl 字节不变（只读）');
+
+    const r2 = runReport(['--last', '1'], root); // 覆盖写：第二次只剩 1 条 run
+    assert.equal(r2.status, 0, r2.stderr);
+    const md2 = readFileSync(reportPath, 'utf8');
+    assert.ok(!md2.includes('20261119T031536Z-pg-service-migration'), 'REPORT.md 覆盖写（不残留上次 run）');
+    assert.ok(md2.includes('20261130T035343Z-site-fde-a2e_cy_1127'));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report: 空 runs/ → exit 0 提示无事可报；坏行跳过不崩', () => {
+  const empty = mkTmp('socai-report-empty-');
+  const bad = mkTmp('socai-report-bad-');
+  mkdirSync(path.join(bad, 'runs'), { recursive: true });
+  writeFileSync(path.join(bad, 'runs', '20260101T000000Z-bad.jsonl'), 'not-json\n{"ts":"2026-01-01T00:00:00Z","run_id":"20260101T000000Z-bad","type":"run_start","schema":1}\n{"broken\n');
+  try {
+    const e = runReport(['--json'], empty);
+    assert.equal(e.status, 0, e.stderr);
+    assert.match(e.stderr, /无事可报|run 数|0\/0 run|0 run/);
+    const b = runReport(['--run', '20260101T000000Z-bad', '--json'], bad);
+    assert.equal(b.status, 0, b.stderr);
+    const m = JSON.parse(b.stdout).runs[0];
+    assert.equal(m.events, 1, '坏行剔除，只算可解析事件');
+  } finally {
+    cleanup(empty, bad);
+  }
+});
