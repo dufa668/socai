@@ -129,6 +129,40 @@ function logPlanReviewEvent({ slug, report, rt, r, cwd, env, err }) {
   }
 }
 
+/**
+ * usage 事件机械写入（exec-observability：exec / diff-review 每次调用完成后落 token/cost）。
+ * runAgent 已解析 usage/costUsd（socai-backends），此前在 exec/review 路径被丢弃 → 报表看不到花费。
+ * 与 logPlanReviewEvent 同协议：有 slug 且 $SOCAI_LOG_ROOT/current/<slug> 有活跃 run 才写；否则静默跳过。
+ * usage 为空（kimi 等不暴露）也落事件，标 usage_missing=true；写失败只 stderr warn，不改退出码。
+ */
+function logUsageEvent({ slug, cmd, context, rt, r, cwd, env, err }) {
+  if (!slug) return;
+  let runId = null;
+  try { runId = readFileSync(path.join(logRoot(env), 'current', slug), 'utf8').trim(); } catch { return; }
+  if (!runId) return;
+  const runLog = path.join(SCRIPT_DIR, '.claude', 'skills', 'socai', '_runtime', 'run-log.sh');
+  if (!existsSync(runLog)) {
+    err.write('⚠️ run-log.sh 不可用，usage 事件未记\n');
+    return;
+  }
+  const tokens = Number.isFinite(Number(r.usage)) && r.usage != null && r.usage !== '' ? Number(r.usage) : null;
+  const cost = Number.isFinite(Number(r.costUsd)) && r.costUsd != null && r.costUsd !== '' ? Number(r.costUsd) : null;
+  const payload = JSON.stringify({
+    origin: 'call',
+    cmd,
+    backend: String(r.backendId || rt.backend || ''),
+    model: rt.model || null,
+    tokens,
+    costUsd: cost,
+    context: context || cmd,
+    ...(tokens == null ? { usage_missing: true } : {}),
+  });
+  const w = spawnSync('bash', [runLog, 'event', '--slug', slug, '--type', 'usage', '--json', payload], { cwd, encoding: 'utf8', env });
+  if (w.status !== 0) {
+    err.write(`⚠️ usage 事件写入失败: ${(w.stderr || '').trim() || `exit ${w.status}`}\n`);
+  }
+}
+
 /** 读 JSON 文件，失败返回 null（socai.mjs 的 loadJsonSafe 在 socai-backends 未 export，本地实现）。 */
 function loadJsonSafe(p) {
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
@@ -321,12 +355,16 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   });
   const slugFlagIdx = rest.lastIndexOf('--slug'); // 多个 --slug 时最后一个的值才算 slug
   const slugEq = [...rest].reverse().find((f) => f.startsWith('--slug='));
+  // 守卫 slugFlagIdx >= 0：`rest[-1 + 1]` = `rest[0]`，少了守卫就会把第一个位置参数（prompt / master 文件）
+  // 误当 slug（exec 不带 --slug 时 slug 变成 prompt 文件名，usage 事件因此静默丢失）。
   let slug = (slugFlagIdx >= 0 ? rest[slugFlagIdx + 1] : null)
     || (slugEq ? slugEq.slice('--slug='.length) : null)
     || env.SOCAI_RUN_SLUG || null;
   const opts = rest.filter((f, i) => !f.startsWith('--') && !slugValueIdx.has(i));
   if (slug && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/.test(slug)) {
-    err.write(`⚠️ --slug 格式非法（${slug}），plan_review 事件跳过\n`);
+    // 提示按 cmd 说准：exec / diff-review 不带 --slug 时本就该走 env / 跳过，不是「格式非法」。
+    const what = cmd === 'plan-review' ? 'plan_review' : 'usage';
+    err.write(`⚠️ --slug 格式非法（${slug}），${what} 事件跳过\n`);
     slug = null;
   }
   const timeoutArg = rest.find((f) => f.startsWith('--timeout'));
@@ -381,6 +419,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
         return 1;
       }
       out.write(summary + '\n');
+      logUsageEvent({ slug, cmd: 'exec', context: promptFile, rt, r, cwd, env, err });
       if (r.degraded) err.write(`[socai-call] 降级 ${r.degraded}\n`);
       return 0;
     } catch (e) {
@@ -392,6 +431,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   // 按命令拼 prompt + 选覆盖维度（plan-review / diff-review 共享）
   let prompt;
   let dims;
+  let diffRange = null; // diff-review 的 usage 事件 context（base..head）
   if (cmd === 'plan-review') {
     if (opts.length < 1) {
       err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...]\n');
@@ -424,6 +464,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     }
     prompt = buildDiffReviewPrompt(diffText, base, head, { jsonFormat });
     dims = DIFF_REVIEW_DIMS;
+    diffRange = `${base}..${head}`;
   }
 
   const rt = loadRouting('reviewer', { env, cwd });
@@ -453,6 +494,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     const theaterHeader = (theaterRisk && reportHasConcerns(report)) ? 'THEATER_RISK=1\n' : '';
     out.write(theaterHeader + report + coverageWarn(report, { dims, threshold }) + '\n');
     if (cmd === 'plan-review') logPlanReviewEvent({ slug, report, rt, r, cwd, env, err });
+    else logUsageEvent({ slug, cmd, context: diffRange, rt, r, cwd, env, err });
     if (r.degraded) err.write(`[socai-call] 降级 ${r.degraded}\n`);
     return 0;
   } catch (e) {

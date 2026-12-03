@@ -56,7 +56,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 
 跑 10 批，编排者上下文还是扁平的——每批只吸收 socai-executor 的 ~6 行摘要 + gate 的命令输出，不背源码、不背测试全文。
 
-跑完收口后 `node socai-batch.mjs report --last 1` 从执行日志实算 9 指标出表（总时长 / review / fixer / 人工介入，jsonl 只读，`--json` 出单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏。
+跑完收口后 `node socai-batch.mjs report --last 1` 从执行日志实算 9 指标出表（总时长 / review / fixer / 人工介入，jsonl 只读，`--json` 出单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏。`--slug <slug>` 可直接选某个 run（current 指针优先）；REPORT.md 另有「执行段」节给出每 feature 的耗时（`time_source: events` 精算 / `approx` 由 jsonl 事件窗 + git commit 时间近似）、fixer attempts、gate 轮次、review verdict 与 usage 合计（tokens 缺失标 `usage_missing` / `N 事件无 tokens`；cost 缺失标 `$?（N 事件无 cost）`——非 claude 后端 costUsd 恒 null，未知花费不伪装成 $0）。
 
 **Executor 模式（三选一）**：
 - **原生**：未配 `roles.executor` → 宿主会话模型 spawn `socai-executor`。

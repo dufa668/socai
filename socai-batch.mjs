@@ -60,8 +60,9 @@
  *     进 run_finish 的 lesson_assertions（违规必须出现、不阻塞）。最终调 run-log.sh finish --json
  *     必带 {reason, distill, carry_open, attempts_total, features_total, features_passed, unreviewed}。
  *
- *   node socai-batch.mjs report [--run <id> | --all | --last N] [--json]
+ *   node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]
  *     eval 度量（B8）：读 $SOCAI_LOG_ROOT/runs/*.jsonl 算 9 指标出表，对照 docs/socai-eval-baseline.md。
+ *     --slug 经 current/<slug> 指针或事件 slug/run_id 后缀匹配唯一 run（与 --run/--all/--last 互斥）。
  *     **jsonl 只读**；schema:1 旧事件内存归一后参与计算（scripts_check→result、fixer attempt/round→attempts、
  *     缺 feature 用 batch:N、concerns_topics→topics、run-3 多键 gate test_gate/hack_count/commit_msg 各自 pass、
  *     spawn 用 role:reviewer|executor）——输出 `schema:"1→2"`。指标：total_min（run_start→run_finish，
@@ -72,8 +73,17 @@
  *     blocked|aborted=1、done=0、无 run_finish=1，附 stop_reason）、final_gate_green（组=feature 缺省 batch，
  *     组内红 gate 其后同组无 pass → false，I4 口径泛化）、distill（run_finish.distill 归一）、recall（status,hits）、
  *     review_trigger_rate（review_required:true 的 gate / 全部 gate）。输出：人读表 → stderr（恒）；
- *     --json → stdout 单行 {runs:[…], count}；同时覆盖写 $SOCAI_LOG_ROOT/REPORT.md。默认 --all；
+ *     --json → stdout 单行 {runs:[…], count}（runs[].exec 执行段）；同时覆盖写 $SOCAI_LOG_ROOT/REPORT.md。默认 --all；
  *     --run 匹配 run_id 全等或唯一前缀。
+ *
+ *     执行段（exec-report，纯追加，价值段语义不变）：runs[].exec = { run_id, slug, time_source, features[], totals }。
+ *     每 feature：exec_min 耗时、time_source（jsonl 有 feature_start/feature_done → 'events' 精算；
+ *     否则 'approx'——jsonl 事件窗（前一 feature 末事件/最近 executor spawn → 本 feature 末事件）+ target_repo
+ *     git commit 时间（窗内计 commits、距顺延前原窗末 ≤2h 的 commit 顺延窗口末且不链式外推，>2h 不桥接））、attempts（fixer attempts
+ *     累计值取最大，schema:1 用 round 归一）、gate_rounds/gate_green（与价值段同口径）、fixer_rounds、
+ *     review_verdicts（按 feature 归组的 verdict 列表）、usage（feature 归属的 usage 事件合计；缺失/不可归属 →
+ *     {usage_missing:true}，不报错）。totals = features/exec_min/gate_rounds/fixer_rounds/usage 跨 feature 合计；
+ *     run 级零 usage 事件 → totals.usage.usage_missing。REPORT.md 增「## 执行段（per feature）」节。
  *
  * 退出码：0 = 跑完（决策在 stdout JSON），2 = 用法错（不记事件），1 = 内部错误 / 前置拒绝。
  */
@@ -96,7 +106,7 @@ const USAGE = [
   '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
   '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
   '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
-  '      node socai-batch.mjs report [--run <id> | --all | --last N] [--json]',
+  '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
 ].join('\n');
 
 const TAIL_MAX = 20;
@@ -1759,7 +1769,7 @@ function groupGateGreen(group) {
 }
 
 /** 单条 run 的 9 指标（rawEvents 为该 run jsonl 的原始事件数组，坏行已在读入时剔除）。 */
-export function computeRunMetrics(rawEvents) {
+export function computeRunMetrics(rawEvents, { env } = {}) {
   const events = normalizeReportEvents(rawEvents);
   events.forEach((e, i) => { e.__i = i; });
   const ts = (e) => Date.parse(e.ts);
@@ -1974,6 +1984,161 @@ export function computeRunMetrics(rawEvents) {
     fixer_recovery_rate: fixerFeatures.size > 0 ? `${fixerRecoveredCount}/${fixerFeatures.size}` : 'n/a',
     rework_ratio: reworkRatio,
     plan_review_early_stops: planReviewEarlyStops,
+    exec: computeExecSection(events, { repo: start ? start.target_repo : undefined, env }),
+  };
+}
+
+/** git commit 时间戳（秒）升序（执行段近似窗用；只读 `log --format=%ct`；非 git repo / 失败 / 空 → null）。 */
+function gitCommitTimes(repo, env) {
+  if (typeof repo !== 'string' || repo.trim() === '') return null;
+  let r;
+  try {
+    r = git(['log', '--format=%ct', '--max-count=400'], repo, env);
+  } catch {
+    return null;
+  }
+  if (r.status !== 0 || !r.stdout) return null;
+  const list = r.stdout.split('\n')
+    .map((l) => Number(l.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  return list.length > 0 ? list : null;
+}
+
+const USAGE_MISSING = { usage_missing: true }; // usage 段缺失占位（不报错，report 只读）
+
+/** usage 事件合计（tokens / cost 各自轴：缺失/不可解析/显式 usage_missing 计 *_missing_events，不报错）。 */
+function usageTotals(usages) {
+  let calls = 0;
+  let tokens = 0;
+  let costUsd = 0;
+  let missingEvents = 0;
+  let costMissingEvents = 0;
+  for (const u of usages) {
+    calls += 1;
+    // tokens == null 先判（Number(null)=0 是有限数，否则生产端 socai-call 缺 usage 落的 tokens:null 会被当 0t/$0 计）
+    const t = Number(u.tokens);
+    if (u.tokens == null || !Number.isFinite(t) || u.usage_missing === true) missingEvents += 1;
+    else tokens += t;
+    // cost 对称面：runAgent 只对 /claude/ 后端解析 costUsd（socai-backends.mjs），其余后端恒 null 而 tokens 合法
+    // → Number(null)=0 是有限数，曾把未知花费当 $0 并入合计（totals.cost_usd 系统性虚低）。两轴各自标注，互不吞并。
+    const c = Number(u.costUsd);
+    if (u.costUsd == null || !Number.isFinite(c)) costMissingEvents += 1;
+    else costUsd += c;
+  }
+  return {
+    calls,
+    tokens,
+    cost_usd: round2(costUsd),
+    ...(missingEvents > 0 ? { usage_missing_events: missingEvents } : {}),
+    ...(costMissingEvents > 0 ? { cost_missing_events: costMissingEvents } : {}),
+  };
+}
+
+/**
+ * 执行段（exec-report）：每 feature 耗时 / attempts / gate 轮次 / fixer / review verdict / usage 合计。
+ * `events` 为 normalizeReportEvents 后的副本（schema:1 已归一 batch:N）；`repo` = run_start.target_repo。
+ * time_source：run 有 feature_start/feature_done → 'events'（事件对精算）；否则 'approx'——jsonl 事件窗
+ * （前一 feature 末事件或 run_start → 本 feature 末事件，中间最近的 executor spawn 顶到窗口起点）+
+ * target_repo git commit 时间（窗内计 commits、距顺延前原窗末 ≤2h 的 commit 顺延窗口末且不链式外推、>2h 不桥接）；
+ * run 无带 feature 的事件 → 'none'。usage 缺失 / 无 feature 归属 → {usage_missing:true}，不报错。
+ */
+export function computeExecSection(events, { repo, env } = {}) {
+  const list = Array.isArray(events) ? events : [];
+  list.forEach((e, i) => { e.__xi = i; });
+  const ts = (e) => Date.parse(e.ts);
+  const anchor = list.find((e) => e.type === 'run_start') || list[0];
+  const runStartTs = anchor ? ts(anchor) : NaN;
+
+  const groups = new Map(); // feature → 事件数组（首现序）
+  for (const e of list) {
+    if (e.feature === undefined) continue;
+    const k = String(e.feature);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(e);
+  }
+
+  const hasDoneEvents = list.some((e) => e.type === 'feature_done');
+  const commits = gitCommitTimes(repo, env);
+  let prevEndTs = NaN;
+  let prevEndIdx = -1;
+  const features = [];
+  for (const [k, evs] of groups) {
+    const gates = evs.filter((e) => e.type === 'gate');
+    const fixers = evs.filter((e) => e.type === 'fixer');
+    const reviews = evs.filter((e) => e.type === 'review');
+    const usages = evs.filter((e) => e.type === 'usage');
+    const first = evs[0];
+    const last = evs[evs.length - 1];
+
+    let timeSource = 'approx';
+    let execMs = NaN;
+    let commitCount = null;
+    if (hasDoneEvents) {
+      const starts = evs.filter((e) => e.type === 'feature_start');
+      const dones = evs.filter((e) => e.type === 'feature_done');
+      const n = Math.min(starts.length, dones.length);
+      execMs = 0;
+      for (let i = 0; i < n; i += 1) {
+        const d = ts(dones[i]) - ts(starts[i]);
+        if (Number.isFinite(d) && d > 0) execMs += d;
+      }
+      timeSource = 'events';
+    } else {
+      let startTs = Number.isFinite(prevEndTs) ? prevEndTs : runStartTs;
+      for (let i = prevEndIdx + 1; i < first.__xi; i += 1) {
+        const e = list[i];
+        if (e.type === 'spawn' && spawnRole(e) === 'executor') startTs = ts(e);
+      }
+      let endTs = ts(last);
+      if (commits) {
+        commitCount = 0;
+        // 上界锚定一次（顺延前原窗末）：滚动 endTs 会让连续 ≤2h 的 commit 链式外推无上界（无关 commit 被桥入）
+        const cutoff = endTs + GAP_SPLIT_MIN * 60000;
+        for (const c of commits) {
+          const cMs = c * 1000;
+          if (!(cMs > startTs)) continue;
+          if (cMs > cutoff) break; // 升序 → 其后更晚；距原窗末 >2h 中断不桥接
+          if (cMs > endTs) endTs = cMs;
+          commitCount += 1;
+        }
+      }
+      execMs = endTs - startTs;
+      prevEndTs = endTs;
+      prevEndIdx = last.__xi;
+    }
+
+    const attemptNums = fixers.filter((f) => Number.isFinite(f.attempts)).map((f) => f.attempts);
+    features.push({
+      feature: k,
+      exec_min: Number.isFinite(execMs) ? round1(Math.max(execMs, 0) / 60000) : null,
+      time_source: timeSource,
+      commits: commitCount,
+      attempts: fixers.length === 0 ? 0 : (attemptNums.length > 0 ? Math.max(...attemptNums) : fixers.length),
+      gate_rounds: gates.length,
+      gate_green: gates.length > 0 ? groupGateGreen(gates) : null,
+      fixer_rounds: fixers.length,
+      review_verdicts: reviews
+        .filter((e) => e.verdict !== undefined && e.verdict !== 'started')
+        .map((e) => e.verdict),
+      usage: usages.length > 0 ? usageTotals(usages) : USAGE_MISSING,
+    });
+  }
+
+  const allUsages = list.filter((e) => e.type === 'usage');
+  return {
+    run_id: anchor ? (anchor.run_id ?? null) : null,
+    slug: anchor ? (anchor.slug ?? null) : null,
+    time_source: groups.size === 0 ? 'none' : (hasDoneEvents ? 'events' : 'approx'),
+    features,
+    totals: {
+      features: features.length,
+      exec_min: round1(features.reduce((s, f) => s + (Number.isFinite(f.exec_min) ? f.exec_min : 0), 0)),
+      gate_rounds: features.reduce((s, f) => s + f.gate_rounds, 0),
+      fixer_rounds: features.reduce((s, f) => s + f.fixer_rounds, 0),
+      attempts: features.reduce((s, f) => s + f.attempts, 0),
+      usage: allUsages.length > 0 ? usageTotals(allUsages) : USAGE_MISSING,
+    },
   };
 }
 
@@ -2097,6 +2262,75 @@ function fmtMin(v) { return Number.isFinite(v) ? v.toFixed(1) : String(v); }
 
 function gateMark(v) { return v === true ? '✓' : v === false ? '✗' : 'n/a'; }
 
+/** --slug 匹配单条 run：任一事件 slug 字段相等，或文件名 run_id 以 `-<slug>` 结尾（坏行/读失败 → 只靠后者）。 */
+function runMatchesSlug(file, slug) {
+  let text;
+  try {
+    text = readFileSync(file, 'utf8');
+  } catch {
+    text = '';
+  }
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let e;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (e && e.slug === slug) return true;
+  }
+  return file.replace(/\.jsonl$/, '').endsWith(`-${slug}`);
+}
+
+/** 「执行段（per feature）」节内容：每 run 一张小表 + 合计行（valueSummaryLines 同款只读渲染）。 */
+function execReportLines(runs) {
+  if (!Array.isArray(runs) || runs.length === 0) return ['（无 run → 执行段无内容）'];
+  const usageCell = (u) => {
+    if (!u || u.usage_missing === true) return 'usage_missing';
+    const extra = u.usage_missing_events > 0 ? `（${u.usage_missing_events} 事件无 tokens）` : '';
+    // cost 缺失事件存在时不能裸报 $0（未知花费 ≠ 花费为 0）：$? 占位，已知部分照常显示
+    const costPart = u.cost_missing_events > 0
+      ? `${(u.cost_usd ?? 0) > 0 ? `$${u.cost_usd}+?` : '$?'}（${u.cost_missing_events} 事件无 cost）`
+      : `$${u.cost_usd ?? 0}`;
+    return `${u.tokens ?? 0}t / ${costPart}${extra}`;
+  };
+  const lines = [];
+  for (const r of runs) {
+    const ex = r && r.exec;
+    if (!ex) continue;
+    lines.push(`- \`${r.run_id ?? '(unknown)'}\`（time_source: ${ex.time_source}）`, '');
+    if (!Array.isArray(ex.features) || ex.features.length === 0) {
+      lines.push('  （无带 feature 标记的事件 → 执行段无 feature 行）', '');
+      continue;
+    }
+    lines.push(
+      '  | feature | exec_min | time_source | attempts | gate 轮 | fixer 轮 | gate | review verdicts | commits | usage |',
+      '  |---|---|---|---|---|---|---|---|---|---|',
+    );
+    for (const f of ex.features) {
+      lines.push(`  | ${f.feature} | ${f.exec_min ?? 'n/a'} | ${f.time_source} | ${f.attempts} | ${f.gate_rounds} | ${f.fixer_rounds}`
+        + ` | ${gateMark(f.gate_green)} | ${(f.review_verdicts || []).join(',') || '-'} | ${f.commits ?? 'n/a'} | ${usageCell(f.usage)} |`);
+    }
+    const t = ex.totals || {};
+    lines.push(`  合计 — features ${t.features ?? 0} · exec_min ${t.exec_min ?? 'n/a'} · gate 轮 ${t.gate_rounds ?? 0}`
+      + ` · fixer 轮 ${t.fixer_rounds ?? 0} · attempts ${t.attempts ?? 0} · usage ${usageCell(t.usage)}`, '');
+  }
+  return lines;
+}
+
+/** stderr 执行段一行摘要（跨所选 run 求和）。 */
+function execStderrLine(runs) {
+  const list = Array.isArray(runs) ? runs : [];
+  const feats = list.reduce((s, r) => s + (r && r.exec && r.exec.totals ? r.exec.totals.features : 0), 0);
+  const fixer = list.reduce((s, r) => s + (r && r.exec && r.exec.totals ? r.exec.totals.fixer_rounds : 0), 0);
+  const tokens = list.reduce((s, r) => s + (r && r.exec && r.exec.totals && Number.isFinite(r.exec.totals.usage.tokens) ? r.exec.totals.usage.tokens : 0), 0);
+  const missing = list.reduce((s, r) => s + (r && Array.isArray(r.exec && r.exec.features)
+    ? r.exec.features.filter((f) => f.usage && f.usage.usage_missing === true).length : 0), 0);
+  return `执行段 — feature ${feats} · fixer 轮 ${fixer} · usage tokens ${tokens}`
+    + `${missing > 0 ? `（usage_missing ${missing} feature）` : ''}`;
+}
+
 function reportRows(runs) {
   return runs.map((r) => [
     String(r.run_id ?? '(unknown)').slice(0, 44),
@@ -2147,6 +2381,10 @@ function reportMarkdown(runs, meta) {
     '',
     ...valueSummaryLines(runs.length > 0 || meta.summary.spike_funnel.total > 0 ? meta.summary : null),
     '',
+    '## 执行段（per feature，exec-report）',
+    '',
+    ...execReportLines(runs),
+    '',
     '## 口径（08 spec 修订版公式，schema:1→2 归一后计算）',
     '',
     '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
@@ -2167,6 +2405,7 @@ function reportMarkdown(runs, meta) {
     '- gate_effectiveness.catch_rate：跨所选 run 按 gate 名聚合 catches/checks——0 拦截的 gate 是「纯摩擦」候选，真拦截的才留',
     '- spike_funnel：**log-root 级**读 `$SOCAI_LOG_ROOT/spikes.jsonl`（不随 --run/--last 过滤）；坏行跳过、文件缺失全 0；avg_min 只对带数字 `duration_min` 的行求均值',
     '- delivery.avg_rework_ratio：只对 `unfinished:false` 且 rework_ratio 为数字的 run 求均值（烂尾 run 不拉偏）',
+    '- 执行段（exec）：每 feature 行 = exec_min（`time_source: events`=feature_start/done 事件对精算；`approx`=jsonl 事件窗（前一 feature 末事件或 run_start → 本 feature 末事件，中间最近 executor spawn 顶到窗起）+ target_repo git commit 时间（窗内计 commits、距顺延前原窗末 ≤2h 的 commit 顺延窗口末且不链式外推、>2h 不桥接）；run 无 feature_done 事件恒 approx）、attempts（fixer attempts 累计值取最大，schema:1 用 round 归一）、gate_rounds/gate_green（与价值段同口径）、review_verdicts（按 feature 归组的 verdict）、usage（feature 归属 usage 事件合计；缺失或事件无 feature 字段 → usage_missing）',
     '',
     '## 停止原因',
     '',
@@ -2215,11 +2454,12 @@ export function runReport(opts, { env, out, err }) {
     : [];
   const how = [
     opts.run !== undefined ? 'run' : null,
+    opts.slug !== undefined ? 'slug' : null,
     opts.all === true ? 'all' : null,
     opts.last !== undefined ? 'last' : null,
   ].filter(Boolean);
   if (how.length > 1) {
-    err.write(`${USAGE}\nreport: --run / --all / --last 只能给一个\n`);
+    err.write(`${USAGE}\nreport: --run / --slug / --all / --last 只能给一个\n`);
     return 2;
   }
   let selected = files; // 默认 --all
@@ -2232,6 +2472,23 @@ export function runReport(opts, { env, out, err }) {
     if (selected.length > 1) {
       err.write(`report: --run ${opts.run} 前缀歧义，命中 ${selected.length} 条，请给全 run_id\n`);
       return 2;
+    }
+  } else if (opts.slug !== undefined) {
+    // current/<slug> 指针优先；无指针/指针失效 → 事件 slug 或 run_id 后缀 `-<slug>` 扫描（jsonl 只读）
+    const pointerId = readRunId(env, opts.slug);
+    if (pointerId && files.includes(`${pointerId}.jsonl`)) {
+      selected = [`${pointerId}.jsonl`];
+    } else {
+      const hits = files.filter((f) => runMatchesSlug(path.join(runsDir, f), opts.slug));
+      if (hits.length === 0) {
+        err.write(`report: 无匹配 --slug ${opts.slug}（${runsDir} 共 ${files.length} 个 jsonl）\n`);
+        return 2;
+      }
+      if (hits.length > 1) {
+        err.write(`report: --slug ${opts.slug} 命中 ${hits.length} 条，请给 --run 全 run_id\n`);
+        return 2;
+      }
+      selected = hits;
     }
   } else if (opts.last !== undefined) {
     const n = Number(opts.last);
@@ -2259,10 +2516,11 @@ export function runReport(opts, { env, out, err }) {
       err.write(`⚠️ report: ${f} 无可解析事件，跳过\n`);
       continue;
     }
-    runs.push(computeRunMetrics(evs));
+    runs.push(computeRunMetrics(evs, { env }));
   }
 
-  const howArg = opts.run !== undefined ? ` --run ${opts.run}` : (opts.last !== undefined ? ` --last ${opts.last}` : ' --all');
+  const howArg = opts.run !== undefined ? ` --run ${opts.run}`
+    : (opts.slug !== undefined ? ` --slug ${opts.slug}` : (opts.last !== undefined ? ` --last ${opts.last}` : ' --all'));
   // spike_funnel 是 log-root 级指标（聚合全量 spikes.jsonl，不随 --run/--last 过滤）
   const summary = computeSummary(runs, { root });
   err.write(`socai report — ${runs.length}/${files.length} run（jsonl 只读；*未完见 unfinished；口径详见 REPORT.md）\n`);
@@ -2274,6 +2532,7 @@ export function runReport(opts, { env, out, err }) {
     const gateTotal = runs.reduce((s, r) => s + (Number.isFinite(r.gate_catches) ? r.gate_catches : 0), 0);
     const blockerTotal = runs.reduce((s, r) => s + (Number.isFinite(r.blockers_caught) ? r.blockers_caught : 0), 0);
     err.write(`价值汇总 — gate拦截 ${gateTotal} / review BLOCKER ${blockerTotal} / spike GO ${sf.go}·PIVOT ${sf.pivot}·KILL ${sf.kill}\n`);
+    err.write(`${execStderrLine(runs)}\n`);
   }
 
   const reportPath = path.join(root, 'REPORT.md');
