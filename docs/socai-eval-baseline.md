@@ -30,11 +30,30 @@
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | （待填：新流程第一条真实 run） | | | 2 | | | | | | | | | | | | | |
 
+新列抄法（direction-first-slim B4 起 `report --json` 每条 run 额外带价值字段，直接抄）：
+`features_total` / `features_passed` / `diff_lines` / `diff_files` / `gate_catches` / `blockers_caught` /
+`first_pass_rate` / `fixer_recovery_rate` / `rework_ratio` / `plan_review_early_stops`。
+跨 run 汇总另看 `--json` 顶层 `summary`（`gate_effectiveness` / `review_roi` / `spike_funnel` / `delivery`）——
+`spike_funnel` 是 log-root 级（聚合全量 `spikes.jsonl`，不随 `--run`/`--last` 过滤）。
+
 判读要点：
 
 - 主指标：`review_min`/`review_rounds`（B2 收缩 review + B1 JSON verdict）、`fixer_rounds`（I5 blocker-only）、`human_stops`（auto 停点质量）。total_min 受任务体量影响，只作参考。
 - 对照前提：任务体量可比（feature 数、diff 量级同一档）；`exec_fallback:true` 的 run 的 exec 列不可比。
 - `unfinished:true` 的 run（aborted / 无 run_finish）不进时长对照，只进 stops / gate 列。
+
+## 价值面判读（B4 起：不再只拿耗时单维判好坏）
+
+- `blockers_caught`（及 `review_roi.blockers_caught` / `blocker_per_round`）：review 真拦截——烧掉的 `review_min` 换回几个 BLOCKER；长期 `blocker_per_round≈0` 说明 review 轮次在空转。
+- `gate_catches` / `gate_effectiveness.catch_rate`：哪层 gate 真拦过 bug（catch_rate>0 值得留）vs 跑几十次 0 拦截的纯摩擦（该砍/该降频）。`gate_checks_by_name` 是分母（checks）。
+- `first_pass_rate`：executor 首通率——`"1/2"` 意味着一半 feature 要靠 fixer 兜底；持续偏低优先查 prompt/gate 噪声，不是加 fixer。
+- `fixer_recovery_rate`：触发过 fixer 的 feature 里多少比例最终复绿；`"0/1"` = fixer 没修住，是假收敛信号。
+- 单 run `rework_ratio`：(review_min+fixer_min)/total_min，返工占比；`total_min<=0` 记 `null`（unfinished run 照算，本身有参考价值）。
+- `delivery.avg_rework_ratio`：只对 `unfinished:false` 且 `rework_ratio` 非 null 的 run 求均值（烂尾 run 不拉偏）。
+- 窗口重叠：schema:1 的 review/fixer 计时窗口有重叠，`rework_ratio` 可 >1（不是百分比上限）；schema:2 口径更准。
+- `spike_funnel`（log-root 级）：证伪止损漏斗——KILL 多说明方向早停在真省钱；`avg_min` 是平均每次探针的时间盒开销。
+- `diff_lines`/`diff_files`：产出分母（每 feature 每键只取最后一条带值的 gate 事件求和，重跑不翻倍；`risk.lines`/`risk.files` 缺失读 gate 顶层 `diff_lines`/`files`——schema:1 legacy fallback，数字或数字字符串都收）；拿它归一耗时才是「单位产出的成本」。
+- 判好坏看组合而非单维：耗时降 + `gate_catches`/`blockers_caught` 掉到 0，更可能是门禁失效而不是变快；先查 `catch_rate` 再下结论。
 
 ## A/B 流程（同任务三组，人工活动，不在脚本内）
 

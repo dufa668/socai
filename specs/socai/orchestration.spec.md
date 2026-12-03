@@ -116,6 +116,29 @@ When report 逐条读
 Then 坏行跳过不崩，剩余可解析事件照常出指标；runs/ 为空 → exit 0 提示无事可报
 ```
 
+```GWT
+Given jsonl 已机械落盘 gate/review/fixer/plan_review 事件（schema:1 旧 run 缺 blocker[]/risk.lines/gates[] 也要安全归零）
+When report 计算单 run 价值指标（direction-first-slim B4）
+Then 每条 run 额外产出：features_total/features_passed（gate 事件按 feature 分组，组内最后一条 gate pass 且红 gate 其后同组有 pass → 过；schema:1 归一为 batch:N；**全 neutral 组（只读/研究 run，无真跑 gate）不计 features**——features_total=0 → features_passed=0、first_pass_rate="n/a"）
+And diff_lines/diff_files 每 feature 每键只取最后一条带值的 gate 事件求和——同 feature 3 次 verify（2 挂 1 绿）只计 1 次，不得翻 3 倍；risk.lines/risk.files 缺失时读 gate 顶层 diff_lines/files（schema:1 顶层为 legacy fallback）
+And gate_catches/gate_checks_by_name/gate_catches_by_name：失败检查项计数（schema:2 取 gates[] 里 exit!==0 的项按 name 计；schema:1/无 gates 数组 → gateState 红记 1 名 unknown；skipped/N/A（gate_skipped:* 名、result:'skipped'/'n/a'）不算 check 也不算 catch，不进 gate_effectiveness 分母）
+And blockers_caught/blockers_by_severity（security/data-loss/crash/acceptance 四键固定数字）+ concerns_fix_now/concerns_defer（按 concern[].disposition 计）
+And first_pass_rate="X/Y"（全程无 fixer 且终绿的 feature/总 feature，无 feature → "n/a"）；fixer_recovery_rate="X/Y"（触发过 fixer 且其后终绿/触发过 fixer 的 feature，无 fixer → "n/a"）
+And rework_ratio=(review_min+fixer_min)/total_min 保留 2 位；total_min<=0 → null（不产 NaN/Infinity）；plan_review_early_stops=plan_review 事件 early_stop:true 次数
+```
+
+```GWT
+Given 多条 run 的指标 + $SOCAI_LOG_ROOT/spikes.jsonl（可选，run-log.sh spike 写入）
+When `report --json`
+Then 输出 `{runs, count, summary}`（原 runs/count 字段口径不变，只新增 summary），summary 含四对象：
+And `gate_effectiveness`：{ [gate]: { runs, checks, catches, catch_rate } }——catch_rate = catches/checks，一眼分「真拦截」vs「0 拦截纯摩擦」
+And `review_roi`：{ rounds, unavailable, blockers_caught, blocker_per_round（rounds>0 才算，否则 null）, by_severity, total_review_min }
+And `spike_funnel`：{ total, go, pivot, kill, avg_min }——log-root 级读全量 spikes.jsonl，**不随 --run/--last 过滤**；坏行跳过不崩、文件缺失/两者皆空 → 全 0 + avg_min null 仍 exit 0；type==='spike'（无 type 字段但 outcome 合法也计）
+And `delivery`：{ completed_runs, unfinished_runs, features_passed, diff_lines, avg_rework_ratio }——avg_rework_ratio 只对 unfinished:false 且 rework_ratio 为数字的 run 求均值，烂尾 run 不拉偏
+And 除零一律走 null，summary 与 REPORT.md 不出现 NaN/Infinity；stderr 人读表追加 feat/diff/g拦/blk/首通/返工比 列 + 尾部跨 run 摘要行；REPORT.md 新增「价值与效能汇总（跨 run）」节
+And report 对 runs/*.jsonl 与 spikes.jsonl 100% 只读（REPORT.md 覆盖写是输出不是输入），生产写入链路（socai-call plan-review --slug / run-log.sh spike）到 report 消费有端到端集成测试
+```
+
 ## 证伪前后取舍（/socai-spike vs /socai）
 
 ```GWT

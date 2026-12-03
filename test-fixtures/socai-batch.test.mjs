@@ -9,6 +9,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { computeRunMetrics, computeSummary } from '../socai-batch.mjs';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const BATCH = path.join(root, 'socai-batch.mjs');
@@ -1811,4 +1813,406 @@ test('report: 空 runs/ → exit 0 提示无事可报；坏行跳过不崩', () 
   } finally {
     cleanup(empty, bad);
   }
+});
+
+// ---------- report 价值面（direction-first-slim B4）：拦截 ROI / 产出分母 / gate 效能 / spike 漏斗 ----------
+
+/** 手造事件的小工具：min → UTC ts（间隔 <2h 不拆 gap）；run_id 注入由 mkRun 统一做。 */
+const V_TS = (min) => `2026-06-01T00:${String(min).padStart(2, '0')}:00Z`;
+const V_EV = (min, extra) => ({ ts: V_TS(min), run_id: 'R', ...extra });
+
+/** 数值字段 NaN/Infinity 扫描（递归对象/数组；除零一律 null，不允许 NaN 漏网）。 */
+function assertNoBadNumbers(o, pathHint = 'root') {
+  if (typeof o === 'number') {
+    assert.ok(Number.isFinite(o), `${pathHint} 出现 NaN/Infinity: ${o}`);
+  } else if (Array.isArray(o)) {
+    o.forEach((v, i) => assertNoBadNumbers(v, `${pathHint}[${i}]`));
+  } else if (o && typeof o === 'object') {
+    for (const [k, v] of Object.entries(o)) assertNoBadNumbers(v, `${pathHint}.${k}`);
+  }
+}
+
+test('report 价值面: computeRunMetrics 单 run 实算 — 2 feature（f1 首通 / f2 被拦 1 次 + fixer 复绿 + review 抓 security blocker）', () => {
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'v', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'fix-answer', exit: 0, gates: [{ name: 'test_gate', exit: 0 }], risk: { high: false, lines: 20, files: 2 } }),
+    V_EV(2, { type: 'gate', origin: 'batch', feature: 'f2', exit: 1, gates: [{ name: 'test_gate', exit: 1 }], risk: { high: false, lines: 30, files: 3 } }),
+    V_EV(3, { type: 'fixer', origin: 'batch', feature: 'f2', reason: 'gate:test_gate', attempts: 1 }),
+    V_EV(4, { type: 'gate', origin: 'batch', feature: 'f2', exit: 0, gates: [{ name: 'test_gate', exit: 0 }], risk: { high: false, lines: 35, files: 3 } }),
+    V_EV(5, {
+      type: 'review', origin: 'batch', feature: 'fix-answer', verdict: 'CONCERNS',
+      blocker: [{ id: 'b1', severity: 'security', file: 'a', line: 1, title: 't' }],
+      concern: [{ id: 'c1', severity: 'style', title: 'x', disposition: 'fix-now' }, { id: 'c2', severity: 'style', title: 'y', disposition: 'defer' }],
+    }),
+    V_EV(6, { slug: 'v', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.features_total, 2);
+  assert.equal(m.features_passed, 2);
+  assert.equal(m.diff_lines, 55, '每 feature 只取最后一条带 risk.lines 的 gate（20+35），不累加中间重跑');
+  assert.equal(m.diff_files, 5);
+  assert.equal(m.gate_catches, 1);
+  assert.deepEqual(m.gate_catches_by_name, { test_gate: 1 });
+  assert.equal(m.gate_checks_by_name.test_gate, 3, 'checks = test_gate 三次可判定检查项（跨 run catch_rate 的分母）');
+  assert.equal(m.blockers_caught, 1);
+  assert.deepEqual(m.blockers_by_severity, { security: 1, 'data-loss': 0, crash: 0, acceptance: 0 }, '四键固定，无 undefined');
+  assert.equal(m.concerns_fix_now, 1);
+  assert.equal(m.concerns_defer, 1);
+  assert.equal(m.first_pass_rate, '1/2', 'f1 全程无 fixer 且终绿；f2 触发过 fixer → 不算首通');
+  assert.equal(m.fixer_recovery_rate, '1/1', '触发过 fixer 且其后终绿');
+  assert.equal(typeof m.rework_ratio, 'number');
+  assert.ok(Number.isFinite(m.rework_ratio) && !Number.isNaN(m.rework_ratio) && m.rework_ratio >= 0 && m.rework_ratio <= 1,
+    `rework_ratio=${m.rework_ratio} 应为 [0,1] 有限数字`);
+  assert.ok(Math.abs(m.rework_ratio - 0.33) <= 0.01, `rework_ratio=${m.rework_ratio}（(review 1min + fixer 1min)/total 6min）`);
+  assert.equal(m.plan_review_early_stops, 0);
+  assertNoBadNumbers(m);
+});
+
+test('report 价值面: diff_lines 防重复累加 — 同 feature 三条 gate（risk.lines 30/35/99）只计最后一条 99', () => {
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'v', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'f2', exit: 1, gates: [{ name: 'test_gate', exit: 1 }], risk: { lines: 30, files: 2 } }),
+    V_EV(2, { type: 'fixer', origin: 'batch', feature: 'f2', reason: 'gate:test_gate', attempts: 1 }),
+    V_EV(3, { type: 'gate', origin: 'batch', feature: 'f2', exit: 1, gates: [{ name: 'test_gate', exit: 1 }], risk: { lines: 35, files: 2 } }),
+    V_EV(4, { type: 'gate', origin: 'batch', feature: 'f2', exit: 0, gates: [{ name: 'test_gate', exit: 0 }], risk: { lines: 99, files: 4 } }),
+    V_EV(5, { slug: 'v', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.diff_lines, 99, '3 次重跑只按最后一条 gate 计一次（不是 30+35+99）');
+  assert.equal(m.diff_files, 4);
+  assert.equal(m.gate_catches, 2);
+  assert.equal(m.features_total, 1);
+  assert.equal(m.features_passed, 1);
+  assert.equal(m.first_pass_rate, '0/1');
+  assert.equal(m.fixer_recovery_rate, '1/1');
+});
+
+test('report 价值面 e2e: run-log start → socai-call plan-review --slug（early_stop 落盘）→ run-log spike → report --all --json（生产写入→报表消费）', () => {
+  const dir = mkTmp('socai-report-e2e-');
+  const logRoot = mkTmp('socai-report-e2e-log-');
+  const cfgHome = path.join(dir, 'cfg');
+  mkdirSync(cfgHome, { recursive: true });
+  writeFileSync(path.join(cfgHome, 'config.json'), JSON.stringify({ roles: { reviewer: { backend: 'kimi', model: 'k3' } } }));
+  writeFileSync(path.join(dir, 'master.md'), '# 总纲\n## 目标\nfake 目标\n## 批次清单\n| Batch 1 | x | root-cause | data | 无 | ✅ | 小 |\n');
+  writeFileSync(path.join(dir, '01.spec.md'), '# Batch 1\n## Spec\n- 输入：x\n');
+  const fakeAgent = path.join(here, 'fake-agent.sh');
+  try {
+    const runId = startRun(logRoot, 'e2e1');
+    assert.match(runId, /-e2e1$/, 'start 输出 run_id');
+    const pr = spawnSync(process.execPath, [path.join(root, 'socai-call.mjs'), 'plan-review', path.join(dir, 'master.md'), '--slug', 'e2e1', '--timeout=30'], {
+      cwd: dir,
+      encoding: 'utf8',
+      timeout: 60_000,
+      maxBuffer: 10 * 1024 * 1024,
+      env: {
+        ...process.env,
+        MA_CONFIG_HOME: cfgHome,
+        MA_AGENT_BIN_KIMI: fakeAgent,
+        MA_AGENT_BIN_CLAUDE: fakeAgent,
+        SOCAI_LOG_ROOT: logRoot,
+        MA_FAKE_PLAN_REVIEW_EARLY_STOP: '1',
+      },
+    });
+    assert.equal(pr.status, 0, `plan-review 失败: ${pr.stderr}\n${pr.stdout}`);
+    assert.ok(readEvents(logRoot, runId).some((e) => e.type === 'plan_review' && e.early_stop === true), 'plan_review 事件已机械落盘');
+    const sp = spawnSync('bash', [RUN_LOG, 'spike', '--slug', 's1', '--hypothesis', 'h', '--outcome', 'kill', '--duration-min', '12'], {
+      cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+    });
+    assert.equal(sp.status, 0, sp.stderr);
+    const before = snapHash(logRoot);
+    const r = runReport(['--all', '--json'], logRoot, dir);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.count, 1);
+    assert.equal(j.runs[0].plan_review_early_stops, 1, 'report 消费生产写入的 plan_review 早停事件');
+    assert.equal(j.summary.spike_funnel.kill, 1);
+    assert.equal(j.summary.spike_funnel.total, 1);
+    assert.match(r.stderr, /价值汇总 — gate拦截 \d+ \/ review BLOCKER \d+ \/ spike GO \d+·PIVOT \d+·KILL \d+/, 'stderr 尾部跨 run 摘要行');
+    const after = snapHash(logRoot);
+    const pathOf = (x) => x.slice(0, x.lastIndexOf(':'));
+    const added = after.split('|').map(pathOf).filter((p) => !before.split('|').map(pathOf).includes(p));
+    assert.deepEqual(added, ['REPORT.md'], `report 对 jsonl/spikes.jsonl 只读，只新增 REPORT.md，实际: ${added.join(', ')}`);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('report 价值面跨 run summary: gate_effectiveness 有拦 catch_rate>0 / 0 拦 = 0；review_roi 精确；烂尾 run 不拉偏 avg_rework_ratio', () => {
+  const root = mkTmp('socai-report-sum-');
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  const rid = (s) => `20260601T000000Z-${s}`;
+  const mkRun = (slug, evs) => {
+    writeFileSync(path.join(root, 'runs', `${rid(slug)}.jsonl`),
+      evs.map((e) => JSON.stringify({ run_id: rid(slug), ...e })).join('\n'));
+  };
+  // runA（finished）：f1 被 test_gate 拦 1 次 → fixer 复绿；f2 lint_gate 直通；review 抓 security+crash blocker
+  mkRun('ra', [
+    V_EV(0, { slug: 'ra', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'f1', exit: 1, gates: [{ name: 'test_gate', exit: 1 }], risk: { lines: 10, files: 1 } }),
+    V_EV(2, { type: 'fixer', origin: 'batch', feature: 'f1', reason: 'gate:test_gate', attempts: 1 }),
+    V_EV(3, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }], risk: { lines: 12, files: 1 } }),
+    V_EV(4, { type: 'gate', origin: 'batch', feature: 'f2', exit: 0, gates: [{ name: 'lint_gate', exit: 0 }], risk: { lines: 5, files: 1 } }),
+    V_EV(5, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'CONCERNS', blocker: [{ id: 'b1', severity: 'security', title: 'x' }, { id: 'b2', severity: 'crash', title: 'y' }], concern: [{ id: 'c1', disposition: 'fix-now' }] }),
+    V_EV(6, { slug: 'ra', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  // runB（finished）：两个 gate 名全 0 拦截；review APPROVE + CONCERNS(1 blocker) + unavailable（不计轮）
+  mkRun('rb', [
+    V_EV(0, { slug: 'rb', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }, { name: 'lint_gate', exit: 0 }], risk: { lines: 7, files: 2 } }),
+    V_EV(2, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }),
+    V_EV(3, { type: 'review', origin: 'batch', feature: 'f2', verdict: 'CONCERNS', blocker: [{ id: 'b3', severity: 'acceptance', title: 'z' }] }),
+    V_EV(4, { type: 'review', origin: 'batch', feature: 'f3', verdict: 'unavailable' }),
+    V_EV(5, { slug: 'rb', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  // runC（烂尾）：全事件同 ts → total_min=0 → rework_ratio null；无 run_finish；不得拉偏 avg_rework_ratio
+  mkRun('rc', [
+    V_EV(0, { slug: 'rc', type: 'run_start', schema: 2 }),
+    V_EV(0, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }),
+    V_EV(0, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }),
+  ]);
+  try {
+    const r = runReport(['--all', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const ge = j.summary.gate_effectiveness;
+    assert.equal(ge.test_gate.runs, 3, 'test_gate 出现在 3 条 run');
+    assert.equal(ge.test_gate.checks, 4);
+    assert.equal(ge.test_gate.catches, 1);
+    assert.ok(ge.test_gate.catch_rate > 0, `被拦 gate catch_rate=${ge.test_gate.catch_rate} 应 >0`);
+    assert.equal(ge.lint_gate.catches, 0);
+    assert.equal(ge.lint_gate.checks, 2);
+    assert.equal(ge.lint_gate.catch_rate, 0, '0 拦截 gate 的 catch_rate === 0（纯摩擦候选）');
+    const rr = j.summary.review_roi;
+    assert.equal(rr.rounds, 4, 'runA 1 + runB 2（unavailable 不计）+ runC 1');
+    assert.equal(rr.unavailable, 1);
+    assert.equal(rr.blockers_caught, 3);
+    assert.equal(rr.blocker_per_round, 0.75, 'rounds 4 / blockers 3（手算精确值）');
+    assert.deepEqual(rr.by_severity, { security: 1, 'data-loss': 0, crash: 1, acceptance: 1 });
+    assert.equal(rr.total_review_min, 4, 'runA 1min + runB 3min + runC 0min');
+    const d = j.summary.delivery;
+    assert.equal(d.completed_runs, 2);
+    assert.equal(d.unfinished_runs, 1);
+    assert.equal(d.features_passed, 4);
+    assert.equal(d.diff_lines, 24);
+    assert.ok(Math.abs(d.avg_rework_ratio - 0.47) <= 0.01,
+      `avg_rework_ratio=${d.avg_rework_ratio} 只对 2 条 finished run 求均值（runA 0.33 + runB 0.6）/2 ≈ 0.47；烂尾 runC 不参与（掺入会得 ≈0.31）`);
+    assert.doesNotMatch(r.stdout, /NaN|Infinity/);
+    assertNoBadNumbers(j.summary);
+    assertNoBadNumbers(j.runs);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report 价值面容错: spikes.jsonl 坏行跳过 / 缺失归零 / 无 type 但 outcome 合法也计；schema:1 极简 run 无 NaN', () => {
+  // ① 坏行 + 1 条合法 pivot；schema:1 极简 run（run_start + run_finish 同 ts → total_min=0）
+  const root = mkTmp('socai-report-spk-');
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  writeFileSync(path.join(root, 'runs', '20260101T000000Z-min.jsonl'), [
+    JSON.stringify({ ts: '2026-01-01T00:00:00Z', run_id: '20260101T000000Z-min', slug: 'min', type: 'run_start', schema: 1, target_repo: '/repo-x' }),
+    JSON.stringify({ ts: '2026-01-01T00:00:00Z', run_id: '20260101T000000Z-min', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ].join('\n'));
+  writeFileSync(path.join(root, 'spikes.jsonl'), [
+    'not-json-bad-line',
+    JSON.stringify({ ts: '2026-01-01T01:00:00Z', slug: 's1', type: 'spike', hypothesis: 'h', outcome: 'pivot', duration_min: 12 }),
+  ].join('\n'));
+  try {
+    const r = runReport(['--all', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.summary.spike_funnel.total, 1, '坏行跳过');
+    assert.equal(j.summary.spike_funnel.pivot, 1);
+    assert.equal(j.summary.spike_funnel.kill, 0);
+    assert.equal(j.summary.spike_funnel.avg_min, 12);
+    const m = j.runs[0];
+    assert.equal(m.features_total, 0);
+    assert.equal(m.features_passed, 0);
+    assert.equal(m.diff_lines, 0);
+    assert.equal(m.first_pass_rate, 'n/a');
+    assert.equal(m.fixer_recovery_rate, 'n/a');
+    assert.equal(m.rework_ratio, null, 'total_min=0 → null，不产 Infinity');
+    assert.equal(m.gate_catches, 0);
+    assert.deepEqual(m.gate_checks_by_name, {});
+    assert.deepEqual(m.blockers_by_severity, { security: 0, 'data-loss': 0, crash: 0, acceptance: 0 });
+    assert.equal(m.plan_review_early_stops, 0);
+    assertNoBadNumbers(m);
+    assertNoBadNumbers(j.summary);
+    assert.doesNotMatch(r.stdout, /NaN|Infinity/);
+
+    // ② spikes.jsonl 缺失 → 全 0 + avg_min null
+    const root2 = mkTmp('socai-report-nospk-');
+    mkdirSync(path.join(root2, 'runs'), { recursive: true });
+    cpSync(path.join(root, 'runs', '20260101T000000Z-min.jsonl'), path.join(root2, 'runs', '20260101T000000Z-min.jsonl'));
+    try {
+      const r2 = runReport(['--all', '--json'], root2);
+      assert.equal(r2.status, 0, r2.stderr);
+      const j2 = JSON.parse(r2.stdout);
+      assert.deepEqual(j2.summary.spike_funnel, { total: 0, go: 0, pivot: 0, kill: 0, avg_min: null }, '文件缺失优雅归零');
+    } finally {
+      cleanup(root2);
+    }
+  } finally {
+    cleanup(root);
+  }
+
+  // ③ 容错：无 type 字段但 outcome 合法也计；type=spike 但 outcome 非法只进 total 不进桶；duration_min 缺 → avg 不掺水
+  const tolRoot = mkTmp('socai-report-tol-');
+  try {
+    const tol = computeSummary([], {
+      root: tolRoot,
+      fullSpikes: [
+        { outcome: 'go', duration_min: 5 },
+        { type: 'spike', outcome: 'weird' },
+        { type: 'spike', outcome: 'kill' },
+        null, // 非 object 行被 computeSummary 过滤，不崩
+      ],
+    });
+    assert.deepEqual(tol.spike_funnel, { total: 3, go: 1, pivot: 0, kill: 1, avg_min: 5 });
+    assert.equal(tol.review_roi.blocker_per_round, null, '无 run → rounds 0 → null');
+    assert.equal(tol.delivery.avg_rework_ratio, null);
+    assert.deepEqual(tol.gate_effectiveness, {});
+    assertNoBadNumbers(tol);
+  } finally {
+    cleanup(tolRoot);
+  }
+});
+
+test('report 价值面人读输出: stderr 表新增 6 列（feat/diff/g拦/blk/首通/返工比）+ REPORT.md 价值汇总节与口径扩充', () => {
+  const root = mkReportRoot('socai-report-io2-');
+  try {
+    const r = runReport(['--last', '1', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /feat\s+diff\s+g拦\s+blk\s+首通\s+返工比/, 'stderr 表头带 6 个新列');
+    assert.match(r.stderr, /feat=f\/p diff=总行 g拦=gate拦截 blk=blocker 首通=first_pass 返工比=\(review\+fixer\)\/total/, 'legend 补新列口径');
+    const md = readFileSync(path.join(root, 'REPORT.md'), 'utf8');
+    assert.match(md, /## 价值与效能汇总（跨 run）/, 'REPORT.md 新增价值汇总节');
+    assert.match(md, /\| gate \| runs \| checks \| catches \| catch_rate \|/, 'Gate 效能表');
+    assert.match(md, /Review ROI：rounds/, 'Review ROI 行');
+    assert.match(md, /Spike 证伪漏斗（log-root 级，不随 --run 过滤）/, 'Spike 漏斗行');
+    assert.match(md, /Delivery：completed_runs/, 'delivery 行');
+    assert.ok(md.indexOf('## 价值与效能汇总（跨 run）') < md.indexOf('## 口径'), '价值汇总节在口径节之前');
+    for (const col of ['features_total', 'features_passed', 'diff_lines', 'diff_files', 'gate_catches', 'blockers_caught', 'first_pass_rate', 'fixer_recovery_rate', 'rework_ratio', 'plan_review_early_stops']) {
+      assert.ok(md.includes(`| ${col} `) || md.includes(` ${col} |`), `主表带新列 ${col}`);
+    }
+    assert.match(md, /- diff_lines\/diff_files：\*\*每 feature 只取最后一条/, '口径补价值字段说明');
+    assert.match(md, /- spike_funnel：\*\*log-root 级\*\*/, '口径补 spike 漏斗 log-root 级说明');
+  } finally {
+    cleanup(root);
+  }
+});
+
+// ---------- 口径修正（opus review）：skipped/n-a 不算 check、全 neutral 组不计 features、schema:1 diff legacy fallback ----------
+
+test('report 口径修正: skipped/n-a gate 不算 check 也不算 catch — gate_skipped:* / result:skipped|n/a 不进 gate_effectiveness 分母', () => {
+  const root = mkTmp('socai-report-skipgate-');
+  mkdirSync(path.join(root, 'runs'), { recursive: true });
+  // verify 生产写法：skipped/n-a 项带 exit:0（修前 exit 优先于 result → 被当 pass check 计入分母，产虚假 catch_rate:0「纯摩擦」行）
+  const evs = [
+    V_EV(0, { slug: 'sk', type: 'run_start', schema: 2 }),
+    V_EV(1, {
+      type: 'gate', origin: 'batch', feature: 'f1', exit: 0,
+      gates: [
+        { name: 'gate_skipped:test_gate', exit: 0, result: 'skipped', tail: ['runtime 脚本缺失'] },
+        { name: 'hack_count', exit: 0, result: 'n/a', tail: ['目标仓无 apps/ packages/ 扫描目录'] },
+        { name: 'lint_gate', exit: 0 },
+      ],
+    }),
+    V_EV(2, { slug: 'sk', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ];
+  writeFileSync(path.join(root, 'runs', '20260601T000000Z-sk.jsonl'), evs.map((e) => JSON.stringify(e)).join('\n'));
+  try {
+    const r = runReport(['--all', '--json'], root);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    const m = j.runs[0];
+    assert.deepEqual(m.gate_checks_by_name, { lint_gate: 1 }, 'skipped/n-a 项不进 checks 分母');
+    assert.equal(m.gate_catches, 0);
+    assert.deepEqual(m.gate_catches_by_name, {});
+    assert.equal(m.features_total, 1, 'gate 事件本身 pass → 组照常计 features');
+    const ge = j.summary.gate_effectiveness;
+    assert.ok(!('gate_skipped:test_gate' in ge), 'gate_skipped 名不进 gate_effectiveness');
+    assert.ok(!('hack_count' in ge), 'n/a 名不进 gate_effectiveness');
+    assert.deepEqual(ge.lint_gate, { runs: 1, checks: 1, catches: 0, catch_rate: 0 }, '真跑且 0 拦的 gate 才是纯摩擦行');
+    assertNoBadNumbers(j.summary);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test('report 口径修正: 整条 skipped/n-a gate 事件（schema:1 形状）不算 check；exit!==0 照旧计 catch', () => {
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'w', type: 'run_start', schema: 1 }),
+    V_EV(1, { type: 'gate', feature: 'f1', name: 'gate_skipped:test_gate', exit: 0, result: 'skipped' }),
+    V_EV(2, { type: 'gate', feature: 'f1', name: 'spec_sync', exit: 0, result: 'n/a' }),
+    V_EV(3, { type: 'gate', feature: 'f1', exit: 1 }), // 真红 → catch
+    V_EV(4, { type: 'gate', feature: 'f1', exit: 0 }), // 复绿
+    V_EV(5, { slug: 'w', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.gate_catches, 1, 'exit!==0 照旧计 catch');
+  assert.deepEqual(m.gate_checks_by_name, { unknown: 2 }, '只有两条真跑 gate 算 check（skipped/n-a 整条不算）');
+});
+
+test('report 口径修正: 全 neutral 组（只读/研究 run，无真跑 gate）不计 features_total — 首通不再被「0/N」误导', () => {
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'ro', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'r1', result: 'n/a' }),
+    V_EV(2, { type: 'gate', origin: 'batch', feature: 'r2', result: 'skipped' }),
+    V_EV(3, { slug: 'ro', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.features_total, 0, '全 neutral 组不进 features_total');
+  assert.equal(m.features_passed, 0);
+  assert.equal(m.first_pass_rate, 'n/a');
+  assert.equal(m.final_gate_green, true, '中性 gate 不红 → final_gate_green 口径不变');
+
+  // 混合组（含至少一条真跑 pass/red）照常计入
+  const m2 = computeRunMetrics([
+    V_EV(0, { slug: 'mx', type: 'run_start', schema: 2 }),
+    V_EV(1, { type: 'gate', origin: 'batch', feature: 'f1', result: 'n/a' }),
+    V_EV(2, { type: 'gate', origin: 'batch', feature: 'f1', exit: 1, gates: [{ name: 'test_gate', exit: 1 }] }),
+    V_EV(3, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }),
+    V_EV(4, { slug: 'mx', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m2.features_total, 1);
+  assert.equal(m2.features_passed, 1);
+  assert.equal(m2.first_pass_rate, '1/1');
+});
+
+test('report 口径修正: schema:1 顶层 diff_lines/files 为 legacy fallback — risk 缺失读顶层，两形状各取各的最后一条', () => {
+  // ① 全 legacy 形状（schema:1 夹构把行数/文件数放 gate 顶层）
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'lg', type: 'run_start', schema: 1 }),
+    V_EV(1, { type: 'gate', feature: 'f1', diff_lines: 120, files: 4, result: 'pass' }),
+    V_EV(2, { slug: 'lg', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.diff_lines, 120, 'risk.lines 缺 → 读顶层 diff_lines');
+  assert.equal(m.diff_files, 4, 'risk.files 缺 → 读顶层 files');
+
+  // ② 同 feature 两形状混排：每键独立取最后一条带值的 gate
+  const m2 = computeRunMetrics([
+    V_EV(0, { slug: 'lg', type: 'run_start', schema: 1 }),
+    V_EV(1, { type: 'gate', feature: 'f1', diff_lines: 120, files: 4, result: 'pass' }),
+    V_EV(2, { type: 'gate', feature: 'f1', risk: { lines: 80, files: 4 }, result: 'pass' }),
+    V_EV(3, { slug: 'lg', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m2.diff_lines, 80, '后续 gate 带 risk.lines 80 → 取 80');
+  assert.equal(m2.diff_files, 4);
+
+  // ③ 反序混排：后面一条只带顶层 legacy → lines 取 legacy 120、files 保持 risk 2（各取各的最后一条）
+  const m3 = computeRunMetrics([
+    V_EV(0, { slug: 'lg', type: 'run_start', schema: 1 }),
+    V_EV(1, { type: 'gate', feature: 'f1', risk: { lines: 30, files: 2 }, result: 'pass' }),
+    V_EV(2, { type: 'gate', feature: 'f1', diff_lines: 120, result: 'pass' }),
+    V_EV(3, { slug: 'lg', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m3.diff_lines, 120);
+  assert.equal(m3.diff_files, 2);
+
+  // ④ 真实 legacy 形状：顶层 diff_lines 是数字字符串（schema:1 LLM 手写）；且所在组全 neutral（无真跑 gate）也计 diff
+  const m4 = computeRunMetrics([
+    V_EV(0, { slug: 'lg', type: 'run_start', schema: 1 }),
+    V_EV(1, { type: 'gate', feature: 'f1', diff_lines: '344' }),
+    V_EV(2, { slug: 'lg', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m4.diff_lines, 344, '顶层数字字符串 diff_lines 也被 fallback 读到');
+  assert.equal(m4.features_total, 0, '组全 neutral → 不进 features（fix 2）');
+  assert.equal(m4.first_pass_rate, 'n/a');
+  assert.equal(m4.diff_files, 0, '无 files → 0');
 });

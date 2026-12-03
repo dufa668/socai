@@ -1629,6 +1629,16 @@ const GAP_SPLIT_MIN = 120; // 事件 gap > 2h → 拆 gap_min 不计工时（run
 const REVIEW_INFRA_RE = /review/i; // infra where 命中 → review 类 infra（diff-review / final_diff_review）
 const RUN3_GATE_KEYS = ['test_gate', 'hack_count', 'commit_msg']; // run-3 形状 gate 的布尔键；spec_sync 是自由文本
 
+/** legacy 顶层 diff_lines/files 取数：有限数字，或数字字符串（schema:1 事件 LLM 手写，'344' 常见）；其余 → undefined。 */
+function legacyNum(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : undefined;
+  if (typeof v === 'string' && v.trim() !== '') {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
 /**
  * schema:1→2 内存归一（**不改写 jsonl**，只归一参与计算的副本）：
  * scripts_check→result、fixer attempt/round→attempts（review 的 round 是审轮不是 attempts，不动）、
@@ -1700,6 +1710,54 @@ function distillLabel(finish) {
   return `failed:${m ? (m[1] || 'unknown') : d}`;
 }
 
+/**
+ * 单条 gate 事件的检查项展开（价值面 B4）：
+ * - schema:2 有 gates[] → 逐项展开（exit 可判 → pass/red；result 字符串可判 → 同理；skipped/N/A 判不了 → 不算一次 check）；
+ * - schema:1 / 无 gates 数组 → 整条按 gateState 展开成 1 项（neutral 不算 check），无 per-gate 名 → null（汇总侧缺省 'unknown'）。
+ * skipped/n-a 项（verify 生产写法 `{name:'gate_skipped:<n>'|'hack_count', exit:0, result:'skipped'|'n/a'}`）
+ * 没真跑 → 不算 check 也不算 catch（gate_effectiveness 分母不掺水，不产虚假 catch_rate:0「纯摩擦」行）；
+ * skipped 的 exit 恒 0，`exit!==0` 的 catch 计数不受影响。
+ */
+function isSkippedGate(o) {
+  if (String(o && o.name).startsWith('gate_skipped:')) return true;
+  const r = typeof o.result === 'string' ? o.result.trim() : '';
+  return r === 'skipped' || /^n\/a$/i.test(r);
+}
+
+function gateCheckItems(g) {
+  if (Array.isArray(g.gates)) {
+    const items = [];
+    for (const it of g.gates) {
+      if (!it || typeof it !== 'object' || isSkippedGate(it)) continue;
+      let failed = null;
+      if (Number.isFinite(it.exit)) failed = it.exit !== 0;
+      else if (typeof it.result === 'string') {
+        const r = it.result.trim();
+        if (r === 'pass' || /^pass/i.test(r)) failed = false;
+        else if (/^fail/i.test(r)) failed = true;
+      }
+      if (failed === null) continue; // skipped / n/a / 判不了 → 不计 check（catch_rate 分母不掺水）
+      items.push({
+        name: typeof it.name === 'string' && it.name.trim() !== '' ? it.name : null,
+        failed,
+      });
+    }
+    return items;
+  }
+  const st = gateState(g);
+  if (st === 'neutral') return [];
+  if (st === 'pass' && isSkippedGate(g)) return []; // 整条 skipped/n-a（run-2 fixture 形状）不算 check
+  return [{ name: null, failed: st === 'red' }];
+}
+
+/** 单组 gate 的「最终绿」：组内最后一条 gate pass 且红 gate 其后同组有 pass（finalGateGreen 同款单组逻辑）。 */
+function groupGateGreen(group) {
+  const last = group[group.length - 1];
+  if (gateState(last) !== 'pass') return false;
+  return !group.some((g, i) => gateState(g) === 'red'
+    && !group.slice(i + 1).some((x) => gateState(x) === 'pass'));
+}
+
 /** 单条 run 的 9 指标（rawEvents 为该 run jsonl 的原始事件数组，坏行已在读入时剔除）。 */
 export function computeRunMetrics(rawEvents) {
   const events = normalizeReportEvents(rawEvents);
@@ -1765,9 +1823,11 @@ export function computeRunMetrics(rawEvents) {
   // fixer：fixer → 下一条 gate（无后续 gate = 未收敛，不计时长）
   let fixerMs = 0;
   let fixerRounds = 0;
+  const fixerFeatures = new Set(); // 触发过 fixer 的 feature 集合（价值面 first_pass/fixer_recovery 用）
   for (const e of events) {
     if (e.type !== 'fixer') continue;
     fixerRounds += 1;
+    fixerFeatures.add(e.feature !== undefined ? String(e.feature) : '_');
     const nextGate = events.find((x) => x.__i > e.__i && x.type === 'gate');
     if (nextGate) fixerMs += ts(nextGate) - ts(e);
   }
@@ -1775,8 +1835,100 @@ export function computeRunMetrics(rawEvents) {
   const gates = events.filter((e) => e.type === 'gate');
   const status = finish ? finish.status : null;
   const r1 = (ms) => Math.round((ms / 60000) * 10) / 10;
+  const totalMin = r1(totalMs);
+  const reviewMin = r1(reviewMs);
+  const fixerMin = r1(fixerMs);
   const declared = start ? start.schema : undefined;
   const hasSchema2 = rawEvents.some((e) => e.origin !== undefined || (e.type !== 'run_start' && e.feature !== undefined));
+
+  // ---- 价值面（direction-first-slim B4）----
+  // features：gate 事件按 feature 分组（归一后 schema:1 为 batch:N）
+  // features_total = 含至少一条 pass/red gate 的分组数；**全 neutral 组（只读/研究 run，无真跑 gate）不计**
+  //   （没有任何真跑的 gate，无从谈首通）；features_passed = 组内最终绿（组内红 gate 其后同组无 pass → 不绿）
+  // diff_lines/diff_files：每 feature 每键只取最后一条带值的 gate 事件求和（防同批重跑重复累加）；
+  //   risk.lines/risk.files 缺失时读 gate 顶层 diff_lines/files（schema:1 legacy fallback，数字或数字字符串；
+  //   全 neutral 组也参与 diff——legacy run 的产出记在 gate 顶层，不因组内无真跑 gate 而丢产出）
+  // gate_catches / gate_catches_by_name：全部 gate 事件里失败检查项计数（schema:2 按 gates[] 项 name 计；
+  //   schema:1/无 gates 数组 = gateState==='red' 记 1，名缺省 'unknown'；skipped/n-a 不算 check 也不算 catch）
+  // blockers：review 事件 blocker[]（数组才数，schema:1 无 → 0），severity ∈ {security,data-loss,crash,acceptance} 分桶
+  // concerns_fix_now/concerns_defer：review 事件 concern[].disposition === 'fix-now' / 'defer' 计数
+  // first_pass_rate / fixer_recovery_rate：见口径；rework_ratio：(review_min+fixer_min)/total_min，total_min<=0 → null
+  // plan_review_early_stops：type==='plan_review' 且 early_stop === true 的事件数
+  const featureGroups = new Map();
+  for (const g of gates) {
+    const k = g.feature !== undefined ? String(g.feature) : '_';
+    if (!featureGroups.has(k)) featureGroups.set(k, []);
+    featureGroups.get(k).push(g);
+  }
+  // 全 neutral 组不进 features（首通/产出分母只对真跑过 gate 的组有意义）
+  const realGroups = [...featureGroups.entries()]
+    .filter(([, group]) => group.some((g) => gateState(g) !== 'neutral'));
+  let featuresPassed = 0;
+  let firstPassCount = 0;
+  let fixerRecoveredCount = 0;
+  for (const [k, group] of realGroups) {
+    const green = groupGateGreen(group);
+    if (green) featuresPassed += 1;
+    if (green && !fixerFeatures.has(k)) firstPassCount += 1;
+    if (green && fixerFeatures.has(k)) fixerRecoveredCount += 1;
+  }
+  let diffLines = 0;
+  let diffFiles = 0;
+  for (const group of featureGroups.values()) {
+    for (const key of ['lines', 'files']) {
+      const legacyKey = key === 'lines' ? 'diff_lines' : 'files'; // schema:1 夹构把行数/文件数放 gate 顶层
+      for (let i = group.length - 1; i >= 0; i -= 1) {
+        const g = group[i];
+        const v = g && g.risk && Number.isFinite(g.risk[key]) ? g.risk[key]
+          : (g ? legacyNum(g[legacyKey]) : undefined);
+        if (!Number.isFinite(v)) continue;
+        if (key === 'lines') diffLines += v; else diffFiles += v;
+        break;
+      }
+    }
+  }
+  let gateCatches = 0;
+  const gateCatchesByName = {};
+  const gateChecksByName = {};
+  for (const g of gates) {
+    for (const it of gateCheckItems(g)) {
+      const nm = it.name ?? 'unknown';
+      gateChecksByName[nm] = (gateChecksByName[nm] || 0) + 1;
+      if (it.failed) {
+        gateCatches += 1;
+        gateCatchesByName[nm] = (gateCatchesByName[nm] || 0) + 1;
+      }
+    }
+  }
+  const BLOCKER_SEVERITIES = ['security', 'data-loss', 'crash', 'acceptance'];
+  let blockersCaught = 0;
+  const blockersBySeverity = Object.fromEntries(BLOCKER_SEVERITIES.map((s) => [s, 0]));
+  let concernsFixNow = 0;
+  let concernsDefer = 0;
+  for (const r of events) {
+    if (r.type !== 'review') continue;
+    if (Array.isArray(r.blocker)) {
+      for (const b of r.blocker) {
+        blockersCaught += 1;
+        const sev = b && typeof b === 'object' && typeof b.severity === 'string'
+          ? b.severity.trim().toLowerCase()
+          : '';
+        if (blockersBySeverity[sev] !== undefined) blockersBySeverity[sev] += 1;
+      }
+    }
+    if (Array.isArray(r.concern)) {
+      for (const c of r.concern) {
+        const d = c && typeof c === 'object' ? c.disposition : undefined;
+        if (d === 'fix-now') concernsFixNow += 1;
+        else if (d === 'defer') concernsDefer += 1;
+      }
+    }
+  }
+  const reworkRatio = totalMin > 0 && Number.isFinite(reviewMin + fixerMin)
+    ? Math.round(((reviewMin + fixerMin) / totalMin) * 100) / 100
+    : null;
+  const planReviewEarlyStops = events.filter((e) => e.type === 'plan_review' && e.early_stop === true).length;
+
   return {
     run_id: start ? start.run_id : (events[0] ? events[0].run_id : null),
     slug: start ? start.slug : null,
@@ -1784,14 +1936,14 @@ export function computeRunMetrics(rawEvents) {
     schema: declared === 2 || (declared === undefined && hasSchema2) ? '2' : (hasSchema2 ? '1+2' : '1→2'),
     events: events.length,
     unfinished: !finish || status === 'aborted',
-    total_min: r1(totalMs),
+    total_min: totalMin,
     gap_min: r1(gapMs),
     exec_min: r1(execMs),
     exec_fallback: spawns.length === 0,
-    review_min: r1(reviewMs),
+    review_min: reviewMin,
     review_rounds: reviewRounds,
     review_unavailable: reviewUnavailable,
-    fixer_min: r1(fixerMs),
+    fixer_min: fixerMin,
     fixer_rounds: fixerRounds,
     human_stops: finish ? (status === 'blocked' || status === 'aborted' ? 1 : 0) : 1,
     stop_status: status,
@@ -1806,12 +1958,139 @@ export function computeRunMetrics(rawEvents) {
       ? `${gates.filter((g) => g.review_required === true).length}/${gates.length}`
       : 'n/a',
     weak_topics: [...topicSet].slice(0, 8),
+    // 价值面（B4）
+    features_total: realGroups.length,
+    features_passed: featuresPassed,
+    diff_lines: diffLines,
+    diff_files: diffFiles,
+    gate_checks_by_name: gateChecksByName,
+    gate_catches: gateCatches,
+    gate_catches_by_name: gateCatchesByName,
+    blockers_caught: blockersCaught,
+    blockers_by_severity: blockersBySeverity,
+    concerns_fix_now: concernsFixNow,
+    concerns_defer: concernsDefer,
+    first_pass_rate: realGroups.length > 0 ? `${firstPassCount}/${realGroups.length}` : 'n/a',
+    fixer_recovery_rate: fixerFeatures.size > 0 ? `${fixerRecoveredCount}/${fixerFeatures.size}` : 'n/a',
+    rework_ratio: reworkRatio,
+    plan_review_early_stops: planReviewEarlyStops,
+  };
+}
+
+const round2 = (v) => Math.round(v * 100) / 100;
+const round1 = (v) => Math.round(v * 10) / 10;
+
+/** spikes.jsonl 只读解析：坏行跳过、读失败 = 空；type==='spike'（容错：无 type 字段但 outcome 合法也计）。 */
+function readSpikeRows(root) {
+  let text;
+  try {
+    text = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8');
+  } catch {
+    return []; // 文件缺失 → 全 0（spike 漏斗是可选数据源）
+  }
+  const VALID = new Set(['go', 'pivot', 'kill']);
+  const rows = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let o;
+    try {
+      o = JSON.parse(line);
+    } catch {
+      continue; // 坏行跳过不崩
+    }
+    if (!o || typeof o !== 'object' || Array.isArray(o)) continue;
+    const outcome = typeof o.outcome === 'string' ? o.outcome.trim().toLowerCase() : null;
+    if (o.type === 'spike' || (o.type === undefined && VALID.has(outcome))) rows.push({ ...o, outcome });
+  }
+  return rows;
+}
+
+/**
+ * 跨 run 价值汇总（direction-first-slim B4）。`runs` 为各 run 的 computeRunMetrics 结果；
+ * spike_funnel 是 log-root 级指标：**无论 --run/--last 都聚合全量 $SOCAI_LOG_ROOT/spikes.jsonl，不随 run 选择过滤**
+ * （fullSpikes 可显式传入已解析行，便于单测；不给则从 root 读）。
+ */
+export function computeSummary(runs, { root, fullSpikes } = {}) {
+  // Gate 效能：跨所选 run 按 gate 名聚合 checks/catches（checks 来自各 run 的 gate_checks_by_name）
+  const gateEffectiveness = {};
+  for (const r of Array.isArray(runs) ? runs : []) {
+    const checks = r && typeof r.gate_checks_by_name === 'object' && r.gate_checks_by_name ? r.gate_checks_by_name : {};
+    const catches = r && typeof r.gate_catches_by_name === 'object' && r.gate_catches_by_name ? r.gate_catches_by_name : {};
+    for (const [name, c] of Object.entries(checks)) {
+      if (!Number.isFinite(c) || c <= 0) continue;
+      const b = gateEffectiveness[name] || (gateEffectiveness[name] = { runs: 0, checks: 0, catches: 0 });
+      b.runs += 1;
+      b.checks += c;
+      const cat = catches[name];
+      b.catches += Number.isFinite(cat) ? cat : 0;
+    }
+  }
+  for (const b of Object.values(gateEffectiveness)) {
+    if (b.checks > 0) b.catch_rate = round2(b.catches / b.checks);
+  }
+
+  // Review ROI
+  const sum = (fn) => (Array.isArray(runs) ? runs.reduce((s, r) => s + (r && Number.isFinite(fn(r)) ? fn(r) : 0), 0) : 0);
+  const rounds = sum((r) => r.review_rounds);
+  const blockers = sum((r) => r.blockers_caught);
+  const bySeverity = { security: 0, 'data-loss': 0, crash: 0, acceptance: 0 };
+  for (const r of Array.isArray(runs) ? runs : []) {
+    const b = r && r.blockers_by_severity;
+    for (const k of Object.keys(bySeverity)) {
+      if (b && Number.isFinite(b[k])) bySeverity[k] += b[k];
+    }
+  }
+
+  // Spike 证伪漏斗（log-root 级；fullSpikes 只收对象行，防注入 null/原始值崩）
+  const spikes = Array.isArray(fullSpikes)
+    ? fullSpikes.filter((r) => r && typeof r === 'object')
+    : readSpikeRows(root);
+  const funnel = { total: spikes.length, go: 0, pivot: 0, kill: 0 };
+  let spikeMinSum = 0;
+  let spikeMinCount = 0;
+  for (const s of spikes) {
+    if (s.outcome === 'go') funnel.go += 1;
+    else if (s.outcome === 'pivot') funnel.pivot += 1;
+    else if (s.outcome === 'kill') funnel.kill += 1;
+    if (Number.isFinite(s.duration_min)) {
+      spikeMinSum += s.duration_min;
+      spikeMinCount += 1;
+    }
+  }
+
+  // Delivery（avg_rework_ratio 只对 finished run 求均值，不拿烂尾 run 污染）
+  const list = Array.isArray(runs) ? runs : [];
+  const finished = list.filter((r) => r && r.unfinished === false);
+  const reworkNums = finished.map((r) => r.rework_ratio).filter((v) => Number.isFinite(v));
+
+  return {
+    gate_effectiveness: gateEffectiveness,
+    review_roi: {
+      rounds,
+      unavailable: sum((r) => r.review_unavailable),
+      blockers_caught: blockers,
+      blocker_per_round: rounds > 0 ? round2(blockers / rounds) : null,
+      by_severity: bySeverity,
+      total_review_min: round1(sum((r) => r.review_min)),
+    },
+    spike_funnel: {
+      ...funnel,
+      avg_min: spikeMinCount > 0 ? round1(spikeMinSum / spikeMinCount) : null,
+    },
+    delivery: {
+      completed_runs: finished.length,
+      unfinished_runs: list.length - finished.length,
+      features_passed: sum((r) => r.features_passed),
+      diff_lines: sum((r) => r.diff_lines),
+      avg_rework_ratio: reworkNums.length > 0 ? round2(reworkNums.reduce((s, v) => s + v, 0) / reworkNums.length) : null,
+    },
   };
 }
 
 const COLS = [
   ['run_id', 44], ['schema', 5], ['total', 7], ['gap', 7], ['exec', 7],
   ['review', 7], ['轮/un', 6], ['fixer', 7], ['轮', 3], ['stop', 4], ['gate', 4], ['trig', 5],
+  ['feat', 5], ['diff', 8], ['g拦', 3], ['blk', 3], ['首通', 5], ['返工比', 6],
 ];
 
 function fmtMin(v) { return Number.isFinite(v) ? v.toFixed(1) : String(v); }
@@ -1832,6 +2111,12 @@ function reportRows(runs) {
     String(r.human_stops),
     gateMark(r.final_gate_green),
     r.review_trigger_rate,
+    `${r.features_total}/${r.features_passed}`,
+    `${r.diff_lines}行`,
+    String(r.gate_catches),
+    String(r.blockers_caught),
+    r.first_pass_rate,
+    Number.isFinite(r.rework_ratio) ? String(r.rework_ratio) : 'n/a',
   ]);
 }
 
@@ -1844,7 +2129,9 @@ function reportTableLines(runs) {
 function reportMarkdown(runs, meta) {
   const cols = ['run_id', 'schema', 'repo', 'unfinished', 'total_min', 'gap_min', 'exec_min', 'exec_fallback',
     'review_min', 'review_rounds', 'review_unavailable', 'fixer_min', 'fixer_rounds', 'human_stops',
-    'stop_status', 'final_gate_green', 'distill', 'recall', 'review_trigger_rate'];
+    'stop_status', 'final_gate_green', 'distill', 'recall', 'review_trigger_rate',
+    'features_total', 'features_passed', 'diff_lines', 'diff_files', 'gate_catches', 'blockers_caught',
+    'first_pass_rate', 'fixer_recovery_rate', 'rework_ratio', 'plan_review_early_stops'];
   const md = [
     '# socai eval report',
     '',
@@ -1856,6 +2143,10 @@ function reportMarkdown(runs, meta) {
     `|${cols.map(() => '---').join('|')}|---|`,
     ...runs.map((r) => `| ${cols.map((c) => (c === 'final_gate_green' ? gateMark(r[c]) : String(r[c] ?? ''))).join(' | ')} | ${(r.weak_topics || []).join(',')} |`),
     '',
+    '## 价值与效能汇总（跨 run）',
+    '',
+    ...valueSummaryLines(runs.length > 0 || meta.summary.spike_funnel.total > 0 ? meta.summary : null),
+    '',
     '## 口径（08 spec 修订版公式，schema:1→2 归一后计算）',
     '',
     '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
@@ -1866,6 +2157,16 @@ function reportMarkdown(runs, meta) {
     '- final_gate_green：组 = feature（schema:1 归一为 batch:N），组内红 gate 其后同组无 pass → false（I4 口径泛化）；gate 三态：exit → result(scripts_check) → run-3 多键（test_gate/hack_count/commit_msg 全 pass 才绿；spec_sync 仅 fail 记红；skipped/N/A 中性）',
     '- distill：run_finish.distill 归一（ingested:N | skipped_clean | failed:<r> | missing）；recall：开工 recall 事件 `status,hits`',
     '- review_trigger_rate：`review_required:true` 的 gate 事件 / 全部 gate 事件',
+    '- features_total/features_passed：gate 事件按 feature 分组（schema:1 归一为 batch:N）；组内最后一条 gate pass 且红 gate 其后同组有 pass → 该组过；**全 neutral 组（只读/研究 run，无真跑 gate）不计 features**（features_total=0 → first_pass_rate=`n/a`）',
+    '- diff_lines/diff_files：**每 feature 只取最后一条带值的 gate 事件求和**（lines/files 每键独立，同批反复重跑不重复累加）；`risk.lines`/`risk.files` 缺失时读 gate 顶层 `diff_lines`/`files`（schema:1 顶层为 legacy fallback，数字或数字字符串都收）',
+    '- gate_catches/gate_catches_by_name：gate 事件里失败检查项计数——schema:2 取 `gates[]` 里 `exit!==0` 的项按 name 计；schema:1/无 `gates[]` → gateState 红记 1（名缺省 `unknown`）；skipped/N/A（`gate_skipped:*` 名、`result:skipped`/`n/a`）不算 check 也不算 catch，不进 gate_effectiveness 分母（不产虚假 catch_rate:0「纯摩擦」行）',
+    '- blockers_caught/blockers_by_severity：review 事件 `blocker[]` 条目数与 severity 分桶（security/data-loss/crash/acceptance，schema:1 无数组 → 0）；concerns_fix_now/concerns_defer 按 `concern[].disposition` 计（其它 disposition 不进桶）',
+    '- first_pass_rate：全程未触发 fixer 且最终 gate 绿的 feature / 总 feature；fixer_recovery_rate：触发过 fixer 且其后组最终绿 / 触发过 fixer 的 feature；无 feature/无 fixer → `n/a`',
+    '- rework_ratio：(review_min+fixer_min)/total_min 保留 2 位小数；`total_min<=0 → null`（不产 NaN/Infinity）；schema:1 的 review/fixer 计时窗口有重叠，**rework_ratio 可 >1（不是百分比上限）**，schema:2 口径更准',
+    '- plan_review_early_stops：`plan_review` 事件 `early_stop:true` 次数（生产写入方 `socai-call plan-review --slug`）',
+    '- gate_effectiveness.catch_rate：跨所选 run 按 gate 名聚合 catches/checks——0 拦截的 gate 是「纯摩擦」候选，真拦截的才留',
+    '- spike_funnel：**log-root 级**读 `$SOCAI_LOG_ROOT/spikes.jsonl`（不随 --run/--last 过滤）；坏行跳过、文件缺失全 0；avg_min 只对带数字 `duration_min` 的行求均值',
+    '- delivery.avg_rework_ratio：只对 `unfinished:false` 且 rework_ratio 为数字的 run 求均值（烂尾 run 不拉偏）',
     '',
     '## 停止原因',
     '',
@@ -1873,6 +2174,36 @@ function reportMarkdown(runs, meta) {
     '',
   ];
   return md.join('\n');
+}
+
+/** 「价值与效能汇总（跨 run）」节内容（summary 为 null → 一行占位）。 */
+function valueSummaryLines(summary) {
+  if (!summary) return ['（无 run 也无 spike 数据）'];
+  const lines = [];
+  const geNames = Object.keys(summary.gate_effectiveness);
+  if (geNames.length === 0) {
+    lines.push('Gate 效能：（所选 run 无可判定的 gate 检查项）');
+  } else {
+    lines.push('Gate 效能（checks=可判定检查项次数；catch_rate=拦截率，0 拦截的 gate 是纯摩擦候选）：', '');
+    lines.push('| gate | runs | checks | catches | catch_rate |');
+    lines.push('|---|---|---|---|---|');
+    for (const [name, b] of Object.entries(summary.gate_effectiveness)) {
+      lines.push(`| ${name} | ${b.runs} | ${b.checks} | ${b.catches} | ${b.catch_rate ?? 'n/a'} |`);
+    }
+  }
+  const rr = summary.review_roi;
+  const sev = rr.by_severity;
+  lines.push('');
+  lines.push(`Review ROI：rounds ${rr.rounds} · unavailable ${rr.unavailable} · blockers_caught ${rr.blockers_caught}`
+    + `（security ${sev.security} / data-loss ${sev['data-loss']} / crash ${sev.crash} / acceptance ${sev.acceptance}）`
+    + ` · blocker/round ${rr.blocker_per_round ?? 'n/a'} · total_review_min ${rr.total_review_min}`);
+  const sf = summary.spike_funnel;
+  lines.push(`Spike 证伪漏斗（log-root 级，不随 --run 过滤）：total ${sf.total} = GO ${sf.go} · PIVOT ${sf.pivot} · KILL ${sf.kill}`
+    + ` · avg_min ${sf.avg_min ?? 'n/a'}`);
+  const d = summary.delivery;
+  lines.push(`Delivery：completed_runs ${d.completed_runs} · unfinished_runs ${d.unfinished_runs} · features_passed ${d.features_passed}`
+    + ` · diff_lines ${d.diff_lines} · avg_rework_ratio ${d.avg_rework_ratio ?? 'n/a'}`);
+  return lines;
 }
 
 /** report 主流程：选 run → 逐条算 → 人读表 stderr + REPORT.md 覆盖写 +（--json）stdout 单行。 */
@@ -1932,19 +2263,28 @@ export function runReport(opts, { env, out, err }) {
   }
 
   const howArg = opts.run !== undefined ? ` --run ${opts.run}` : (opts.last !== undefined ? ` --last ${opts.last}` : ' --all');
+  // spike_funnel 是 log-root 级指标（聚合全量 spikes.jsonl，不随 --run/--last 过滤）
+  const summary = computeSummary(runs, { root });
   err.write(`socai report — ${runs.length}/${files.length} run（jsonl 只读；*未完见 unfinished；口径详见 REPORT.md）\n`);
   for (const line of reportTableLines(runs)) err.write(`${line}\n`);
-  err.write(`    gap_min = >2h 中断拆出不计工时；轮/un = review_rounds/review_unavailable；trig = review_trigger_rate\n`);
+  err.write(`    gap_min = >2h 中断拆出不计工时；轮/un = review_rounds/review_unavailable；trig = review_trigger_rate；`
+    + `feat=f/p diff=总行 g拦=gate拦截 blk=blocker 首通=first_pass 返工比=(review+fixer)/total\n`);
+  const sf = summary.spike_funnel;
+  if (runs.length > 0 || sf.total > 0) {
+    const gateTotal = runs.reduce((s, r) => s + (Number.isFinite(r.gate_catches) ? r.gate_catches : 0), 0);
+    const blockerTotal = runs.reduce((s, r) => s + (Number.isFinite(r.blockers_caught) ? r.blockers_caught : 0), 0);
+    err.write(`价值汇总 — gate拦截 ${gateTotal} / review BLOCKER ${blockerTotal} / spike GO ${sf.go}·PIVOT ${sf.pivot}·KILL ${sf.kill}\n`);
+  }
 
   const reportPath = path.join(root, 'REPORT.md');
   try {
     mkdirSync(root, { recursive: true });
-    writeFileSync(reportPath, reportMarkdown(runs, { root, files: files.length, howArg }));
+    writeFileSync(reportPath, reportMarkdown(runs, { root, files: files.length, howArg, summary }));
     err.write(`report: REPORT.md → ${reportPath}\n`);
   } catch (e) {
     err.write(`⚠️ report: REPORT.md 写失败: ${e.message}\n`);
   }
-  if (opts.json === true) writeJson(out, { runs, count: runs.length });
+  if (opts.json === true) writeJson(out, { runs, count: runs.length, summary });
   return 0;
 }
 
