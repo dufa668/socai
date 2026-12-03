@@ -211,7 +211,7 @@ And run-log.sh snapshot-plans 的 find 含 feature_list*.json / init.sh / repo-n
 Given feature_list.json 已过 validator 门
 When 编排者跑每批循环
 Then 四动词机械推进：plan-next（选下一条 + 写 spawn prompt）→ spawn executor（开工仪式）→ verify（gate）→ review-done（verdict 消费）；决策只读 stdout 单行 JSON 的 next
-And plan-next 写 .socai/<slug>/feature-<id>.prompt.md（spawn_prompt_path）：首行 `risk: high|low`、次行 `tags: …`（外部模式 socai-backends extractRiskField 只认 ^risk: 行，JSON entry 的 risk 选不到 executor_high_risk，review #16①），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + `<gate-summary>` 占位 + paradigm_review（bug-memory.md 范式保底检索命中 → true）；只写这一个 prompt 文件、不碰其他；仍不 spawn 任何 agent
+And plan-next 写 .socai/<slug>/feature-<id>.prompt.md（spawn_prompt_path）：首行 `risk: high|low`、次行 `tags: …`（外部模式 socai-backends extractRiskField 只认 ^risk: 行，JSON entry 的 risk 选不到 executor_high_risk，review #16①），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + paradigm_review（bug-memory.md 范式保底检索命中 → true），不再有 `<gate-summary>` 占位（真值由 verify 落盘）；只写这一个 prompt 文件、不碰其他；仍不 spawn 任何 agent
 ```
 
 ```GWT
@@ -235,6 +235,7 @@ Given executor 已 commit 并翻 passes
 When 编排者跑 verify --slug S --base <batch_base> --feature <id>
 Then 在 gate 序列 / is-high-risk 之后机械查（fail-fast 不遮真因）：扫 `git log <batch_base>..HEAD --format=%B` 非 plans/.socai/ 治理 commit 的 body——查 range 不查 -1（编排者治理 commit 在后即假红，review #16②）：缺 `Test-Cmd:` → fail TRAILER_MISSING；entry.e2e_cmd 存在而缺 `E2E: pass` → fail E2E_MISSING；entry.passes 仍 false → fail PASSES_NOT_FLIPPED
 And entry.artifact 存在 → 产物 html 跑 isChoiceApp（lint-smoke.mjs；plan-next 时产物还不存在，故挪 verify，review #16③）：选择类 UI → risk.paradigm="choice"，非选择类 → "n/a"；只记信号不 fail
+And next:"review" 时 verify 自动写 .socai/<slug>/.review/<feature>.gate-summary.md（<gate-summary> 围栏：已绿 gate 及耗时 / diff 行数文件数 / 命中 risk.rule / warnings）且 stdout 带 gate_summary_path（相对路径，与 .review/<feature>.json 同目录）；next 为 fixer/next 时不写不带（编排者 spawn reviewer 时原样透传该路径，不转录内容）
 ```
 
 ## review verdict 协议（I6，mechanical-loop B1；消费决策 blocker-only 挪 B4a）
@@ -248,7 +249,9 @@ And severity 白名单 {security, data-loss, crash, acceptance}：blocker 项不
 And verdict 字段与数组不一致（verdict:APPROVE 但 blocker 非空）→ 以数组为准（blocker.length>0 ⇒ CONCERNS）+ warning
 And spawn prompt 给 verdict_path 时 reviewer 先用 Bash heredoc 原样落盘围栏 JSON，再输出围栏（编排者只传路径、不转录 JSON）
 And spawn prompt 给 delta_base 时只审 delta_base..HEAD，不重复上轮 concern
-And spawn prompt 附 <gate-summary>（哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule），gate 已绿的测试缺口不重复报
+And 编排者透传 gate_summary_path（verify 落盘的 .socai/<slug>/.review/<feature>.gate-summary.md），reviewer 先读 gate 真值再审，已绿 gate 不重复报
+And finding 可选 `evidence`/`fix`（字符串则 trim 透传，非字符串/空串忽略，缺省不注入键 = 旧格式字节级兼容）；blocker 级尽量给可执行 fix，降 fixer 转译成本
+And reviewer 集成盲区 4 维（crew-v6 实证 BLOCKER，单测/typecheck 全绿拦不住）：mock 遮蔽真实边界（唯一真实交互路径全被 mock）/ 生产未接线（新参数生产调用点未传 → 死代码）/ 环境密钥全量透传（{...process.env} 进不可信上下文）/ 同构签名位置耦合（元组解构/位置参数换序 typecheck 仍绿）
 And 时限 10 分钟内交卷；拿不准的降 concern 标 unsure:true，不许凑数升 blocker
 And CLI：node review-verdict.mjs <file> → stdout 解析结果 JSON，ok exit 0 / ok:false exit 2
 ```

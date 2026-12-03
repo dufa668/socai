@@ -6,7 +6,7 @@
  * 本模块把它机械解析成 {ok, verdict, blocker[], concern[], nit[], topics[], warnings[]}，供
  * B3 socai-batch verify / B4a review-done 消费（B1 定义契约；消费决策由 B4a review-done 实现）。
  *
- * finding 结构：{id, severity, file, line, title, unsure?:bool}
+ * finding 结构：{id, severity, file, line, title, unsure?:bool, fix?:string, evidence?:string}
  *   concern 桶额外带 disposition（B4a I5）：reviewer 判 fix-now|accept|defer；
  *   parser 只做归一化与枚举校验——缺省 → defer + warning no-disposition:<id>，
  *   非法值 → defer + warning invalid-disposition:<id>（永不触发 fixer，消费在 review-done）。
@@ -104,6 +104,9 @@ function normalizeFinding(item, bucket, index, warnings) {
     title: typeof item.title === 'string' ? item.title : '',
   };
   if (item.unsure === true) f.unsure = true;
+  // 可选 fix/evidence（crew-v6 实证：blocker 带可执行修法降 fixer 转译成本）。缺省不注入键（旧 verdict 字节级兼容）
+  if (typeof item.fix === 'string' && item.fix.trim()) f.fix = item.fix.trim();
+  if (typeof item.evidence === 'string' && item.evidence.trim()) f.evidence = item.evidence.trim();
   // disposition 只在 concern 桶保留（B4a：blocker 不进 carry，不需要 disposition）
   if (bucket === 'concern' && typeof item.disposition === 'string' && item.disposition.trim()) {
     f.disposition = item.disposition.trim().toLowerCase();

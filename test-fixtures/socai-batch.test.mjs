@@ -164,7 +164,7 @@ test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 
     assert.match(prompt, /repo-notes\.md/, 'prompt 含 repo-notes 路径');
     assert.match(prompt, /init\.sh/, 'prompt 含 init.sh 路径');
     assert.match(prompt, /socai\/s1/, 'prompt 含分支');
-    assert.match(prompt, /<gate-summary>/, 'prompt 含 <gate-summary> 占位');
+    assert.ok(!prompt.includes('<gate-summary>'), 'plan-next prompt 不再含 gate-summary 占位（真值由 verify 落盘 .review/）');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -334,6 +334,14 @@ test('verify: 全绿低风险（真 gate + FAIL_TO_PASS）→ next:next + 事件
     assert.equal(gate.exit, 0);
     assert.equal(gate.batch, '2');
     assert.equal(gate.next, 'next');
+
+    // B2 真值闭环：next:"next" 既不落 gate-summary 文件也不带 gate_summary_path
+    assert.ok(!('gate_summary_path' in j), 'next:next 不带 gate_summary_path');
+    const reviewDir = path.join(dir, '.socai', 'run1', '.review');
+    const gsFiles = existsSync(reviewDir)
+      ? readdirSync(reviewDir).filter((f) => f.endsWith('.gate-summary.md'))
+      : [];
+    assert.equal(gsFiles.length, 0, `next:next 不落 gate-summary 文件，实际: ${gsFiles.join(', ')}`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
@@ -516,6 +524,17 @@ test('verify: diff 触 high-risk 路径规则（auth/）→ next:review + rule=p
     assert.equal(j.delta_base, base);
     assert.equal(j.risk.high, true);
     assert.ok(j.risk.rule.startsWith('path:'), `rule 须 path: 前缀，实际 ${j.risk.rule}`);
+    // B2 真值闭环：next:"review" → verify 自动落盘 gate-summary 并回路径（producer）
+    assert.ok(typeof j.gate_summary_path === 'string' && j.gate_summary_path.length > 0, 'stdout 带 gate_summary_path');
+    assert.match(j.gate_summary_path, /\.review\/[^/]+\.gate-summary\.md$/, '指向 .review/<feature>.gate-summary.md');
+    assert.match(j.gate_summary_path, /^\.socai\//, '相对路径（.socai/<slug>/…）');
+    assert.ok(existsSync(path.join(dir, j.gate_summary_path)), 'gate-summary 文件已落盘');
+    const gs = readFileSync(path.join(dir, j.gate_summary_path), 'utf8');
+    assert.match(gs, /<gate-summary>/, '文件含 <gate-summary> 围栏');
+    assert.match(gs, /<\/gate-summary>/, '文件含围栏闭合');
+    assert.match(gs, /test_gate/, '文件含已绿 gate 名');
+    assert.match(gs, /rule=path:/, '文件含命中 risk rule');
+    assert.match(gs, /行\/\d+文件/, '文件含 diff 行数/文件数统计');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });

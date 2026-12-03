@@ -173,6 +173,43 @@ test('parseReviewVerdict：unsure:true 保留；非契约字段剔除', () => {
   );
 });
 
+// --- direction-first-slim B2: finding 可选 fix/evidence 透传（缺省不注入键 = 旧格式字节级兼容） ---
+
+test('parseReviewVerdict：finding 带 fix/evidence → trim 后原样保留（blocker 带修法降 fixer 转译成本）', () => {
+  const r = parseReviewVerdict(verdictJson({
+    blocker: [{
+      id: 'b1', severity: 'security', file: 'src/a.ts', line: 12, title: '密钥透传',
+      evidence: '  生产调用点 src/a.ts:12 未传  ',
+      fix: '  把 X 改成 Y  ',
+    }],
+  }));
+  assert.equal(r.ok, true);
+  assert.equal(r.blocker[0].fix, '把 X 改成 Y', 'fix 保留且 trim');
+  assert.equal(r.blocker[0].evidence, '生产调用点 src/a.ts:12 未传', 'evidence 保留且 trim');
+  assert.deepEqual(r.warnings, [], '透传不产生 warning');
+});
+
+test('parseReviewVerdict：fix/evidence 非字符串或空白 → 静默忽略，不注入键', () => {
+  const r = parseReviewVerdict(verdictJson({
+    blocker: [{ id: 'b1', severity: 'crash', file: 'a.ts', line: 1, title: 'x', fix: 123, evidence: '' }],
+    concern: [{ id: 'c1', severity: 'style', file: 'b.ts', line: 2, title: 'y', fix: '   ', disposition: 'defer' }],
+    nit: [],
+  }));
+  assert.equal(r.ok, true, `非字符串/空串不得解析失败: ${JSON.stringify(r)}`);
+  assert.ok(!('fix' in r.blocker[0]) && !('evidence' in r.blocker[0]), `blocker 无 fix/evidence 键: ${JSON.stringify(r.blocker[0])}`);
+  assert.ok(!('fix' in r.concern[0]), `concern 无 fix 键: ${JSON.stringify(r.concern[0])}`);
+  assert.ok(!r.warnings.some((w) => /fix|evidence/.test(w)), '忽略不产生 warning');
+});
+
+test('parseReviewVerdict：旧格式（无 fix/evidence）字节级兼容——finding 不含空键', () => {
+  const r = parseReviewVerdict(verdictJson());
+  assert.deepEqual(
+    r.blocker[0],
+    { id: 'b1', severity: 'crash', file: 'src/a.ts', line: 12, title: '空指针' },
+    '旧 verdict 输出与历史完全一致（无 fix/evidence 键）',
+  );
+});
+
 test('parseReviewVerdict：缺 id 的 finding 合成 id + warning（容错不丢弃）；非对象项跳过', () => {
   const r = parseReviewVerdict(JSON.stringify({
     blocker: [{ severity: 'crash', file: 'a.ts', line: 1, title: 'x' }, 'not-an-object', 42],

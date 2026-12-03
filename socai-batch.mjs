@@ -12,7 +12,9 @@
  *     depends_on 全 passes:true 的 entry；无 JSON 而 progress.md 有批次表 → Markdown 退路（债 #1，只读）。
  *     B7 起有唯一写行为：json 命中时写 `.socai/S/feature-<id>.prompt.md`（首行 `risk:` / 次行 `tags:`，
  *     外部模式 extractRiskField 只认 ^risk: 行），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 +
- *     `<gate-summary>` 占位 + paradigm_review（bug-memory 范式命中时）——spawn 直接引用，编排者不再拼 prompt。
+ *     paradigm_review（bug-memory 范式命中时）——spawn 直接引用，编排者不再拼 prompt。
+ *     gate-summary 由 verify 落盘 `.socai/<slug>/.review/<feature>.gate-summary.md`（next:review 时），
+ *     给 reviewer 消费；executor prompt 不再带占位。
  *     **仍不 spawn 任何 agent**。stdout 单行 JSON：
  *       {next:"<id>", source:"json", feature:{…}, remaining:N, spawn_prompt_path, paradigm_review?}
  *       / {next:"none", remaining:N} / {next:"<id>", source:"markdown", …}（退路不写 prompt）
@@ -32,6 +34,8 @@
  *     已 commit diff 假绿，lesson socai-whitelist-committed-diff），否则记 gate_skipped:<name> 跳过。
  *     is-high-risk exit 2 = gate 错误（fail）；>300 行为补充信号。
  *     决策 → 自己 append gate / fixer 事件（run-log.sh，schema:2，origin:"batch"，feature 走 --json payload）。
+ *     B2 真值闭环：next:"review" 时自动落盘 `.socai/<slug>/.review/<feature>.gate-summary.md`（已绿 gate
+ *     及耗时 / diff 行数文件数 / risk.rule / warnings）且 stdout 带 `gate_summary_path`；fixer/next 不写不带。
  *
  *   node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]
  *                                     [--verdict-json '<json>'] [--reviewer <id>] [--batch N] [--cwd P]
@@ -218,7 +222,8 @@ export function paradigmHit(bugMemPath) {
  * spawn prompt（B7）：编排者 spawn executor 时直接引用的文件内容。
  * **首行 `risk: high|low`、次行 `tags: …`**——外部模式 socai-backends.mjs 的 extractRiskField
  * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
- * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令 + `<gate-summary>` 占位。
+ * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令。gate-summary 不在此（B2：verify 落盘
+ * `.socai/<slug>/.review/<feature>.gate-summary.md`，next:review 时给 reviewer 消费），prompt 无占位。
  */
 export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = {}) {
   const e = entry || {};
@@ -255,10 +260,6 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
     ...(e.e2e_cmd
       ? [`- e2e_cmd: \`${e.e2e_cmd}\`（commit trailer \`E2E: pass ${e.e2e_cmd}\`）`]
       : ['- e2e_cmd: 无（commit trailer 记 `E2E: n/a`）']),
-    '',
-    '<gate-summary>',
-    '（占位：编排者 verify 后按需补——哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule）',
-    '</gate-summary>',
     '',
   ];
   return lines.join('\n');
@@ -799,6 +800,33 @@ function commitsSince(cwd, base) {
   });
 }
 
+/**
+ * verify 判 next:"review" 时把机械 gate 真值落盘给 reviewer（B2 真值闭环 producer）。
+ * reviewer 读该文件，已绿 gate 不重复演；编排者只透传路径，不转录内容。
+ */
+function writeGateSummary({ slugDir, feature, gates, risk, lines, files, warnings, head, base }) {
+  const dir = path.join(slugDir, '.review');
+  mkdirSync(dir, { recursive: true });
+  const p = path.join(dir, `${feature}.gate-summary.md`);
+  const body = [
+    '<gate-summary>',
+    `feature: ${feature}`,
+    // head/base 锚定行：reviewer 核对与当前 HEAD 不一致 → 真值过期，回落 git diff 自查（防复用旧路径读到过期真值）
+    `head: ${head}`,
+    `base: ${base}`,
+    `diff: ${lines}行/${files}文件`,
+    `risk: ${risk.high ? 'high' : 'low'}${risk.rule ? ` (rule=${risk.rule})` : ''}`,
+    'gates:',
+    // ○ = skipped/n-a（没真跑，不算已绿，reviewer 照常自查）；✓ = 真跑真绿；✗ = 红
+    ...gates.map((g) => `  ${g.exit !== 0 ? '✗' : (g.result === 'skipped' || g.result === 'n/a') ? '○' : '✓'} ${g.name} exit=${g.exit}${g.result ? ` (${g.result})` : ''}${g.ms !== undefined ? ` ${g.ms}ms` : ''}`),
+    ...(warnings.length ? ['warnings:', ...warnings.map((w) => `  ⚠️ ${w}`)] : []),
+    '</gate-summary>',
+    '',
+  ].join('\n');
+  writeFileSync(p, body);
+  return p;
+}
+
 // ---------- verify 主流程 ----------
 
 /**
@@ -1129,6 +1157,18 @@ export async function runVerify(opts, { env, out, err }) {
     next = 'next';
   }
 
+  // --- gate-summary 落盘（producer，B2 真值闭环）：只有 next:"review" 时写并回路径 ---
+  let gateSummaryPath = null;
+  if (next === 'review') {
+    try {
+      const p = writeGateSummary({ slugDir, feature: opts.feature, gates, risk, lines, files, warnings, head, base: opts.base });
+      gateSummaryPath = path.relative(cwd, p); // stdout 给相对路径（.socai/<slug>/…），编排者原样透传给 reviewer
+    } catch (e) {
+      warnings.push(`gate_summary: 写入失败 ${e.message}`);
+      err.write(`⚠️ gate-summary 写入失败（review 照常，reviewer 回落 git diff 自查）: ${e.message}\n`);
+    }
+  }
+
   const failCount = gates.filter((g) => g.exit !== 0).length;
   const gatePayload = {
     schema: 2,
@@ -1172,6 +1212,7 @@ export async function runVerify(opts, { env, out, err }) {
     gates,
     ...(warnings.length ? { warnings } : {}),
     ...(next === 'review' ? { delta_base: opts.base } : {}),
+    ...(gateSummaryPath ? { gate_summary_path: gateSummaryPath } : {}),
   });
   return 0;
 }

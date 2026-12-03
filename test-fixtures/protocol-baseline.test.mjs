@@ -119,9 +119,25 @@ test('B1 reviewer 协议：socai-verdict 围栏 + 四 severity + verdict_path �
   assert.match(reviewer, /delta_base/, 'reviewer.md 须含 delta 模式（只审 delta_base..HEAD 增量）');
   assert.match(reviewer, /10 分钟/, 'reviewer.md 须含 10 分钟时限');
   assert.match(reviewer, /unsure/, '拿不准的降 concern 并标 unsure:true');
-  assert.match(reviewer, /gate-summary/, 'reviewer 须消费 <gate-summary>（gate 已绿的测试缺口不重复报）');
+  assert.match(reviewer, /gate-summary/, 'reviewer 须消费 gate-summary 真值文件（已绿 gate 的测试缺口不重复报）');
   assert.match(reviewer, /file:line/, '保留 file:line 引用铁律');
   assert.match(reviewer, /不改源码/, '保留不改源码铁律');
+});
+
+// --- direction-first-slim B2: 真值闭环（verify 落 gate-summary → 编排者透传 → reviewer 消费） ---
+
+test('B2 真值闭环: SKILL gate_summary_path 透传 + reviewer 4 类集成盲区 + fix/evidence 协议', () => {
+  const reviewer = readFileSync(REVIEWER_PATH, 'utf8');
+  assert.match(SKILL, /gate_summary_path/, 'SKILL 缺 gate_summary_path 透传条文');
+  assert.match(SKILL, /gate-summary\.md/, 'SKILL 缺 gate-summary 文件锚点');
+  assert.ok(SKILL.split('\n').length <= 100, 'SKILL 行数超 100');
+  assert.match(reviewer, /gate_summary_path/, 'reviewer 缺 gate_summary_path 消费说明');
+  assert.match(reviewer, /Mock 遮蔽真实边界/, 'reviewer 缺盲区1 mock');
+  assert.match(reviewer, /生产未接线/, 'reviewer 缺盲区2 接线');
+  assert.match(reviewer, /process\.env/, 'reviewer 缺盲区3 密钥透传');
+  assert.match(reviewer, /位置耦合/, 'reviewer 缺盲区4 位置耦合');
+  assert.match(reviewer, /"fix"/, 'reviewer 缺 fix 字段协议');
+  assert.match(reviewer, /evidence/, 'reviewer 缺 evidence 字段协议');
 });
 
 // --- mechanical-loop B4a: review-done（blocker-only + carry disposition）协议锚点 ---
