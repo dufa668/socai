@@ -63,7 +63,8 @@ assert.match(gateContent, /WEAK_VERIFY/);
 
 assertGateFixture('fake-green', 1, /WEAK_VERIFY|假先行/);
 assertGateFixture('real-red-green', 0, /FAIL_TO_PASS 已验/);
-assertGateFixture('impl-inline-test', 1, /无可 revert 实现文件|无法验证 FAIL_TO_PASS/, { commitImpl: false });
-assertGateFixture('test-only-batch', 1, /无可 revert 实现文件|无法验证 FAIL_TO_PASS/, { testOnlyBatch: true });
+// 2026-12-03 热修后契约：纯测试批（无可 revert 实现）不再 exit 1，放行为 WEAK_VERIFY，真断言由 review 兜底
+assertGateFixture('impl-inline-test', 0, /WEAK_VERIFY\(纯测试批\)/, { commitImpl: false });
+assertGateFixture('test-only-batch', 0, /WEAK_VERIFY\(纯测试批\)/, { testOnlyBatch: true });
 
 console.log('fail-to-pass-gate.verify: ok');

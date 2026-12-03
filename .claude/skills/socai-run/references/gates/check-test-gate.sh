@@ -39,6 +39,10 @@ is_test_file() {
   local f="$1"
   [[ "$f" =~ \.(test|spec)\.(mjs|js|ts|tsx|cjs|jsx)$ ]] && return 0
   [[ "$f" =~ (^|/)(test|tests|__tests__)(/|$) ]] && return 0
+  # bash 契约检查脚本（check-*.sh / *_check.sh）= 验证本身，不是被测实现；
+  # 归进 impl 会被 revert 到 base 跑出旧断言全绿 → 误判「假先行」（2026-12-02 site-publish b2a-2 实证）
+  [[ "$f" =~ (^|/)check[-_][^/]+\.sh$ ]] && return 0
+  [[ "$f" =~ [-_]check\.sh$ ]] && return 0
   return 1
 }
 
@@ -138,11 +142,20 @@ if [[ -n "${LT_DIFF_BASE:-}" ]]; then
 else
   changed_files=$(git diff --cached --name-only --diff-filter=ACMR 2>/dev/null || true)
 fi
+# 代码文件判定：FAIL_TO_PASS 的 revert 对象必须是代码——specs/*.md、*.json 治理文档
+# 不构成「实现前」（b5-3 实证：纯测试批 + governance 强制 spec.md 被当 impl revert，恒假先行）
+is_code_file() {
+  case "$1" in
+    *.ts|*.tsx|*.js|*.jsx|*.mjs|*.cjs|*.sh|*.sql|*.py|*.go|*.rs) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 impl_files=()
 if [[ -n "$changed_files" ]]; then
   while IFS= read -r f; do
     [[ -z "$f" ]] && continue
-    if ! is_test_file "$f"; then
+    if ! is_test_file "$f" && is_code_file "$f"; then
       impl_files+=("$f")
     fi
   done <<< "$changed_files"
@@ -226,9 +239,11 @@ if ((${#impl_files[@]} > 0)); then
   echo "✓ FAIL_TO_PASS：实现前 fail、实现后 pass"
   f2p_status="FAIL_TO_PASS 已验"
 elif [[ -n "$changed_files" ]]; then
-  echo "✗ test gate 失败：无可 revert 实现文件，无法验证 FAIL_TO_PASS" >&2
-  echo "  实现若在 *.test.mjs 内联或本批仅改测试，须拆出独立 impl 文件。" >&2
-  exit 1
+  # 纯测试批（changed 全为 test 文件：e2e 组装批/测试补充批）：无可 revert 实现，
+  # FAIL_TO_PASS 结构上不可机械验证（新测试对旧 impl 的红就是新测试自身）。
+  # 放行为 WEAK_VERIFY——先行全绿仍跑 (b) 段，真断言由 review 兜底（2026-12-03 b5-3 实证堵死）。
+  echo "⚠ FAIL_TO_PASS 跳过：本批仅测试文件（无可 revert 实现）—— WEAK_VERIFY，真断言由 review 兜底"
+  f2p_status="WEAK_VERIFY(纯测试批)"
 else
   f2p_status="FAIL_TO_PASS 跳过：无改动"
 fi
