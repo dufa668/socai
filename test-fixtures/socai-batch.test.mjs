@@ -1047,7 +1047,7 @@ test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts �
     assert.equal(r4.status, 0, r4.stderr);
     const j4 = JSON.parse(r4.stdout);
     assert.equal(j4.next, 'STOP');
-    assert.equal(j4.reason, 'fixer_exhausted');
+    assert.equal(j4.reason, 'fixer_exhausted:review', '双通道：review 类耗尽带通道后缀');
     assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, '封顶 3，第 4 次不记 fixer 事件');
     const progress = readFileSync(path.join(dir, '.socai', 'rd1', 'progress.md'), 'utf8');
     assert.match(progress, /review fix-answer verdict=CONCERNS blocker=1 concern=0 nit=0 next=fixer/, 'progress.md 镜像一行');
@@ -2214,4 +2214,181 @@ test('report 口径修正: schema:1 顶层 diff_lines/files 为 legacy fallback 
   assert.equal(m4.features_total, 0, '组全 neutral → 不进 features（fix 2）');
   assert.equal(m4.first_pass_rate, 'n/a');
   assert.equal(m4.diff_files, 0, '无 files → 0');
+});
+
+// ---------- 双通道 fixer 封顶（复盘 P2-10：gate 修 / blocker 修独立 cap 3） ----------
+
+test('verify: gate 类第 4 次 → STOP fixer_exhausted:gate（此前 verify 路径无 STOP，b6-3 烧 6 轮形态）', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run-gcap', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run-gcap');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\necho "test gate: forced red" >&2\nexit 1\n',
+  });
+  try {
+    const args = ['verify', '--slug', 'run-gcap', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'];
+    for (let i = 1; i <= 3; i += 1) {
+      const r = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+      assert.equal(JSON.parse(r.stdout).next, 'fixer', `第 ${i} 次应仍 fixer`);
+    }
+    const r4 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    assert.equal(r4.status, 0, r4.stderr);
+    const j4 = JSON.parse(r4.stdout);
+    assert.equal(j4.next, 'STOP');
+    assert.equal(j4.reason, 'fixer_exhausted:gate');
+    assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, 'gate 类封顶 3');
+  } finally {
+    cleanup(dir, logRoot, home);
+  }
+});
+
+test('双通道独立：gate 类烧满 3 后，blocker 类 review-done 仍可 fixer（不互相挤占）', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run-dual', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'run-dual');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\necho "test gate: forced red" >&2\nexit 1\n',
+  });
+  try {
+    const vargs = ['verify', '--slug', 'run-dual', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'];
+    for (let i = 0; i < 3; i += 1) runBatch(vargs, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } });
+    // gate 类满 3；换 blocker 类进 review-done → 仍 fixer（旧混计逻辑这里会假耗尽 STOP）
+    const r = runBatch(
+      ['review-done', '--slug', 'run-dual', '--feature', 'fix-answer', '--verdict-json', BLOCKER_VERDICT],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'fixer', 'gate 类耗尽不挤占 blocker 类预算（b6-3 假耗尽修复）');
+    assert.equal(j.attempts, 4, 'attempts 总量含 gate 类（stdout 兼容口径）');
+  } finally {
+    cleanup(dir, logRoot, home);
+  }
+});
+
+// ---------- plan-revise（复盘 P1-9：jq+orig+validator+event 一条命令封装） ----------
+
+test('plan-revise: --whitelist 追加 + orig 重快照 + plan_revise 事件 + validator 全绿', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'pr1', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'pr1');
+  try {
+    const r = runBatch(
+      ['plan-revise', '--slug', 'pr1', '--feature', 'fix-answer', '--whitelist', 'app/feature.js,tests/new.test.js, app/util.mjs'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 单行 JSON');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.ok, true);
+    assert.equal(j.orig_resnapshotted, true);
+    assert.deepEqual(j.whitelist, ['app/feature.js', 'tests/new.test.js', 'app/util.mjs'], '去重追加保序');
+    assert.deepEqual(j.revised.whitelist_added, ['tests/new.test.js', 'app/util.mjs'], '只记新增');
+    const cur = JSON.parse(readFileSync(path.join(dir, '.socai', 'pr1', 'feature_list.json'), 'utf8'));
+    const orig = JSON.parse(readFileSync(path.join(dir, '.socai', 'pr1', 'feature_list.orig.json'), 'utf8'));
+    assert.deepEqual(cur, orig, 'I8：修订后 orig 重快照，tamper 对照保持绿');
+    const ev = readEvents(logRoot, runId).filter((e) => e.type === 'plan_revise');
+    assert.equal(ev.length, 1);
+    assert.equal(ev[0].feature, 'fix-answer');
+    // 修订后 plan-next 仍可跑（validator 兼容）
+    const pn = runBatch(['plan-next', '--slug', 'pr1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(pn.status, 0, pn.stderr);
+    assert.equal(JSON.parse(pn.stdout).next, 'fix-answer');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('plan-revise: --spec-sync-exempt 替换 specs（plans/ 写错的结构性无解 → 一条命令改口径）', () => {
+  const { dir } = mkRedGreenRepo();
+  const badEntry = { ...structuredClone(ENTRY), spec_sync: { specs: ['plans/x.md'] } };
+  writeFeatureList(dir, 'pr2', { entries: [badEntry], orig: [badEntry] });
+  const logRoot = mkTmp('socai-batch-log-');
+  try {
+    const r = runBatch(
+      ['plan-revise', '--slug', 'pr2', '--feature', 'fix-answer', '--spec-sync-exempt', 'plans-only-no-behavior-contract'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const cur = JSON.parse(readFileSync(path.join(dir, '.socai', 'pr2', 'feature_list.json'), 'utf8'));
+    assert.deepEqual(cur[0].spec_sync, { exempt: 'plans-only-no-behavior-contract' });
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('plan-revise: 未知 feature / 无变更参数 → exit 2 不落盘', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'pr3', { orig: [ENTRY] });
+  const before = readFileSync(path.join(dir, '.socai', 'pr3', 'feature_list.json'), 'utf8');
+  try {
+    const r1 = runBatch(['plan-revise', '--slug', 'pr3', '--feature', 'nope', '--whitelist', 'a.mjs'], { cwd: dir });
+    assert.equal(r1.status, 2);
+    const r2 = runBatch(['plan-revise', '--slug', 'pr3', '--feature', 'fix-answer'], { cwd: dir });
+    assert.equal(r2.status, 2);
+    assert.equal(readFileSync(path.join(dir, '.socai', 'pr3', 'feature_list.json'), 'utf8'), before, '失败不改文件');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- resume / anchor（烂尾恢复 + 目标锚定，100x 路线 P3） ----------
+
+test('resume: 从 jsonl+feature_list+progress+carry 重建状态卡（44% 烂尾 run 的恢复入口）', () => {
+  const { dir } = mkRedGreenRepo();
+  const done = { ...structuredClone(ENTRY), id: 'done-1', passes: true, commit: 'abc1234' };
+  writeFeatureList(dir, 'rs1', { entries: [done, ENTRY], orig: [done, ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = execFileSync('bash', [RUN_LOG, 'start', '--slug', 'rs1', '--target-repo', dir,
+    '--goal', '把 answer 改成 42', '--mode', 'auto', '--baseline', 'clean-cut', '--merge', 'keep-branch',
+    '--executor', 'claude/glm-5.3-flash', '--host', 'claude-code'], { encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } }).trim();
+  mkdirSync(path.join(dir, '.socai', 'rs1'), { recursive: true });
+  writeFileSync(path.join(dir, '.socai', 'rs1', 'progress.md'), 'batch_base=deadbeef\n');
+  writeFileSync(path.join(dir, '.socai', 'rs1', 'carry.md'), '- [ ] rs1 fix-answer c1 补测试\n- [~] rs1 fix-answer c2 顺手重构\n');
+  try {
+    const r = runBatch(['resume', '--slug', 'rs1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const card = r.stdout;
+    assert.match(card, /# resume rs1/);
+    assert.match(card, /goal: 把 answer 改成 42/);
+    assert.match(card, /features: 1\/2 passed · next=fix-answer/);
+    assert.match(card, /pending: fix-answer/);
+    assert.match(card, /carry: open 1 \/ defer 1/);
+    assert.match(card, /batch_base: deadbeef/);
+    assert.ok(card.split('\n').length <= 41, `状态卡 ≤40 行，实际 ${card.split('\n').length}`);
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('anchor: goal + 00-master 非目标/Invariants + 进度，≤20 行（防漂移锚定卡）', () => {
+  const { dir } = mkRedGreenRepo();
+  const done = { ...structuredClone(ENTRY), id: 'done-1', passes: true, commit: 'abc1234' };
+  writeFeatureList(dir, 'an1', { entries: [done, ENTRY], orig: [done, ENTRY] });
+  mkdirSync(path.join(dir, '.socai', 'an1'), { recursive: true });
+  writeFileSync(path.join(dir, '.socai', 'an1', '00-master.md'), [
+    '# master', '',
+    '## 目标', '把 answer 改成 42。', '',
+    '## 非目标', '- 不重构 check.js', '- 不引入新依赖', '',
+    '## Invariants', '- test_cmd 必须真跑', '',
+  ].join('\n'));
+  const logRoot = mkTmp('socai-batch-log-');
+  execFileSync('bash', [RUN_LOG, 'start', '--slug', 'an1', '--target-repo', dir, '--goal', 'answer=42'],
+    { encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+  try {
+    const r = runBatch(['anchor', '--slug', 'an1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    const card = r.stdout;
+    assert.match(card, /goal: answer=42/);
+    assert.match(card, /非目标:/);
+    assert.match(card, /不重构 check\.js/);
+    assert.match(card, /Invariants:/);
+    assert.match(card, /progress: 1\/2 · next=fix-answer/);
+    assert.ok(card.split('\n').length <= 21, `锚定卡 ≤20 行，实际 ${card.split('\n').length}`);
+  } finally {
+    cleanup(dir, logRoot);
+  }
 });

@@ -29,9 +29,9 @@ And 收尾只按已选 target 收口（squash 到 target，或 keep-branch 留�
 Given 闸门模式 auto（非 attended）
 When 批循环自跑
 Then 跳过每批 y/n；gate+fixer 自跑；spawn fixer 的唯一触发 = verdict.blocker 非空 ∨ 任一 gate exit≠0（I5，含内置 gate tree_clean/wip_head；concern/nit 永不触发 fixer——reviewer 判 disposition fix-now|accept|defer，只 fix-now 进 carry `- [ ]`，defer 进 `- [~]`，accept 只进事件）
-And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，attempts 真源 = run jsonl 封顶 3）→ delta 重审；concern 按 disposition 落 carry 或只进事件
+And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，双通道封顶——gate:*/blocker:* 各数各的各 3，任一类满 → STOP fixer_exhausted:<类>）→ delta 重审；concern 按 disposition 落 carry 或只进事件
 And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续剩余 feature，finish 拒绝 done（--accept-unreviewed 显式接受）
-And 停点仅四：review BLOCKER 连续未清（并入 fixer 满 3：STOP fixer_exhausted）/ 本批或收尾产物验收失败 / fixer 满 3 / infra_fails≥2
+And 停点仅四：review BLOCKER 连续未清（并入 fixer 类满 3：STOP fixer_exhausted:review）/ 本批或收尾产物验收失败 / 任一 fixer 通道满 3（gate 类 STOP fixer_exhausted:gate）/ infra_fails≥2
 And 不停：仅因 is-high-risk 命中或 risk: high
 And attended 仍每批问 y/n
 ```
@@ -310,7 +310,7 @@ And CLI：node review-verdict.mjs <file> → stdout 解析结果 JSON，ok exit 
 ```GWT
 Given reviewer 已按 B1 协议落盘 verdict（默认 `.socai/<slug>/.review/<feature>.json`，attended 兜底 `--verdict-json '<json>'`）
 When 编排者跑 `node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>] [--reviewer <id>]`
-Then stdout 单行 JSON 的 `next` 即决策（编排者不自己读 JSON 判）：blocker>0 → `fixer`（append fixer 事件 reason=blocker:<ids>，attempts 真源 = jsonl 含 gate 触发的 fixer 事件数，>3 → `next:"STOP"` reason=fixer_exhausted 且不再记 fixer 事件）；blocker==0 → `next`
+Then stdout 单行 JSON 的 `next` 即决策（编排者不自己读 JSON 判）：blocker>0 → `fixer`（append fixer 事件 reason=blocker:<ids>，review 类 attempts 真源 = jsonl 里 blocker:* 事件数，>3 → `next:"STOP"` reason=fixer_exhausted:review 且不再记 fixer 事件）；blocker==0 → `next`
 And concern disposition（parser 校验枚举 fix-now|accept|defer，缺省/非法 → defer + warning no-disposition|invalid-disposition）：fix-now → carry.md 记 `- [ ]`；defer → `- [~]`；accept → 只进事件不进 carry
 And carry 行格式 `- [ ]|[~] [<feature>] <id> <severity> <file:line> <title>`；`[x]` 由 sweep feature 收工划；同 feature+id 去重不重复追加
 And review 事件由 review-done 直写：`{schema:2, origin:"batch", feature, verdict, blocker/concern/nit, topics≤5（verdict 顶层 topics 优先，缺省从 finding 标题机械派生）, delta（本 run 该 feature 之前的 review 事件数，0=全量首审）, reviewer, next, attempts?}`；progress.md 镜像一行

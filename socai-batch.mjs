@@ -42,8 +42,8 @@
  *     reviewer 交卷后的机械消费（B4a，I5 blocker-only）。verdict 来源：
  *     `--verdict-file`（默认 `.socai/S/.review/<feature>.json`，reviewer 按 B1 协议 Bash 落盘）
  *     > `--verdict-json`（attended 兜底；文件缺失或解析失败时回落）> 解析失败 → review_unavailable。
- *     决策表：blocker>0 → fixer 事件 reason=blocker:<ids>（attempts 真源 = jsonl 含 gate 触发的，>3 → STOP
- *     fixer_exhausted）；concern disposition（fix-now → carry `- [ ]` / defer → `- [~]` / accept → 只进事件）
+ *     决策表：blocker>0 → fixer 事件 reason=blocker:<ids>（review 类 attempts 真源 = jsonl blocker:* 计数，
+ *     >3 → STOP fixer_exhausted:review）；concern disposition（fix-now → carry `- [ ]` / defer → `- [~]` / accept → 只进事件）
  *     → next；APPROVE → next。review_unavailable（I12）不计 infra_fails：第 1 次 → review_retry（全量），
  *     第 2 次 → carry 追加 `⚠️ review_unavailable <feature>` + next（不 STOP）。
  *     自己 append review 事件（schema:2：verdict/blocker/concern/nit/topics≤5/delta/reviewer）+
@@ -100,12 +100,16 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = [
   '用法: node socai-batch.mjs plan-next --slug S [--cwd P]',
+  '      node socai-batch.mjs plan-revise --slug S --feature <id> [--whitelist "f1,f2"]',
+  '                                      [--spec-sync-exempt <token>] [--cwd P]',
   '      node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]',
   '                                 [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]',
   '      node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]',
   '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
   '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
   '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
+  '      node socai-batch.mjs resume --slug S [--cwd P]   （烂尾恢复状态卡，≤40 行，只读）',
+  '      node socai-batch.mjs anchor --slug S [--cwd P]   （每批 goal/非目标/invariants 锚定卡，≤20 行，只读）',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
 ].join('\n');
 
@@ -142,6 +146,7 @@ function writeJson(out, obj) {
 
 const FLAG_KEYS = new Set([
   'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
+  'whitelist', 'spec-sync-exempt', // plan-revise（whitelist 逗号分隔多文件）
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
   'run', 'all', 'last', // report (B8)
@@ -464,7 +469,7 @@ function readRunId(env, slug) {
  * 传 feature 时只数该 feature 的（cap 语义 = skill「每批 N」per-batch 封顶，2026-12-02 修正：
  * run 级总量对多批计划不可行——一个复杂批就能烧光全局预算，后续批一律 STOP 假阳性）。
  */
-export function countFixerEvents(env, slug, feature = null) {
+export function countFixerEvents(env, slug, feature = null, klass = null) {
   const runId = readRunId(env, slug);
   if (!runId) return 0;
   try {
@@ -475,6 +480,10 @@ export function countFixerEvents(env, slug, feature = null) {
         const e = JSON.parse(l);
         if (e.type !== 'fixer') return false;
         if (feature && e.feature !== feature) return false;
+        // 双通道（复盘 P2-10，b6-3 假耗尽形态）：gate 修复（reason=gate:*）与 review 修复
+        //（reason=blocker:*）独立计数——混计让「gate 折腾 4 轮 + review 2 轮」提前假耗尽。
+        if (klass === 'gate') return String(e.reason || '').startsWith('gate:');
+        if (klass === 'review') return String(e.reason || '').startsWith('blocker:');
         return true;
       } catch { return false; }
     }).length;
@@ -719,9 +728,11 @@ export function runReviewDone(opts, { env, out, err }) {
   const carryAdds = [];
   if (blockers.length > 0) {
     attempts = attemptsNow + 1;
-    if (attempts > FIXER_CAP) {
+    // 双通道封顶（复盘 P2-10）：review 类修复只数 blocker:* 前缀，与 gate 类各自 cap 3
+    const reviewAttempts = countFixerEvents(env, opts.slug, opts.feature, 'review') + 1;
+    if (reviewAttempts > FIXER_CAP) {
       next = 'STOP';
-      reason = 'fixer_exhausted';
+      reason = 'fixer_exhausted:review';
     } else {
       next = 'fixer';
       reason = `blocker:${blockers.map((b) => b.id).join(',')}`;
@@ -1153,9 +1164,16 @@ export async function runVerify(opts, { env, out, err }) {
   let reason;
   let attempts;
   if (fail) {
-    next = 'fixer';
-    reason = `gate:${fail}`;
-    attempts = countFixerEvents(env, opts.slug, opts.feature) + 1; // 真源 = jsonl（per-feature cap）
+    attempts = countFixerEvents(env, opts.slug, opts.feature) + 1; // 真源 = jsonl（per-feature，总量进 stdout）
+    // 双通道封顶（复盘 P2-10）：gate 类修复独立 cap——此前 verify 路径无 STOP，b6-3 烧 6 轮的形态
+    const gateAttempts = countFixerEvents(env, opts.slug, opts.feature, 'gate') + 1;
+    if (gateAttempts > FIXER_CAP) {
+      next = 'STOP';
+      reason = 'fixer_exhausted:gate';
+    } else {
+      next = 'fixer';
+      reason = `gate:${fail}`;
+    }
   } else if (risk.high) {
     next = 'review';
   } else {
@@ -1625,6 +1643,208 @@ export function runFinish(opts, { env, out, err }) {
     ...(promptPath ? { prompt: promptPath } : {}),
     ...(opts.reason ? { reason: opts.reason } : {}),
   });
+  return 0;
+}
+
+// ---------- plan-revise / resume / anchor：修订封装 + 烂尾恢复 + 目标锚定 ----------
+
+/**
+ * plan-revise（复盘 P1-9）：一条命令完成 plan 修订——此前 14 次「jq 改两份 JSON + 重派生 orig +
+ * validator + 事件」全手拼，whitelist/spec_sync 预估不足返工占 gate 失败 9/24。
+ * 安全序：读 → 改 → validateFeatureList(initial:false) → 全绿才落盘（list + orig 同步重快照，I8）
+ * → plan_revise 事件。校验失败 exit 1 不写（不留半改状态）。
+ * stdout：单行 JSON {ok, feature, whitelist, spec_sync, orig_resnapshotted, revised}。
+ */
+export function runPlanRevise(opts, { env, out, err }) {
+  if (!opts.slug || !opts.feature) {
+    err.write(`${USAGE}\nplan-revise: 缺 --slug / --feature\n`);
+    return 2;
+  }
+  const whitelistAdds = typeof opts.whitelist === 'string'
+    ? opts.whitelist.split(',').map((x) => x.trim()).filter(Boolean)
+    : [];
+  const exemptToken = typeof opts['spec-sync-exempt'] === 'string' ? opts['spec-sync-exempt'].trim() : '';
+  if (whitelistAdds.length === 0 && !exemptToken) {
+    err.write(`${USAGE}\nplan-revise: 至少给 --whitelist "f1,f2" 或 --spec-sync-exempt <token> 之一\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(dir, 'feature_list.json');
+  const origPath = path.join(dir, 'feature_list.orig.json');
+  if (!existsSync(flPath)) {
+    err.write(`plan-revise: 无 ${flPath}（先跑 initializer 产 feature_list）\n`);
+    return 2;
+  }
+  let data;
+  try {
+    data = JSON.parse(readFileSync(flPath, 'utf-8'));
+  } catch (e) {
+    err.write(`plan-revise: feature_list.json 不是合法 JSON: ${e.message}\n`);
+    return 2;
+  }
+  const entry = Array.isArray(data) ? data.find((e) => e && e.id === opts.feature) : null;
+  if (!entry) {
+    err.write(`plan-revise: feature ${opts.feature} 不在 feature_list.json\n`);
+    return 2;
+  }
+
+  const revised = {};
+  if (whitelistAdds.length > 0) {
+    const cur = Array.isArray(entry.whitelist) ? entry.whitelist : [];
+    const merged = [...cur];
+    for (const f of whitelistAdds) if (!merged.includes(f)) merged.push(f);
+    entry.whitelist = merged;
+    revised.whitelist_added = whitelistAdds.filter((f) => !cur.includes(f));
+  }
+  if (exemptToken) {
+    entry.spec_sync = { exempt: exemptToken };
+    revised.spec_sync = { exempt: exemptToken };
+  }
+
+  // 校验全绿才落盘（改完的整表必须仍合法——中途坏表会让 plan-next/verify 拒跑）
+  const v = validateFeatureList(data, { initial: false });
+  for (const msg of v.errors) err.write(`error: ${msg}\n`);
+  for (const msg of v.warnings) err.write(`warning: ${msg}\n`);
+  if (!v.ok) {
+    err.write(`plan-revise: 修订后校验失败（errors=${v.errors.length}），未落盘\n`);
+    return 1;
+  }
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(flPath, `${JSON.stringify(data, null, 2)}\n`);
+    // I8：任何 entry 改动必须重新快照 orig——current/orig 同步改，tamper 对照保持绿
+    writeFileSync(origPath, `${JSON.stringify(data, null, 2)}\n`);
+  } catch (e) {
+    err.write(`plan-revise: 落盘失败: ${e.message}\n`);
+    return 1;
+  }
+  logEvent('plan_revise', {
+    schema: 2, origin: 'batch', feature: opts.feature, revised,
+  }, { slug: opts.slug, batch: opts.batch, cwd, env, err });
+  mirrorProgress(dir, `plan-revise ${opts.feature} ${JSON.stringify(revised)}`, err);
+  writeJson(out, {
+    ok: true, feature: opts.feature,
+    whitelist: entry.whitelist || null,
+    spec_sync: entry.spec_sync || null,
+    orig_resnapshotted: true,
+    revised,
+  });
+  return 0;
+}
+
+/** slug 目录（resume/anchor/plan-revise 共用；plan-revise 提前用了，抽出来防三处漂移）。 */
+function slugDirOf(cwd, slug) {
+  return path.join(cwd, '.socai', slug);
+}
+
+/** 从 00-master.md 抽指定小节（目标/非目标/Invariants）正文，cap maxLines；缺文件/缺节 → null。 */
+function masterSection(dir, headingRe, maxLines = 4) {
+  try {
+    const text = readFileSync(path.join(dir, '00-master.md'), 'utf-8');
+    const lines = text.split('\n');
+    const start = lines.findIndex((l) => /^#{1,3}\s/.test(l) && headingRe.test(l));
+    if (start < 0) return null;
+    const body = [];
+    for (let i = start + 1; i < lines.length && body.length < maxLines; i += 1) {
+      if (/^#{1,3}\s/.test(lines[i])) break;
+      if (lines[i].trim()) body.push(lines[i].trim());
+    }
+    return body.length ? body : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * resume（复盘 P3 / 100x 路线 P3）：烂尾恢复状态卡，≤40 行，只读（44% run 无 finish——
+ * 每个都是已烧 token 的 100% 浪费；此前靠 progress.md 自由文本 + 人肉对账）。
+ * 源：run jsonl（run_start / 最后 gate / fixer 计数）+ feature_list.json（passes/next）
+ * + progress.md（batch_base）+ carry.md（open/defer）。stdout 人读卡（文本，非 JSON）。
+ */
+export function runResume(opts, { env, out, err }) {
+  if (!opts.slug) {
+    err.write(`${USAGE}\nresume: 缺 --slug\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = slugDirOf(cwd, opts.slug);
+  const lines = [];
+  const runId = readRunId(env, opts.slug);
+  const events = runId ? (readEvents(env, opts.slug) || []) : [];
+  lines.push(`# resume ${opts.slug}${runId ? ` — ${runId}` : '（无活跃 run 指针，读 .socai 脚手架）'}`);
+  const start = events.find((e) => e.type === 'run_start');
+  if (start) {
+    lines.push(`goal: ${start.goal || '(未记)'}`);
+    lines.push(`mode=${start.mode || '?'} baseline=${start.baseline || '?'} merge=${start.merge || '?'} executor=${start.executor || '?'} host=${start.host || '?'}`);
+  }
+  const lastGate = [...events].reverse().find((e) => e.type === 'gate');
+  if (lastGate) {
+    lines.push(`last gate: feature=${lastGate.feature ?? '?'} next=${lastGate.next ?? '?'}${lastGate.reason ? ` reason=${lastGate.reason}` : ''}`);
+  }
+  const gateFix = countFixerEvents(env, opts.slug, null, 'gate');
+  const reviewFix = countFixerEvents(env, opts.slug, null, 'review');
+  if (gateFix || reviewFix) lines.push(`fixer: gate 类 ${gateFix} 轮 / review 类 ${reviewFix} 轮（各自 cap ${FIXER_CAP}）`);
+  const reviews = events.filter((e) => e.type === 'review' && e.verdict);
+  if (reviews.length) lines.push(`review: ${reviews.length} 条 verdict，最后 ${reviews[reviews.length - 1].verdict}`);
+
+  const flPath = path.join(dir, 'feature_list.json');
+  if (existsSync(flPath)) {
+    try {
+      const data = JSON.parse(readFileSync(flPath, 'utf-8'));
+      const passed = data.filter((e) => e.passes === true);
+      const next = selectNextEntry(data);
+      lines.push(`features: ${passed.length}/${data.length} passed · next=${next ? next.id : 'none'}`);
+      const pending = data.filter((e) => !e.passes).slice(0, 8).map((e) => e.id);
+      if (pending.length) lines.push(`pending: ${pending.join(', ')}${data.filter((e) => !e.passes).length > 8 ? ' …' : ''}`);
+    } catch (e) {
+      lines.push(`features: feature_list.json 解析失败（${e.message}）`);
+    }
+  } else {
+    lines.push('features: 无 feature_list.json（markdown 退路 run——查 progress.md 批次表）');
+  }
+  const carry = carryStats(path.join(dir, 'carry.md'));
+  if (carry.exists && (carry.open.length || carry.deferred || carry.unreviewed.length)) {
+    lines.push(`carry: open ${carry.open.length} / defer ${carry.deferred} / ⚠️ ${carry.unreviewed.length}`);
+  }
+  try {
+    const prog = readFileSync(path.join(dir, 'progress.md'), 'utf-8').split('\n').filter((l) => l.includes('batch_base='));
+    if (prog.length) lines.push(`batch_base: ${prog[prog.length - 1].trim().replace(/^.*?batch_base=/, '').split(/\s/)[0]}（progress.md 最后一条）`);
+  } catch { /* 无 progress.md 静默 */ }
+  lines.push('恢复动作：编排者读 progress.md 对齐叙事 → plan-next 续跑；carry open ≠ 0 → 收尾前 sweep 清零');
+  for (const l of lines.slice(0, 40)) out.write(`${l}\n`);
+  return 0;
+}
+
+/**
+ * anchor（100x 路线 P3）：每批边界机械输出 ≤20 行 goal/非目标/invariants 锚定卡——
+ * 编排者 context 压缩后只剩 progress.md，goal 锚不在场 = 长任务漂移的温床。~200 token/批。
+ * 源：run_start.goal + 00-master.md 小节 + feature_list 进度。只读。
+ */
+export function runAnchor(opts, { env, out, err }) {
+  if (!opts.slug) {
+    err.write(`${USAGE}\nanchor: 缺 --slug\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = slugDirOf(cwd, opts.slug);
+  const lines = [`# anchor ${opts.slug}`];
+  const events = (() => { try { return readEvents(env, opts.slug) || []; } catch { return []; } })();
+  const start = events.find((e) => e.type === 'run_start');
+  lines.push(`goal: ${start && start.goal ? start.goal : '(run_start 无 goal——以 00-master 为准)'}`);
+  const nonGoals = masterSection(dir, /非目标|non-?goals?/i);
+  if (nonGoals) lines.push('非目标:', ...nonGoals.map((l) => `  ${l}`));
+  const inv = masterSection(dir, /invariants?|不变量/i);
+  if (inv) lines.push('Invariants:', ...inv.map((l) => `  ${l}`));
+  const flPath = path.join(dir, 'feature_list.json');
+  if (existsSync(flPath)) {
+    try {
+      const data = JSON.parse(readFileSync(flPath, 'utf-8'));
+      const next = selectNextEntry(data);
+      lines.push(`progress: ${data.filter((e) => e.passes === true).length}/${data.length} · next=${next ? next.id : 'none'}`);
+    } catch { /* 坏表静默——resume 会报 */ }
+  }
+  for (const l of lines.slice(0, 20)) out.write(`${l}\n`);
   return 0;
 }
 
@@ -2556,7 +2776,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const err = hooks.stderr || process.stderr;
 
   const [cmd, ...rest] = argv;
-  if (cmd !== 'plan-next' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report') {
+  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor') {
     err.write(`${USAGE}\n`);
     return 2;
   }
@@ -2569,9 +2789,12 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     return 2;
   }
   if (cmd === 'plan-next') return runPlanNext(opts, { env, out, err });
+  if (cmd === 'plan-revise') return runPlanRevise(opts, { env, out, err });
   if (cmd === 'verify') return runVerify(opts, { env, out, err });
   if (cmd === 'review-done') return runReviewDone(opts, { env, out, err });
   if (cmd === 'report') return runReport(opts, { env, out, err });
+  if (cmd === 'resume') return runResume(opts, { env, out, err });
+  if (cmd === 'anchor') return runAnchor(opts, { env, out, err });
   return runFinish(opts, { env, out, err });
 }
 
