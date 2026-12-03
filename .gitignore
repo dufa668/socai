@@ -22,3 +22,6 @@ node_modules/
 
 # Python 字节码噪音
 __pycache__/
+
+# 产品介绍片（网页动效 demo + 渲染产物）
+.video/

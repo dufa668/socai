@@ -35,6 +35,14 @@
 |------|------|----------|
 | 脏树 `/socai auto` 收尾把无关 WIP squash 灌进 main | 开工未钉 baseline / merge target，默认 squash 回 main 且 auto 旧语义「高风险才 pause」 | `node --test test-fixtures/protocol-baseline.test.mjs`；progress.md 须有 `baseline=` + `merge=` |
 
+## lexi-sites / obs-db-exporters
+
+| 症状 | 根因 | 验证手段 |
+|------|------|----------|
+| 自定义指标整个消失（Grafana/消费方 No data），exporter 默认指标正常 | postgres-exporter 自定义查询 label 集合在结果集中不唯一（pg_stat_statements 主键 (userid,dbid,queryid)，只选 queryid 跨库必撞），client_golang 判重丢弃**整条 collector** | `curl :9187/metrics \| grep <metric>` 为 0 行 + `docker logs <exporter> \| grep -i duplicate`；对照 `SELECT count(*) FROM (SELECT queryid FROM pg_stat_statements GROUP BY 1 HAVING count(*)>1)` |
+| 按 PR 正文 scp 部署 exporter 配置失败/落错地方 | 部署位置权威源是文件头注释+README（`/data/obs-db-exporters/`），PR 正文手写命令可能过时（如 `/opt/`） | `ls -d /data/obs-db-exporters`；以 git 内文件头为准，不信任 PR 正文 |
+| big-1 活体验证时 curl 打印 `Enter host password for user '<base64串>'` 后空响应，凭据疑似泄露 | `LEXI_OPS_BASIC` 存的是**裸 base64**（`Authorization: Basic` 头专用），塞给 `curl -u` 被当 username-only，curl 回显该串并等密码 | 一律 `-H "Authorization: Basic $LEXI_OPS_BASIC"` + `-k`（网关内网 CA）；若已回显立即轮换（big-1 `.env.local` 与 `/home/lexi/lexi-test/agent.env.local` 两处，KEY-MATRIX 同步义务） |
+
 ## crew / packages/common 数据库迁移
 
 | 症状 | 根因 | 验证手段 |
