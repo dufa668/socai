@@ -145,6 +145,15 @@ export function validateFeatureList(obj, { initial = true } = {}) {
       if (hasSpecs === hasExempt) {
         errors.push(`${who}: spec_sync 必须二选一：非空 {specs:[…]} 或 {exempt:token}`);
       }
+      // 口径钉死（复盘 2026-12-02 §4）：check-spec-sync 只认 specs/ 前缀——initializer 把
+      // plans/ 计划文档写进 specs，executor 侧结构性无解（tamper 对照锁死两份 JSON）。
+      // 计划文档用 {exempt:token}，正式行为契约才进 specs/。
+      if (hasSpecs) {
+        const bad = s.specs.filter((x) => !String(x).trim().startsWith('specs/'));
+        if (bad.length) {
+          errors.push(`${who}: spec_sync.specs 只认 specs/ 前缀（plans/ 等计划文档走 {exempt:token}）: ${bad.join(', ')}`);
+        }
+      }
     }
 
     // 非 trivial（risk:high）必填 whitelist + spec_sync：B3 verify 从 entry 合成 gate 参数

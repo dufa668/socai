@@ -110,6 +110,8 @@ rust_fail_to_pass_observed() {
 }
 
 # (a) 检查 diff 无新增 skip
+#     注释行排除（复盘 2026-12-02 §4-①）：^\+ 后接 // # * /* <!-- -- 起始的行不咬——
+#     「// 旧例曾用 it.skip」字面进注释造成 3 次假失败、每次白烧一轮 fixer。
 if [[ -n "${LT_DIFF_BASE:-}" ]]; then
   diff_u0=$(git diff "${LT_DIFF_BASE}"..HEAD -U0)
 else
@@ -117,6 +119,7 @@ else
 fi
 new_skips=$(echo "$diff_u0" \
   | grep -E '^\+' \
+  | grep -vE '^\+[[:space:]]*(//|#|\*|/\*|<!--|--)' \
   | grep -E '\.(skip|todo)\(|it\.skip|test\.skip|describe\.skip|\.skip\(' \
   || true)
 

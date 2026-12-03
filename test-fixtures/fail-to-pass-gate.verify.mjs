@@ -66,5 +66,8 @@ assertGateFixture('real-red-green', 0, /FAIL_TO_PASS 已验/);
 // 2026-12-03 热修后契约：纯测试批（无可 revert 实现）不再 exit 1，放行为 WEAK_VERIFY，真断言由 review 兜底
 assertGateFixture('impl-inline-test', 0, /WEAK_VERIFY\(纯测试批\)/, { commitImpl: false });
 assertGateFixture('test-only-batch', 0, /WEAK_VERIFY\(纯测试批\)/, { testOnlyBatch: true });
+// 注释字面含 skip 不咬（复盘 2026-12-02 §4-①：「// 旧例 it.skip」曾 3 次假失败白烧 fixer）；真 skip 仍拦
+assertGateFixture('comment-skip-literal', 0, /WEAK_VERIFY\(纯测试批\)/, { testOnlyBatch: true });
+assertGateFixture('real-skip-added', 1, /检测到新增 skip/, { testOnlyBatch: true });
 
 console.log('fail-to-pass-gate.verify: ok');

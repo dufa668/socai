@@ -24,7 +24,8 @@
  * 退出码：0=结果在 stdout（编排者读）/ 1=模型挂了（降级建议在 stderr）/ 2=参数/配置错
  * stdout/stderr 分离：结果走 stdout，心跳/降级日志走 stderr；编排者只读 stdout，勿 2>&1。
  *
- * 默认超时：exec=3600；plan-review / diff-review=600（审稿不跟 exec 一起拉长）。
+ * 默认超时：exec=3600；plan-review=600；diff-review 无显式 --timeout 时按 diff 行数自适应
+ * （2.5s/行 + 60s，cap 1800——见 adaptiveReviewTimeoutSec；spike 2026-12-03 实测基线）。
  */
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -58,6 +59,17 @@ export function defaultTimeoutSec(cmd) {
   return cmd === 'exec' ? 3600 : 600;
 }
 
+/**
+ * diff-review 自适应超时（秒）：无显式 --timeout 时按 diff 行数给预算。
+ * 实测基线（spike 2026-12-03，同 250 行 diff）：GLM 经 dsh 723s（≈2.9s/行）、codex/gpt-5.5
+ * 195s（≈0.78s/行）——按 2.5s/行 + 60s 底取保守值，cap 1800s；capDiff 500 行封顶 → 最大
+ * 1310s，最慢档仍有余量。600s 固定值曾把 723s 的真干活饿死成「超时零输出」（0/72 全灭根因）。
+ */
+export function adaptiveReviewTimeoutSec(diffLineCount) {
+  const n = Number.isFinite(diffLineCount) && diffLineCount > 0 ? diffLineCount : 0;
+  return Math.min(1800, 60 + Math.round(2.5 * n));
+}
+
 /** 原生 executor 模式：未配外部 backend（deepseek/cursor/codex/claude-glm/dsh）→ glm 会话 subagent。 */
 export function isNativeExecutorMode(env = process.env) {
   if (envGet('EXECUTOR_BACKEND', env)) return false;
@@ -75,8 +87,9 @@ export function warnTheaterRisk(executorRt, reviewerRt, err, { nativeExecutor = 
   const ef = nativeExecutor ? NATIVE_SESSION_FAMILY : backendFamily(eb);
   const rf = backendFamily(rb);
   if (!ef || !rf || ef !== rf) return false;
-  // 同一 dsh harness、两个不同 model（如 GLM vs Qwen）算跨模型，不是 theater
-  if (eb === 'dsh' && rb === 'dsh') {
+  // 同一 backend、两个不同 model 算跨模型分层，不是 theater（原 dsh 专属豁免泛化：
+  // 单 backend 分层路由是常态——claude glm-5.3-flash 执行 / glm-5.4 审，spike 2026-12-03）
+  if (eb === rb) {
     const em = executorRt?.model;
     const rm = reviewerRt?.model;
     if (em && rm && em !== rm) return false;
@@ -368,11 +381,13 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     slug = null;
   }
   const timeoutArg = rest.find((f) => f.startsWith('--timeout'));
-  const timeoutSec = timeoutArg ? Number(timeoutArg.split('=')[1]) : defaultTimeoutSec(cmd);
-  if (!Number.isFinite(timeoutSec)) {
+  const explicitTimeoutSec = timeoutArg ? Number(timeoutArg.split('=')[1]) : null;
+  if (timeoutArg && !Number.isFinite(explicitTimeoutSec)) {
     err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600]\n');
     return 2;
   }
+  // diff-review 无显式 --timeout 时在拿到 diff 后按行数自适应（见 adaptiveReviewTimeoutSec）
+  let timeoutSec = explicitTimeoutSec ?? defaultTimeoutSec(cmd);
   const riskArg = rest.find((f) => f.startsWith('--risk='));
   const riskFlag = riskArg ? riskArg.split('=')[1] : null;
   const risk = riskFlag === 'high' || riskFlag === 'low' ? riskFlag : null;
@@ -461,6 +476,12 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     if (!diffText.trim()) {
       err.write(`[socai-call] diff ${base}..${head} 为空（无改动或 ref 不存在）。\n`);
       return 2;
+    }
+    // 自适应预算（spike 2026-12-03）：600s 固定值曾把 723s 的真干活饿死成「超时零输出」。
+    if (explicitTimeoutSec == null) {
+      const diffLines = diffText.split('\n').length;
+      timeoutSec = adaptiveReviewTimeoutSec(diffLines);
+      err.write(`[socai-call] diff ${diffLines} 行 → 自适应超时 ${timeoutSec}s（--timeout=N 显式覆盖）\n`);
     }
     prompt = buildDiffReviewPrompt(diffText, base, head, { jsonFormat });
     dims = DIFF_REVIEW_DIMS;

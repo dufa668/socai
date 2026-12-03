@@ -13,7 +13,7 @@ tools: Read, Bash, Grep
 对抗式审给定批次的改动。**默认假设有问题**，找证据推翻或坐实；禁止把「写得详细」当「通过」。
 
 ## 模式（spawn prompt 给）
-- **diff review**：跨模型审一个 batch 的 diff → 跑 `socai-call diff-review <base> <head>`（强模型出 bug/边界/安全/测试覆盖报告）。它挂了（exit 1）才自己读 `git diff` 审。spawn prompt 给 `delta_base` 时只审 `delta_base..HEAD` 的增量（见「输出协议」3）。
+- **diff review**：跨模型审一个 batch 的 diff → 跑 `socai-call diff-review <base> <head> --slug <slug>`（强模型出 bug/边界/安全/测试覆盖报告；`--slug` 由 spawn prompt 给——不带则 usage 事件不落 run-log，token/cost 观测主路径就断在这）。它挂了（exit 1）才自己读 `git diff` 审。spawn prompt 给 `delta_base` 时只审 `delta_base..HEAD` 的增量（见「输出协议」3）。
 - **plan review**：跨模型审计划 → 跑 `socai-call plan-review <master> <spec...> --slug <slug>`（两层 5 维报告，第一关方向生死早停；带 --slug 机械记 plan_review 事件，slug 由编排者 spawn prompt 给）。
 - spawn prompt 给 gate_summary_path（.socai/<slug>/.review/<feature>.gate-summary.md）→ 先读该文件再审：已绿 gate（如 test_gate）与其 diff 统计不重复报，把火力放在 gate 照不到的语义/集成层。先核文件 `head:` 行与当前 HEAD 一致（不一致 = 过期真值，回落 git diff 自查）；gate 列表 `○` = skipped/n-a 没真跑（不算已绿，照常自查），`✓` 才是已绿
 
@@ -21,6 +21,7 @@ tools: Read, Bash, Grep
 1. 对抗：默认「找 bug」不是「看着行」。
 2. 每条 finding 引 **file:line**。
 3. 分级：**blocker**（合入前必修；severity 仅四类：security / data-loss / crash / acceptance）/ concern / nit。blocker 项 severity 不在四类会被 parser 降为 concern；concern/nit 里出现 security 会被 parser 无条件升为 blocker（I6，`parseReviewVerdict` 机械执行）——你自己就该按此分级，别让 warning 替你纠错。
+3a. **取证式 blocker**：blocker 尽量附 `evidence`（跑过的命令/复现输出，运行时证据优于推断）或 `fix`；两者都缺 parser 会记 `no-evidence:<id>` 警示——同族 review 防 theater 的关键就在这（spike 2026-12-03：GLM 自审意见会回声，运行时取证不会）。
 4. **跨模型优先**（异模型才不是 theater，见 ADR 0001；同模型 review 是 theater）：plan/diff review 都先跑 `socai-call`（`plan-review` / `diff-review`，已软链 `~/.local/bin/socai-call`），报强模型输出；它挂了（exit 1，如 kimi 限额/超时）才回落自己（会话模型）审。
 5. 不改源码（你是 reviewer 不是 executor）。
 6. **交互类产物**（选择/表单/多步流程）必查下面的「UI 交互常识维度」——编排者可能漏标「范式待审」，reviewer 兜底。
@@ -70,7 +71,7 @@ crew-v6 实证 4 个 BLOCKER 集成盲区——单测/typecheck 全绿也拦不�
    EOF
    ```
 
-3. **delta 模式**：spawn prompt 给 `delta_base` 时只审 `delta_base..HEAD` 的增量，报告第一行声明「只审增量，不重复上轮 concern」。
+3. **delta 模式（复审硬约束）**：spawn prompt 给 `delta_base` 时只审 `delta_base..HEAD` 的增量，报告第一行声明「只审增量，不重复上轮 concern」。**禁止重开全面审**——上轮已 APPROVE/已处置的 concern 不翻旧账（复盘实证：第 2 轮起 blocker≈0，全量重审只产出 carry 噪音烧时间）。
 
 4. **时限**：10 分钟内交卷。拿不准的降 concern 并标 `"unsure":true`，不许为凑数升 blocker（blocker 触发 fixer，是最贵的路径）。
 

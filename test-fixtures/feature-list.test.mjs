@@ -168,3 +168,19 @@ test('CLI：非法 JSON 文件 → exit 1；缺参数 → exit 2；文件不存�
   assert.equal(runCli(null).status, 2, '缺参数 → exit 2');
   assert.equal(runCli('no-such.json').status, 2, '文件不存在 → exit 2');
 });
+
+test('spec_sync 口径（复盘 2026-12-02 §4）：specs 只认 specs/ 前缀，plans/ 等计划文档走 exempt', () => {
+  const base = {
+    id: 'a', title: 't', steps: ['s'], test_cmd: 'node --test a.test.mjs',
+    risk: 'high', passes: false, whitelist: ['a.mjs'],
+  };
+  const bad = validateFeatureList([{ ...base, spec_sync: { specs: ['plans/x.md', 'specs/ok.spec.md'] } }]);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.some((e) => e.includes('specs/ 前缀') && e.includes('plans/x.md')), `实际 errors: ${JSON.stringify(bad.errors)}`);
+
+  const good = validateFeatureList([{ ...base, spec_sync: { specs: ['specs/ok.spec.md'] } }]);
+  assert.equal(good.ok, true, `specs/ 前缀应通过，实际 errors: ${JSON.stringify(good.errors)}`);
+
+  const exempt = validateFeatureList([{ ...base, spec_sync: { exempt: 'plans-only-no-behavior-contract' } }]);
+  assert.equal(exempt.ok, true, '计划文档用 exempt 是正路');
+});

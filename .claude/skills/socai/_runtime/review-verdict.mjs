@@ -166,6 +166,14 @@ function normalizeVerdict(obj) {
   }
 
   const finalBlocker = [...blocker, ...upgraded];
+
+  // 取证式约束（spike 2026-12-03）：blocker 既无 evidence 也无 fix → 记 no-evidence:<id> 警示。
+  // 只警示不降级——裸标题真捕获（如 GPT-5.5 逮的「生产未传 --slug」blocker 只有 title+file:line）
+  // 不能误杀；警示供 review-done/编排者核对 theater 型 blocker（言之凿凿无证据）。
+  for (const f of finalBlocker) {
+    if (!f.evidence && !f.fix) warnings.push(`no-evidence:${f.id}`);
+  }
+
   const computed = finalBlocker.length > 0 ? 'CONCERNS' : 'APPROVE';
   const declared = typeof obj.verdict === 'string' ? obj.verdict.trim().toUpperCase() : '';
   if (declared && declared !== 'APPROVE' && declared !== 'CONCERNS') {

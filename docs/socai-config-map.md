@@ -36,14 +36,16 @@
 ```json
 {
   "roles": {
-    "planner":  { "backend": "claude-glm", "model": "glm-5.2" },
-    "executor": { "backend": "cursor", "model": "composer-2.5-fast" },
-    "reviewer": { "backend": "claude-glm", "model": "glm-5.2" }
+    "planner":  { "backend": "claude", "model": "glm-5.4", "fallback": null },
+    "executor": { "backend": "claude", "model": "glm-5.3-flash", "fallback": null },
+    "reviewer": { "backend": "codex", "model": "gpt-5.5", "fallback": null }
   }
 }
 ```
 
-`executor.backend=cursor`：在 Cursor IDE → **cursor-host**（Task spawn）；在 Claude Code/CI → **cursor-cli**（`socai-call exec`）。
+双模型栈（2026-12-03 定）：executor 走 claude OAuth→GLM 分层（floor=glm-5.3-flash，glm-5.2 退役），reviewer 走 codex→azure gpt-5.5（真跨模型，同 250 行 diff 195s vs GLM 路径 723s）。`fallback:null` 显式压掉 DEFAULT_ROUTING 的 reviewer→claude（same-id 自旋雷）与 executor→cursor（auth 死档）。kimi/dsh 无 key、claude-glm（bigmodel API）挂死不可用。
+
+`executor.backend=claude`：不在 EXTERNAL 列表 → **原生模式**（宿主 Task spawn socai-executor，模型按 config 透传）。
 
 ---
 

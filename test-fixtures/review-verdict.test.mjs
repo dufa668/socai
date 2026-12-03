@@ -45,7 +45,7 @@ test('parseReviewVerdict：socai-verdict 围栏（prose + 围栏）→ ok + CONC
   );
   assert.deepEqual(r.concern, []);
   assert.deepEqual(r.nit, []);
-  assert.deepEqual(r.warnings, [], '合法输入零 warning');
+  assert.deepEqual(r.warnings, ['no-evidence:b1'], '取证式约束（spike 2026-12-03）：缺 evidence+fix 的 blocker 记警示');
 });
 
 test('parseReviewVerdict：json 围栏兜底（无 socai-verdict 围栏时）', () => {
@@ -198,7 +198,7 @@ test('parseReviewVerdict：fix/evidence 非字符串或空白 → 静默忽略�
   assert.equal(r.ok, true, `非字符串/空串不得解析失败: ${JSON.stringify(r)}`);
   assert.ok(!('fix' in r.blocker[0]) && !('evidence' in r.blocker[0]), `blocker 无 fix/evidence 键: ${JSON.stringify(r.blocker[0])}`);
   assert.ok(!('fix' in r.concern[0]), `concern 无 fix 键: ${JSON.stringify(r.concern[0])}`);
-  assert.ok(!r.warnings.some((w) => /fix|evidence/.test(w)), '忽略不产生 warning');
+  assert.deepEqual(r.warnings, ['no-evidence:b1'], '忽略本身不产生 warning（no-evidence 是取证契约警示，非解析错误）');
 });
 
 test('parseReviewVerdict：旧格式（无 fix/evidence）字节级兼容——finding 不含空键', () => {
@@ -276,4 +276,30 @@ test('buildDiffReviewPrompt：--format=json 追加 socai-verdict 围栏要求；
   const plain = maCall.buildDiffReviewPrompt('+FAKE_DIFF', 'b', 'h');
   assert.doesNotMatch(plain, /socai-verdict/, '不带 --format=json 不追加（行为不变）');
   assert.doesNotMatch(plain, /verdict-mismatch/, 'sanity: 默认 prompt 无新协议词');
+});
+
+test('取证式约束（spike 2026-12-03）：blocker 缺 evidence+fix → no-evidence 警示；有任一不警；不降级', () => {
+  const bare = parseReviewVerdict('```socai-verdict\n' + JSON.stringify({
+    verdict: 'CONCERNS',
+    blocker: [{ id: 'b1', severity: 'acceptance', file: 'a.mjs', line: 1, title: '生产未接线' }],
+  }) + '\n```');
+  assert.equal(bare.ok, true);
+  assert.equal(bare.blocker.length, 1, '裸标题真捕获不降级（GPT-5.5 逮 B1 的形态）');
+  assert.ok(bare.warnings.includes('no-evidence:b1'), `缺 evidence+fix 须警示，实际 ${JSON.stringify(bare.warnings)}`);
+
+  const withFix = parseReviewVerdict('```socai-verdict\n' + JSON.stringify({
+    verdict: 'CONCERNS',
+    blocker: [{ id: 'b1', severity: 'acceptance', file: 'a.mjs', line: 1, title: 't', fix: '补传参' }],
+  }) + '\n```');
+  assert.ok(!withFix.warnings.includes('no-evidence:b1'), '有 fix 不警示');
+
+  const withEvidence = parseReviewVerdict('```socai-verdict\n' + JSON.stringify({
+    verdict: 'CONCERNS',
+    blocker: [{ id: 'b1', severity: 'crash', file: 'a.mjs', line: 1, title: 't', evidence: 'node a.mjs → TypeError' }],
+  }) + '\n```');
+  assert.ok(!withEvidence.warnings.includes('no-evidence:b1'), '有 evidence 不警示');
+
+  const clean = parseReviewVerdict('```socai-verdict\n' + JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [] }) + '\n```');
+  assert.equal(clean.verdict, 'APPROVE');
+  assert.equal(clean.warnings.filter((w) => w.startsWith('no-evidence')).length, 0, '无 blocker 无警示');
 });

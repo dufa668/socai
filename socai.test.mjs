@@ -923,6 +923,62 @@ test('warnTheaterRisk：dsh+dsh 不同 model 不算 theater', () => {
     fake,
   ), true);
 });
+
+test('warnTheaterRisk：同 backend 不同 model 分层不算 theater（claude glm-5.3-flash vs glm-5.4，spike 2026-12-03 泛化）', () => {
+  const fake = { write() {} };
+  assert.equal(maCall.warnTheaterRisk(
+    { backend: 'claude', model: 'glm-5.3-flash' },
+    { backend: 'claude', model: 'glm-5.4' },
+    fake,
+  ), false, '同 backend 分层（弱执行/强审）不是 theater');
+  assert.equal(maCall.warnTheaterRisk(
+    { backend: 'claude', model: 'glm-5.4' },
+    { backend: 'claude', model: 'glm-5.4' },
+    fake,
+  ), true, '同 backend 同 model 仍是 theater');
+});
+
+test('adaptiveReviewTimeoutSec：2.5s/行 + 60s 底，cap 1800（600s 固定值曾饿死 723s 真干活）', () => {
+  assert.equal(maCall.adaptiveReviewTimeoutSec(0), 60);
+  assert.equal(maCall.adaptiveReviewTimeoutSec(250), 685, 'spike 实测同量级 diff 需 723s——685s 覆盖慢档大部分');
+  assert.equal(maCall.adaptiveReviewTimeoutSec(500), 1310, 'capDiff 500 行封顶 → 最大预算');
+  assert.equal(maCall.adaptiveReviewTimeoutSec(10000), 1800, '超 cap 压 1800');
+  assert.equal(maCall.adaptiveReviewTimeoutSec(-5), 60, '非法输入落底');
+  assert.equal(maCall.adaptiveReviewTimeoutSec(undefined), 60);
+});
+
+test('runAgent same-id fallback 守卫：opts.fallback===id 置 null（不 4×timeout 自旋）+ fallback 接管 stderr 可见', async () => {
+  const prevClaude = process.env.MA_AGENT_BIN_CLAUDE;
+  const prevKimi = process.env.MA_AGENT_BIN_KIMI;
+  process.env.MA_AGENT_BIN_CLAUDE = FAKE_AGENT;
+  process.env.MA_AGENT_BIN_KIMI = FAKE_AGENT;
+  const origWrite = process.stderr.write;
+  const lines = [];
+  process.stderr.write = (s) => { lines.push(String(s)); return true; };
+  try {
+    process.env.MA_FAKE_EXIT = '1';
+    process.env.MA_FAKE_FAIL_AGENT = 'claude';
+    // same-id：显式 fallback 与 primary 撞车（profile 层 routing 撞 env 覆盖的形态）→ 等价无 fallback，直接抛
+    await assert.rejects(
+      () => backends.runAgent('claude', 'reply exactly: ok', { fallback: 'claude' }),
+      /退出码|infra/i,
+    );
+    assert.ok(!lines.some((l) => /fallback claude 接管/.test(l)), 'same-id fallback 不得接管（自旋雷）');
+    // 异 id：fallback 接管 + stderr 降级可见（此前全程静默，643s 无「已换档」提示）
+    const ok = await backends.runAgent('claude', 'reply exactly: ok', { fallback: 'kimi' });
+    assert.equal(ok.backendId, 'kimi');
+    assert.equal(ok.degraded, 'claude→kimi');
+    assert.ok(lines.some((l) => /fallback kimi 接管/.test(l)), 'fallback 接管须 stderr 先说一声');
+    delete process.env.MA_FAKE_EXIT;
+    delete process.env.MA_FAKE_FAIL_AGENT;
+  } finally {
+    process.stderr.write = origWrite;
+    if (prevClaude === undefined) delete process.env.MA_AGENT_BIN_CLAUDE; else process.env.MA_AGENT_BIN_CLAUDE = prevClaude;
+    if (prevKimi === undefined) delete process.env.MA_AGENT_BIN_KIMI; else process.env.MA_AGENT_BIN_KIMI = prevKimi;
+    delete process.env.MA_FAKE_EXIT;
+    delete process.env.MA_FAKE_FAIL_AGENT;
+  }
+});
 test('socai-call plan-review：异族 executor=claude-glm reviewer=kimi → 无 theater 告警', () => {
   const { cfgHome, dir } = makePlanReviewFixtures({
     executor: { backend: 'claude-glm' },
@@ -1096,4 +1152,35 @@ test('B1 socai-call diff-review --format=json：prompt 末尾追加 socai-verdic
     assert.equal(r2.status, 0, `stdout:\n${r2.stdout}\nstderr:\n${r2.stderr}`);
     assert.doesNotMatch(readFileSync(callLogPlain, 'utf8'), /socai-verdict/, '默认 diff-review 不追加 verdict 协议');
   } finally { rmSync(cfgDir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
+});
+
+test('diff-review CLI：无 --timeout → stderr 报自适应预算行；显式 --timeout 不覆盖提示', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  // 造一个 20 行 diff 的迷你 repo（git init + 两次 commit）
+  const cfg = ['-c', 'user.email=t@t', '-c', 'user.name=t'];
+  spawnSync('git', [...cfg, 'init', '-q'], { cwd: dir });
+  writeFileSync(path.join(dir, 'a.mjs'), 'export const x = 1;\n'.repeat(10));
+  spawnSync('git', [...cfg, 'add', 'a.mjs'], { cwd: dir });
+  spawnSync('git', [...cfg, 'commit', '-q', '-m', 'base'], { cwd: dir });
+  writeFileSync(path.join(dir, 'a.mjs'), 'export const x = 2;\n'.repeat(10));
+  spawnSync('git', [...cfg, 'add', 'a.mjs'], { cwd: dir });
+  spawnSync('git', [...cfg, 'commit', '-q', '-m', 'head'], { cwd: dir });
+  try {
+    const auto = runMaCall({
+      configHome: cfgHome, cwd: dir,
+      args: ['diff-review', 'HEAD~1', 'HEAD'],
+      env: { MA_AGENT_BIN_KIMI: FAKE_AGENT },
+    });
+    assert.equal(auto.status, 0, `stdout:\n${auto.stdout}\nstderr:\n${auto.stderr}`);
+    assert.match(auto.stderr, /自适应超时 \d+s（--timeout=N 显式覆盖）/, '无显式 timeout 须报自适应预算（可见性）');
+    const explicit = runMaCall({
+      configHome: cfgHome, cwd: dir,
+      args: ['diff-review', 'HEAD~1', 'HEAD', '--timeout=99'],
+      env: { MA_AGENT_BIN_KIMI: FAKE_AGENT },
+    });
+    assert.equal(explicit.status, 0);
+    assert.doesNotMatch(explicit.stderr, /自适应超时/, '显式 --timeout 时不覆盖用户预算');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

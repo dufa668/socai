@@ -73,7 +73,7 @@ And 不依赖任何会话内记忆（goal/master/progress 全在文件 + git）
 ```
 
 ```GWT
-Given 弱模型（glm-5.2）+ 短有效 context（effective < 200K）
+Given 弱模型（如 glm-5.3-flash 档）+ 短有效 context（effective < 200K）
 When 跑一个中等任务
 Then 每批 commit + test 把幻觉钉在外部真相（git + 测试）上，下一批从已验证状态起步
 And 幻觉爆炸半径限在一批内（不像单跑那样全任务漂移）

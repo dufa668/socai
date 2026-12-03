@@ -671,7 +671,11 @@ export async function runAgent(backendId, prompt, opts = {}) {
     throw err;
   }
 
-  const fallback = opts.fallback ?? resolveFallback(id);
+  // same-id 守卫：显式 opts.fallback 绕过 resolveFallback 的 fb===id 检查（routing 层
+  // profile fallback=claude 与 env 覆盖 primary=claude 撞车 → 4×timeout 自旋，spike 2026-12-03
+  // 实证 claude 300s 配置烧出 15min+）。同 id fallback 无意义，一律置 null。
+  let fallback = opts.fallback ?? resolveFallback(id);
+  if (fallback === id) fallback = null;
   try {
     const r = await spawnWithRetry(id, prompt, opts);
     // usage 可能输出在 stderr（codex 实证：tokens used 走 stderr），合并解析
@@ -681,6 +685,9 @@ export async function runAgent(backendId, prompt, opts = {}) {
     return { stdout: r.stdout, content, backendId: r.backendId, usage, costUsd };
   } catch (e1) {
     if (!fallback) throw e1;
+    // 降级可见：fallback 接管前先说一声（此前全程静默，stderr 到收尾才报降级——
+    // spike 实证 643s 无任何「已换档」提示，心跳只看到主 backend 在跑）
+    try { process.stderr.write(`[socai] ${id} 失败（${String(e1.message).slice(0, 120)}）→ fallback ${fallback} 接管\n`); } catch { /* stderr 不可写则静默 */ }
     const authErr2 = validateHarnessAuth(fallback);
     if (authErr2) throw e1;
     try {
@@ -716,7 +723,12 @@ export async function probeBackend(id, timeoutMs) {
   try {
     const r = await spawnOnce(id, rec.probePrompt, {
       timeoutMs: probeMs,
-      model: id === 'kimi' ? 'kimi-code/k3' : id === 'cursor' ? 'composer-2.5-fast' : undefined,
+      // dsh 探针必须带路由 model（DSH_MODEL/env）：不传则 route patch 钉 'default' →
+      // AIGW 400 invalid_model 假阴性（spike 2026-12-03：活后端被探针报死）。
+      model: id === 'kimi' ? 'kimi-code/k3'
+        : id === 'cursor' ? 'composer-2.5-fast'
+          : id === 'dsh' ? (resolveDshRoute().model || undefined)
+            : undefined,
     });
     const usage = parseBackendUsage(id, `${r.stdout}\n${r.stderr}`);
     const usageNote = usage == null ? '（token 未解析）' : `tokens≈${usage}`;
