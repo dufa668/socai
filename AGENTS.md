@@ -42,7 +42,9 @@
 ## 安装
 
 ```bash
-./install.sh && ./install.sh --verify
+make install && make verify   # 或原始命令 ./install.sh && ./install.sh --verify
+make update                   # 项目更新后一条龙：pull --rebase → install → verify
+make help                     # 其余目标（单宿主 make host HOST=cursor）
 ```
 
 默认装 Cursor + Trae + WorkBuddy。只要其中一个：`./install.sh --host=cursor`。
