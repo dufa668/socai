@@ -4,7 +4,7 @@
  *
  * 复用 socai-backends.mjs 的 runAgent / resolveRouting（I9：spawn 收敛单点，不重造）。
  * 三条命令，对应 v3 里需要 shell-out 到外部模型的三个角色：
- *  - plan-review：强模型按 socai-attack plan 的 15 维审计划（v2/v3 通用）。
+ *  - plan-review：强模型按两层 5 维审计划（第一关方向生死早停）（v2/v3 通用）。
  *  - diff-review：强模型对抗式审一批 git diff（v3 高风险批次 review）。
  *  - exec：spawn 外部 executor backend（claude-deepseek/cursor/codex/claude-glm）跑一个 batch
  *    prompt 文件——v3 external-executor 模式。与原生 socai-executor subagent 二选一（编排者按
@@ -14,19 +14,23 @@
  * --dangerously-skip-permissions（工具权限），executor 复用同一 spawn 单点，不重造。
  *
  * 用法：
- *   node socai-call.mjs plan-review <master.md> [spec.md...] [--timeout=600]
+ *   node socai-call.mjs plan-review <master.md> [spec.md...] [--slug <slug>] [--timeout=600]
  *   node socai-call.mjs diff-review <base> <head> [--format=json] [--timeout=600]
  *   node socai-call.mjs exec <prompt-file> [--timeout=3600]
  * （--format=json 仅 diff-review：prompt 末尾追加「以 ```socai-verdict JSON 围栏结尾」，
  *   报告可用 parseReviewVerdict / reportVerdict 机械解析——B1 verdict 协议，I6。）
+ * （--slug 仅 plan-review：审完后向活跃 run 机械写 plan_review 事件（Batch 4 报表的生产写入方）；
+ *   也可用 env SOCAI_RUN_SLUG。无活跃 run 时静默跳过，CLI 独立可用。）
  * 退出码：0=结果在 stdout（编排者读）/ 1=模型挂了（降级建议在 stderr）/ 2=参数/配置错
  * stdout/stderr 分离：结果走 stdout，心跳/降级日志走 stderr；编排者只读 stdout，勿 2>&1。
  *
  * 默认超时：exec=3600；plan-review / diff-review=600（审稿不跟 exec 一起拉长）。
  */
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import {
   resolveRouting, runAgent,
   resolveGlobalConfigPath, resolveProjectConfigPath, filterProjectConfig, envGet,
@@ -37,6 +41,9 @@ import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdi
 
 /** B1 verdict 协议（I6）：re-export 供编排者/测试统一从 socai-call 取解析契约。 */
 export { parseReviewVerdict };
+
+/** 仓根（run-log.sh 等仓内资源按此解析；经软链 ~/.local/bin/socai-call 调用也不漂）。 */
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * B1 verdict 协议：解析报告里的 socai-verdict 围栏/裸 JSON。
@@ -85,6 +92,43 @@ export function reportHasConcerns(report) {
   return /CONCERNS/i.test(t) || /verdict.*❌/i.test(t) || /blocker/i.test(t);
 }
 
+/** socai 日志根（镜像 socai-batch.mjs 的 logRoot：SOCAI_LOG_ROOT > SOCAI_HOME/logs > ~/.local/share/socai/logs）。 */
+function logRoot(env) {
+  const home = env.SOCAI_HOME || path.join(env.HOME || homedir(), '.local/share/socai');
+  return env.SOCAI_LOG_ROOT || path.join(home, 'logs');
+}
+
+/**
+ * plan_review 事件机械写入（direction-first-slim Batch 4 报表的生产写入方）。
+ * 传了 slug 且 $SOCAI_LOG_ROOT/current/<slug> 有活跃 run 才写；否则静默跳过（CLI 独立可用）。
+ * 写失败只 stderr warn，不把成功的 plan-review 变成 exit 1。
+ */
+function logPlanReviewEvent({ slug, report, rt, r, cwd, env, err }) {
+  if (!slug) return;
+  let runId = null;
+  try { runId = readFileSync(path.join(logRoot(env), 'current', slug), 'utf8').trim(); } catch { return; }
+  if (!runId) return;
+  const runLog = path.join(SCRIPT_DIR, '.claude', 'skills', 'socai', '_runtime', 'run-log.sh');
+  if (!existsSync(runLog)) {
+    err.write('⚠️ run-log.sh 不可用，plan_review 事件未记\n');
+    return;
+  }
+  const earlyStop = detectPlanReviewEarlyStop(report);
+  const payload = JSON.stringify({
+    schema: 2,
+    origin: 'call',
+    verdict: (earlyStop || reportHasConcerns(report)) ? 'CONCERNS' : 'APPROVE',
+    early_stop: earlyStop,
+    // fallback 接管时以实际执行的 backend 为准（rt.backend 只是主配置）
+    reviewer: r.degraded ? String(r.backendId || rt.backend)
+      : (rt.model ? `${rt.backend}/${rt.model}` : String(rt.backend || '')),
+  });
+  const w = spawnSync('bash', [runLog, 'event', '--slug', slug, '--type', 'plan_review', '--json', payload], { cwd, encoding: 'utf8', env });
+  if (w.status !== 0) {
+    err.write(`⚠️ plan_review 事件写入失败: ${(w.stderr || '').trim() || `exit ${w.status}`}\n`);
+  }
+}
+
 /** 读 JSON 文件，失败返回 null（socai.mjs 的 loadJsonSafe 在 socai-backends 未 export，本地实现）。 */
 function loadJsonSafe(p) {
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
@@ -117,15 +161,24 @@ export function loadRouting(role, { env = process.env, cwd, risk = null } = {}) 
   return routing[role];
 }
 
-/** socai-attack plan 的 15 维关键词（出处：.claude/skills/socai-attack/SKILL.md:88-107）。用于覆盖自检。 */
+/** 两层 5 维（direction-first-slim）：前 2 维=第一关（方向生死，任一 ❌ 早停），后 3 维=第二关（执行防翻车）。
+ *  模板原文出处：.claude/skills/socai-attack/SKILL.md 模式 1「review plan」。用于覆盖自检。 */
 export const PLAN_REVIEW_DIMS = [
-  '依赖顺序', '验收点', '批次大小', '范围清晰度', '遗漏依赖',
-  '架构层归属', 'Invariant', '半完成态', '回滚', '根因',
-  '契约', 'Spec 同步', '否决方案', '现状拓扑', '对抗式',
+  '方向与更简解', '致命假设与试错',
+  '依赖与隐藏影响面', '验证真值力', '不可逆/高危边界',
 ];
 
+/** 第一关早停检测：只认结论行的显式裁决；模板选项枚举回显（「通过 / 需修订 / SPIKE_REQUIRED」）不算早停。 */
+export function detectPlanReviewEarlyStop(report) {
+  const text = String(report || '');
+  const line = text.split('\n').find((l) => /结论[:：]/.test(l)) || text;
+  return !/通过\s*\/\s*需修订/.test(line) && /第一关不通过|SPIKE_REQUIRED/.test(line);
+}
+
 /**
- * 拼 plan-review prompt：锚定 socai-attack plan 的 15 维模板原文，要求逐行对应。
+ * 拼 plan-review prompt：锚定 socai-attack plan 的两层 5 维模板原文，要求逐行对应。
+ * 前两维是第一关（方向生死）：任一 ❌ 直接早停（输出「第一关不通过」/「SPIKE_REQUIRED」），
+ * 不展开第二关——把强模型的注意力先压在「该不该做」而非「写得细不细」。
  * 不强求强模型吐结构化 JSON（易漂移），只要 markdown 维度覆盖即可。
  */
 export function buildPlanReviewPrompt(masterPath, specPaths = []) {
@@ -134,32 +187,30 @@ export function buildPlanReviewPrompt(masterPath, specPaths = []) {
     ? specPaths.map((p) => `--- ${p} ---\n${readFileSync(p, 'utf8')}`).join('\n\n')
     : '(无子 plan)';
   return [
-    '你是计划审核者。审核以下总纲 + 子 plan，严格按下方 15 维输出 markdown 报告。',
+    '你是计划审核者。审核以下总纲 + 子 plan，按两层 5 维输出 markdown 报告。',
     '立场：假设计划有问题，找证据推翻或坐实；禁止把「写得详细」当「通过」。',
     '',
     '## 总纲', master,
     '',
     '## 子 plan', specs,
     '',
+    '## 第一关（方向生死，任一 ❌ 直接早停，不展开第二关）',
+    '- 方向与更简解：✅ / ❌（是否伪需求/治症状；有无成本低一个量级的替代方案）',
+    '- 致命假设与试错：✅ / ❌（哪 1~2 个前提为假则全盘作废；是否已实测，未实测应先跑 /socai-spike）',
+    '第一关任一 ❌ → 输出「第一关不通过」与「SPIKE_REQUIRED」，跳过第二关直接给结论。',
+    '## 第二关（执行防翻车，第一关全 ✅ 才审）',
+    '- 依赖与隐藏影响面：✅ / ❌（依赖顺序 / 遗漏依赖 / 契约绑定）',
+    '- 验证真值力：✅ / ❌（验收手段是否真打到真实链路，而非 mock/表面绿）',
+    '- 不可逆/高危边界：✅ / ❌ / N/A（线上数据/安全信任边界/不可逆迁移；无则 N/A）',
     '## 输出要求（逐行对应，缺维度写 N/A(理由)，不新增维度，只输出报告无 preamble）',
     '计划审核：<总纲路径> + <子plan>',
-    '- 依赖顺序：✅ / ❌（哪批有问题）',
-    '- 验收点可观测性：✅ / ❌（哪些批次模糊）',
-    '- 批次大小：✅ / ❌（哪批太大）',
-    '- 范围清晰度：✅ / ❌',
-    '- 遗漏依赖：✅ / ❌（漏了什么）',
-    '- 架构层归属：✅ / ❌（哪批横跨多层）',
-    '- Invariant 可验证：✅ / ❌（哪些是废话）',
-    '- 半完成态可发布：✅ / ❌（哪批不可发布）',
-    '- 回滚边界：✅ / ❌（哪批连锁）',
-    '- 根因/症状比例：✅ / ❌（占比 X%，超 40% 回炉）',
-    '- 契约绑定：✅ / ❌',
-    '- Spec 同步：✅ / ❌（哪批缺 spec 同步字段）',
-    '- 否决方案(ADR)：✅ / ❌',
-    '- 现状拓扑：✅ / ❌',
-    '- 对抗式退出条件：✅ / ❌',
-    '- 结论：通过 / 需修订（具体建议）',
-    '- 下一步：通过 → /socai-run；需修订 → 回 /socai-plan',
+    '- 方向与更简解：✅ / ❌（…）',
+    '- 致命假设与试错：✅ / ❌（…）',
+    '- 依赖与隐藏影响面：✅ / ❌（…）',
+    '- 验证真值力：✅ / ❌（…）',
+    '- 不可逆/高危边界：✅ / ❌ / N/A（…）',
+    '- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED',
+    '- 下一步：通过 → /socai-run；需修订 → 回 /socai-plan；SPIKE_REQUIRED → /socai-spike',
     '',
     '只输出这份报告。',
   ].join('\n');
@@ -217,9 +268,16 @@ export function buildDiffReviewPrompt(diffText, baseRef, headRef, { jsonFormat =
 }
 
 /** 维度覆盖自检：<threshold/总维度 则追加 ⚠️ 警告 + 原文回吐（不卡死、不强解）。 */
-export function coverageWarn(report, { dims = PLAN_REVIEW_DIMS, threshold = 12 } = {}) {
-  const hit = dims.filter((d) => String(report || '').includes(d)).length;
+export function coverageWarn(report, { dims = PLAN_REVIEW_DIMS, threshold = 4 } = {}) {
+  const text = String(report || '');
+  const hit = dims.filter((d) => text.includes(d)).length;
   if (hit >= threshold) return '';
+  // 第一关早停（方向一票否决）：显式早停标记 + 第一关 2 维齐全 → 第二关是有意跳过，不算维度不全。
+  // 仅对 plan-review 五维生效（dims 传别的数组，如 diff-review，行为不变）。
+  if (dims === PLAN_REVIEW_DIMS && detectPlanReviewEarlyStop(text)
+    && PLAN_REVIEW_DIMS.slice(0, 2).every((d) => text.includes(d))) {
+    return '';
+  }
   return `\n\n⚠️ 强模型输出维度不全(${hit}/${dims.length})，报告原文见上；建议重跑或回退会话模型 /socai-attack 审。`;
 }
 
@@ -255,7 +313,22 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600]\n');
     return 2;
   }
-  const opts = rest.filter((f) => !f.startsWith('--'));
+  // --slug <slug>（或 env SOCAI_RUN_SLUG）：plan-review 审完后机械写 plan_review 事件。
+  // 值可能是位置参数须从文件参数剔除（每个 --slug 后的值都剔）；等号形式保留完整值（slug 可含 '='之外字符）
+  const slugValueIdx = new Set();
+  rest.forEach((f, i) => {
+    if (f === '--slug' && rest[i + 1] && !rest[i + 1].startsWith('--')) slugValueIdx.add(i + 1);
+  });
+  const slugFlagIdx = rest.lastIndexOf('--slug'); // 多个 --slug 时最后一个的值才算 slug
+  const slugEq = [...rest].reverse().find((f) => f.startsWith('--slug='));
+  let slug = (slugFlagIdx >= 0 ? rest[slugFlagIdx + 1] : null)
+    || (slugEq ? slugEq.slice('--slug='.length) : null)
+    || env.SOCAI_RUN_SLUG || null;
+  const opts = rest.filter((f, i) => !f.startsWith('--') && !slugValueIdx.has(i));
+  if (slug && !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/.test(slug)) {
+    err.write(`⚠️ --slug 格式非法（${slug}），plan_review 事件跳过\n`);
+    slug = null;
+  }
   const timeoutArg = rest.find((f) => f.startsWith('--timeout'));
   const timeoutSec = timeoutArg ? Number(timeoutArg.split('=')[1]) : defaultTimeoutSec(cmd);
   if (!Number.isFinite(timeoutSec)) {
@@ -375,9 +448,11 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
       err.write('降级建议：编排者改用会话模型按 /socai-attack 流程审（SKILL.md 现有路径）。\n');
       return 1;
     }
-    const threshold = cmd === 'plan-review' ? 12 : 4;
+    // 两条命令阈值同为 4：plan-review 从 12 收敛到 4（两层 5 维后只卡 4/5；第一关早停由 coverageWarn 内部豁免）
+    const threshold = 4;
     const theaterHeader = (theaterRisk && reportHasConcerns(report)) ? 'THEATER_RISK=1\n' : '';
     out.write(theaterHeader + report + coverageWarn(report, { dims, threshold }) + '\n');
+    if (cmd === 'plan-review') logPlanReviewEvent({ slug, report, rt, r, cwd, env, err });
     if (r.degraded) err.write(`[socai-call] 降级 ${r.degraded}\n`);
     return 0;
   } catch (e) {

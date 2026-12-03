@@ -2,7 +2,8 @@
 name: socai-attack
 description: >-
   Use /socai-attack to review batch plans or batch execution results for long tasks.
-  Two modes: plan (dependency, acceptance, architecture dimensions) and batch
+  Two modes: plan (direction-first two-layer dims: direction & fatal-assumption
+  gate first, then dependency / verification / irreversibility) and batch
   (tests, logs, UI traversal, network, connectivity, process survival, e2e,
   architecture properties, anti-whack-a-mole, report-vs-diff cross-audit,
   adversarial closure). Assume the fix/report is wrong; separate currently-green,
@@ -63,47 +64,29 @@ Use this skill only when the user explicitly invokes `/socai-attack` or asks to 
 
 **输入**：总纲 `00-master.md` + 子 plan `*.spec.md`
 
-**审核维度**：
+**审核维度**（两层 5 维，方向优先）：
+
+**第一关（前 2 维）任一 ❌ → 直接输出「第一关不通过」与 `SPIKE_REQUIRED`，跳过第二关**；第二关 3 维仅第一关全 ✅ 才审。
 
 | 维度 | 检查什么 | 反模式信号 |
 |------|----------|------------|
-| 依赖顺序 | 基础设施先于业务 | 下游批次排在上游前面 |
-| 验收点可观测性 | 每个 acceptance point 能 curl/看页面/grep log | "功能正常"这种模糊话 |
-| 批次大小 | 单批 diff < 800 行 | 一批 3000 行 |
-| 范围清晰度 | 每批"不做什么"也写明 | 只写做什么，边界模糊 |
-| 遗漏依赖 | session/env/shared contract 有没有漏 | 迁路由但忘迁 session |
-| **架构层归属** | 每批落在明确一层 | 横跨 3+ 层 |
-| **Invariant 可验证** | 全部能机器扫，无废话 | "保持架构清晰" |
-| **半完成态可发布** | 每批 commit 后系统可跑 | 做完这批跑不了等下批 |
-| **回滚边界** | 每批可独立回滚 | 连锁回滚 |
-| **根因/症状比例** | symptom+scaffold ≤ 40% | 全 symptom（打地鼠） |
-| **契约绑定** | contract 改动批与消费方适配绑定 | 拆开了 |
-| **Spec 同步** | 改用户可见行为的批次有 `## Spec 同步` 字段且指向 `specs/` | 缺字段 / 改行为但 spec 推到后续批 |
-| **否决方案(ADR)** | 总纲写了 ≥1 条 | 无 ADR，执行者会自己换路径 |
-| **现状拓扑** | 第 0 步没跳过 | 直接拆批次 |
-| **对抗式退出条件** | 区分「当前绿 / 本批闭合 / 阶段根因」；运维手改批有对应 SSOT 或显式标一次性；半完成态写明根因留给哪批 | 每批都要求阶段根因归零；白名单无 SSOT 却写阶段闭环 |
+| 方向与更简解 | 是否伪需求/治症状；有无成本低一个量级的替代方案 | 大动干戈修一个本可不修的问题 |
+| 致命假设与试错 | 哪 1~2 个前提为假则全盘作废；是否已实测 | 未实测就全量开工 |
+| 依赖与隐藏影响面 | 依赖顺序/遗漏依赖/契约绑定 | 下游先于上游；迁路由但忘迁 session |
+| 验证真值力 | 验收手段是否真打到真实链路 | 「功能正常」这种模糊话；mock 全绿但真实链路没跑 |
+| 不可逆/高危边界 | 线上数据/安全信任边界/不可逆迁移 | 无回滚边界的迁移 |
 
 **输出**：
 
 ```
 计划审核：<总纲路径> + <子plan>
-- 依赖顺序：✅ / ❌（哪批有问题）
-- 验收点可观测性：✅ / ❌（哪些批次模糊）
-- 批次大小：✅ / ❌（哪批太大）
-- 范围清晰度：✅ / ❌
-- 遗漏依赖：✅ / ❌（漏了什么）
-- 架构层归属：✅ / ❌（哪批横跨多层）
-- Invariant 可验证：✅ / ❌（哪些是废话）
-- 半完成态可发布：✅ / ❌（哪批不可发布，建议 expand/contract 重拆）
-- 回滚边界：✅ / ❌（哪批连锁）
-- 根因/症状比例：✅ / ❌（占比 X%，超 40% 回炉）
-- 契约绑定：✅ / ❌
-- Spec 同步：✅ / ❌（哪批改行为但缺 spec 同步字段 / 推到后续批）
-- 否决方案(ADR)：✅ / ❌
-- 现状拓扑：✅ / ❌
-- 对抗式退出条件：✅ / ❌（哪批混淆本批闭合与阶段闭环 / 手改无 SSOT）
-- 结论：通过 / 需修订（具体建议）
-- 下一步：通过 → /socai-run <子plan> 1；需修订 → 回 /socai-plan 修订
+- 方向与更简解：✅ / ❌（是否伪需求/治症状；有无成本低一个量级的替代方案）
+- 致命假设与试错：✅ / ❌（哪 1~2 个前提为假则全盘作废；是否已实测，未实测应先跑 /socai-spike）
+- 依赖与隐藏影响面：✅ / ❌（依赖顺序 / 遗漏依赖 / 契约绑定）
+- 验证真值力：✅ / ❌（验收手段是否真打到真实链路，而非 mock/表面绿）
+- 不可逆/高危边界：✅ / ❌ / N/A（线上数据/安全信任边界/不可逆迁移；无则 N/A）
+- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED
+- 下一步：通过 → /socai-run；需修订 → 回 /socai-plan；SPIKE_REQUIRED → /socai-spike
 ```
 
 ### 模式 2：review batch N（审核执行结果）

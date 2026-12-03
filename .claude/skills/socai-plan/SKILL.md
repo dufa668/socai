@@ -100,7 +100,6 @@ Use this skill only when the user explicitly invokes `/socai-plan` or asks to cr
 
 类型：root-cause / symptom / scaffold
 架构层：data / api / ui / logic / infra / contract
-symptom + scaffold 占比 > 40% → 回炉重拆（打地鼠信号）。
 
 ## 批次依赖图
 Batch 1 → Batch 2 → Batch 3
@@ -171,7 +170,6 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 
 | 维度 | 原则 | 反模式 |
 |------|------|--------|
-| 架构层归属 | 每批落在明确的一层（data/api/ui/logic/infra/contract） | 一批横跨 3+ 层 |
 | Invariant 触及 | 触及 invariant 的批次单独成批，标注 | 改 invariant 但混在 CRUD 批里 |
 | 半完成态可发布 | 每批 commit 后系统可运行 | 做完这批系统跑不了，等下批 |
 | 回滚边界 | 一个 commit 能独立回滚且系统仍活 | 回滚本批必须连锁回滚下批 |
@@ -225,11 +223,10 @@ acceptance.artifact: kind=app-size max=<N>M measure=du-app path=<bundle目录>  
 
 ### 架构自审（新增，防打地鼠的核心）
 
-- [ ] 每批落在明确架构层，无横跨 3+ 层的批次？
+- [ ] 方向与致命假设已核对（未证伪先走 `/socai-spike`）？
 - [ ] 有无"纯脚手架"scaffold 批次？有则写明理由（架构没想清的信号）
 - [ ] 关键路径链长 ≤ 3？超过则重排或合并
 - [ ] 契约改动批次与消费方适配批次绑定（不拆开）？
-- [ ] symptom + scaffold 占比 ≤ 40%？超过回炉
 - [ ] 每批"半完成态可发布" = ✅？有 ❌ 则用 expand/contract 重拆
 - [ ] 每批"回滚影响"无连锁？
 - [ ] **改用户可见行为的批次都标了 `## Spec 同步` 字段**（specs/），无遗漏？

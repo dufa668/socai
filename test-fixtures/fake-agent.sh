@@ -274,58 +274,44 @@ PLN
     emit_usage
     ;;
   PlanReviewer)
-    # socai-call plan-review 替身：吐 socai-attack plan 的 15 维 markdown 报告（纯文本，extractAgentContent
-    # 对 kimi/claude 都能去尾 usage 行取 body）。MA_FAKE_PLAN_REVIEW_PARTIAL=1 → 只吐 5 维（测 coverageWarn）。
-    # MA_FAKE_PLAN_REVIEW_CONCERNS=1 → verdict CONCERNS（测 THEATER_RISK=1 报告头）。
+    # socai-call plan-review 替身：吐两层 5 维 markdown 报告（纯文本，extractAgentContent
+    # 对 kimi/claude 都能去尾 usage 行取 body）。MA_FAKE_PLAN_REVIEW_PARTIAL=1 → 只吐第一关 2 维（测 coverageWarn 维度不全）。
+    # MA_FAKE_PLAN_REVIEW_EARLY_STOP=1 → 第一关 ❌ + 早停标记（测早停不误报维度不全 + early_stop 事件）。
+    # MA_FAKE_PLAN_REVIEW_CONCERNS=1 → 5 维 + verdict CONCERNS（测 THEATER_RISK=1 报告头）。
     if [ -n "${MA_FAKE_PLAN_REVIEW_PARTIAL:-}" ]; then
       cat <<'PR'
 计划审核：fake-master + fake-spec
-- 依赖顺序：✅
-- 验收点可观测性：✅
-- 批次大小：✅
-- 范围清晰度：✅
-- 遗漏依赖：✅
+- 方向与更简解：✅
+- 致命假设与试错：✅
 - 结论：通过
+PR
+    elif [ -n "${MA_FAKE_PLAN_REVIEW_EARLY_STOP:-}" ]; then
+      cat <<'PR'
+计划审核：fake-master + fake-spec
+- 方向与更简解：❌（存在成本低一个量级的替代方案）
+- 致命假设与试错：❌（核心假设未实测，应先 /socai-spike）
+- 结论：第一关不通过 → SPIKE_REQUIRED
+- 下一步：先 /socai-spike 证伪，再回 /socai
 PR
     elif [ -n "${MA_FAKE_PLAN_REVIEW_CONCERNS:-}" ]; then
       cat <<'PR'
 计划审核：fake-master + fake-spec
-- 依赖顺序：✅
-- 验收点可观测性：❌（Batch 2 模糊）
-- 批次大小：✅
-- 范围清晰度：✅
-- 遗漏依赖：✅
-- 架构层归属：✅
-- Invariant 可验证：✅
-- 半完成态可发布：✅
-- 回滚边界：✅
-- 根因/症状比例：✅（20%，未超 40%）
-- 契约绑定：✅
-- Spec 同步：✅
-- 否决方案(ADR)：✅
-- 现状拓扑：✅
-- 对抗式退出条件：✅
+- 方向与更简解：✅
+- 致命假设与试错：✅
+- 依赖与隐藏影响面：❌（Batch 2 漏 session 迁移）
+- 验证真值力：✅
+- 不可逆/高危边界：N/A
 - 结论：需修订
-- verdict：CONCERNS（blocker：验收点不可观测）
+- verdict：CONCERNS（blocker：依赖与隐藏影响面）
 PR
     else
       cat <<'PR'
 计划审核：fake-master + fake-spec
-- 依赖顺序：✅
-- 验收点可观测性：✅
-- 批次大小：✅
-- 范围清晰度：✅
-- 遗漏依赖：✅
-- 架构层归属：✅
-- Invariant 可验证：✅
-- 半完成态可发布：✅
-- 回滚边界：✅
-- 根因/症状比例：✅（20%，未超 40%）
-- 契约绑定：✅
-- Spec 同步：✅
-- 否决方案(ADR)：✅
-- 现状拓扑：✅
-- 对抗式退出条件：✅
+- 方向与更简解：✅（无成本低一个量级的替代）
+- 致命假设与试错：✅（关键前提已实测）
+- 依赖与隐藏影响面：✅
+- 验证真值力：✅
+- 不可逆/高危边界：N/A（无线上不可逆变更）
 - 结论：通过
 - 下一步：通过 → /socai-run
 PR

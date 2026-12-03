@@ -341,6 +341,42 @@ test('verify: 全绿低风险（真 gate + FAIL_TO_PASS）→ next:next + 事件
   }
 });
 
+test('verify: diff 超 cap → DIFF_TOO_LARGE 只观测（warning 不 fail，next 照常）', () => {
+  // 走 files>8 臂触发 cap（9 个新文件）：行数臂（>400 行）必然同时踩 lines>300 → risk.high →
+  // next:review 的风险通道，会混入另一个机制；files 臂能干净断言「cap 只打 warning、不改裁决」。
+  const { dir, base } = mkRedGreenRepo();
+  const bulkFiles = Array.from({ length: 9 }, (_, i) => `bulk-${i + 1}.txt`);
+  const bigEntry = { ...ENTRY, whitelist: ['app/feature.js', ...bulkFiles] };
+  writeFeatureList(dir, 'run1', {
+    entries: [bigEntry],
+    orig: [bigEntry], // whitelist 在 current 与 orig 保持一致（tamper 只许 passes/commit 漂）
+    mutate: (es) => { es[0].passes = true; es[0].commit = 'deadbeef'; },
+  });
+  for (const f of bulkFiles) writeFileSync(path.join(dir, f), `bulk ${f}\n`);
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'bulk']);
+  const logRoot = mkTmp('socai-batch-log-');
+  startRun(logRoot, 'run1');
+  const home = mkTmp('socai-batch-home-');
+  cpSync(REAL_GATES, path.join(home, 'gates'), { recursive: true });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run1', '--base', base, '--feature', 'fix-answer', '--batch', '2', '--gate-timeout', '60'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /DIFF_TOO_LARGE/, '超 cap 必须打观测 warning');
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.risk.high, false, `files 臂只踩 cap、不踩行数风险: ${JSON.stringify(j.risk)}`);
+    assert.equal(j.next, 'next', '观测 warning 不改变裁决（不 fail）');
+    assert.ok(j.gates.find((g) => g.name === 'file_whitelist' && g.exit === 0), 'bulk 文件已入 whitelist → 白名单 gate 绿');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('verify: 目标仓 specs/ 存在 → spec-sync 真跑（真 gate + LT_DIFF_BASE）', () => {
   const dir = mkTmp('socai-batch-ss-');
   git(dir, ['init', '-q']);

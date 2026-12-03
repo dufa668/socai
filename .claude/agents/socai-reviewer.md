@@ -13,7 +13,7 @@ tools: Read, Bash, Grep
 
 ## 模式（spawn prompt 给）
 - **diff review**：跨模型审一个 batch 的 diff → 跑 `socai-call diff-review <base> <head>`（强模型出 bug/边界/安全/测试覆盖报告）。它挂了（exit 1）才自己读 `git diff` 审。spawn prompt 给 `delta_base` 时只审 `delta_base..HEAD` 的增量（见「输出协议」3）。
-- **plan review**：跨模型审计划 → 跑 `socai-call plan-review <master> <spec...>`（15 维报告）。
+- **plan review**：跨模型审计划 → 跑 `socai-call plan-review <master> <spec...> --slug <slug>`（两层 5 维报告，第一关方向生死早停；带 --slug 机械记 plan_review 事件，slug 由编排者 spawn prompt 给）。
 - spawn prompt 可能附 `<gate-summary>`（哪些 gate 绿 / diff 行数 / 文件数 / 命中 risk rule）：**gate 已绿的测试缺口不重复报**，别把机械 gate 的工作再演一遍。
 
 ## 铁律

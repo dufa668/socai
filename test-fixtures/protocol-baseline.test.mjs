@@ -252,3 +252,32 @@ test('B7: ma-v3 spec 执行层改「commit + 翻 passes」；持久层改 00-mas
   assert.match(spec, /feature_list\.json/, 'ma-v3 spec 持久层缺 feature_list.json（执行单元）');
   assert.match(spec, /00-master/, 'ma-v3 spec 持久层缺 00-master（意图）');
 });
+
+// --- direction-first-slim B1: plan-review 两层 5 维（零能力丢失反例锚点：被删计划维由机械门禁/事后 review 接住） ---
+
+test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删维度下线', () => {
+  const attack = readFileSync(path.join(root, '.claude/skills/socai-attack/SKILL.md'), 'utf8');
+  for (const d of ['方向与更简解', '致命假设与试错', '依赖与隐藏影响面', '验证真值力', '不可逆/高危边界']) {
+    assert.ok(attack.includes(d), `attack 模式1 缺维度 ${d}`);
+  }
+  assert.ok(attack.includes('SPIKE_REQUIRED'), '缺 SPIKE_REQUIRED 早停锚点');
+  assert.ok(attack.includes('第一关不通过'), '缺「第一关不通过」早停锚点');
+  for (const gone of ['架构层归属', '现状拓扑', '批次大小']) {
+    assert.ok(!attack.includes(gone), `attack 仍含被删维度 ${gone}`);
+  }
+});
+
+test('attack 模式2: 对抗式收口与四层裁决锚点零删改', () => {
+  const attack = readFileSync(path.join(root, '.claude/skills/socai-attack/SKILL.md'), 'utf8');
+  for (const a of ['对抗式收口', '当前绿', '本批契约闭合', '阶段根因闭合', '可重复交付']) {
+    assert.ok(attack.includes(a), `attack 模式2 缺锚点 ${a}`);
+  }
+});
+
+test('plan skill: 自审切方向核对（去横跨教条与 40% 假定量）', () => {
+  const plan = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
+  assert.ok(plan.includes('方向与致命假设已核对'), 'plan 缺方向核对自审项');
+  assert.ok(plan.includes('/socai-spike'), 'plan 缺 spike 分流提示');
+  assert.ok(!plan.includes('40%'), 'plan 仍含 symptom+scaffold 40% 假定量');
+  assert.ok(!plan.includes('横跨 3+ 层'), 'plan 仍含横跨 3+ 层教条');
+});

@@ -238,6 +238,46 @@ Then 回退现有 control-paradigm 硬编码英文检索（choice select radio �
 And 召回不退化
 ```
 
+### plan-review：两层 5 维（方向一票否决）+ plan_review 机械记事件
+
+`PLAN_REVIEW_DIMS` 从 15 维收敛为两层 2+3 五维：第一关（方向生死，任一 ❌ 直接早停）= 方向与更简解 / 致命假设与试错；第二关（执行防翻车，第一关全 ✅ 才审）= 依赖与隐藏影响面 / 验证真值力 / 不可逆（高危）边界。维度表与输出模板的 SSOT 在 `.claude/skills/socai-attack/SKILL.md` 模式 1；`socai-call` 的 `buildPlanReviewPrompt` 锚定同一模板。
+
+```GWT
+Given socai-call plan-review <master.md> [spec.md...]
+When 强模型按两层 5 维审计划
+Then 报告逐行对应 5 维（缺维度写 N/A(理由)，不新增维度）
+And 第一关任一 ❌ → 报告显式含「第一关不通过」与 SPIKE_REQUIRED，跳过第二关直接给结论
+And detectPlanReviewEarlyStop(report) 对显式早停标记返回 true，否则 false
+```
+
+```GWT
+Given coverageWarn 默认 dims=PLAN_REVIEW_DIMS（长度 5）、threshold=4
+When 报告命中 < 4/5 维且无早停标记
+Then stdout 追加 ⚠️ 强模型输出维度不全(X/5)，仍 exit 0
+And 报告显式早停且第一关 2 维齐全 → 不误报「维度不全」（第二关是有意跳过）
+And dims 传非 plan-review 数组（如 diff-review）→ 无早停豁免，行为不变
+```
+
+```GWT
+Given socai-call plan-review --slug <slug>（或 env SOCAI_RUN_SLUG）且 $SOCAI_LOG_ROOT/current/<slug> 有活跃 run
+When 审完成功输出报告
+Then 自动调 run-log.sh event --slug <slug> --type plan_review，向 $SOCAI_LOG_ROOT/runs/<run_id>.jsonl 落盘
+And 事件含 schema:2 / origin:"call" / verdict:"APPROVE"|"CONCERNS"（reportHasConcerns 判定）/ early_stop 布尔（detectPlanReviewEarlyStop 判定）/ reviewer:"<backend>/<model>"
+And 未传 slug 或无活跃 run → 静默跳过（CLI 独立可用）
+And run-log.sh 不可用或写事件失败 → 仅 stderr warn，不把成功的 plan-review 变成 exit 1
+```
+
+被删维度归位表（零能力丢失——原 15 维里被删的格子由谁接住）：
+
+| 被删维度 | 归位到 |
+|----------|--------|
+| 批次大小 | `DIFF_TOO_LARGE` 观测 warning（socai-batch verify，不卡批）+ `/socai-plan` 自审『单批复杂度大应再拆』 |
+| Spec 同步 | `check-spec-sync.sh` + `feature-list.mjs`（risk:high 缺 spec_sync/whitelist 必拒） |
+| 范围清晰度 | `check-file-whitelist.sh`（越权源码必拒） |
+| 对抗式退出条件 | socai-attack 模式 2（维度 10 对抗式收口 + 四层裁决表）+ socai-batch finish 守卫 |
+| 半完成态可发布 / 回滚边界 | 维度 5（不可逆/高危边界；仅线上不可逆变更时触发） |
+| Invariant 修辞 / 否决方案存在性 / 现状拓扑存在性 / 架构层教条 / 40% 假定量 | 废止形式审查，实质内核（治真问题、找更简解）并入维度 1（方向与更简解） |
+
 ---
 
 ## 已知边界（不解决，文档化）

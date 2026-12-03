@@ -53,7 +53,7 @@ function runMaCall({ configHome, cwd, args, env = {} }) {
   return spawnSync(process.execPath, [SOCAI_CALL_SCRIPT, ...args], {
     cwd,
     encoding: 'utf8',
-    env: { ...process.env, MA_CONFIG_HOME: configHome, MA_AGENT_BIN_KIMI: FAKE_AGENT, MA_AGENT_BIN_CLAUDE: FAKE_AGENT, ...env },
+    env: { ...process.env, MA_CONFIG_HOME: configHome, MA_AGENT_BIN_KIMI: FAKE_AGENT, MA_AGENT_BIN_CLAUDE: FAKE_AGENT, SOCAI_RUN_SLUG: '', ...env },
     timeout: 60_000,
     maxBuffer: 10 * 1024 * 1024,
   });
@@ -504,7 +504,7 @@ test('Batch 2.4b runSparringReview：content 参数（plan 方案对抗，直传
     rmSync(path.dirname(fake), { recursive: true, force: true });
   }
 });
-test('socai-call buildPlanReviewPrompt：含 15 维模板 + 输入文件内容', () => {
+test('socai-call buildPlanReviewPrompt：两层 5 维模板 + 第一关早停指令 + 输入文件内容', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'ma-pr-'));
   try {
     writeFileSync(path.join(dir, 'master.md'), '# MASTER_CONTENT_X\n');
@@ -513,29 +513,54 @@ test('socai-call buildPlanReviewPrompt：含 15 维模板 + 输入文件内容',
     assert.match(p, /你是计划审核者/);
     assert.match(p, /MASTER_CONTENT_X/);
     assert.match(p, /SPEC_CONTENT_Y/);
-    for (const d of ['依赖顺序', '验收点', '批次大小', '架构层归属', 'Invariant', 'Spec 同步', '对抗式退出条件']) {
+    for (const d of ['方向与更简解', '致命假设与试错', '依赖与隐藏影响面', '验证真值力', '不可逆/高危边界']) {
       assert.ok(p.includes(d), `prompt 应含维度 ${d}`);
+    }
+    assert.ok(p.includes('第一关'), 'prompt 应含第一关（方向生死）指令');
+    assert.ok(p.includes('SPIKE_REQUIRED'), 'prompt 应含 SPIKE_REQUIRED 早停标记');
+    for (const gone of ['架构层归属', 'Spec 同步', '批次大小', '现状拓扑']) {
+      assert.ok(!p.includes(gone), `prompt 不应再含被删维度 ${gone}`);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
-test('socai-call coverageWarn：维度齐全(≥12) → 空', () => {
+test('socai-call coverageWarn：维度齐全(5/5 与 4/5 ≥ 默认阈值 4) → 空', () => {
   const full = maCall.PLAN_REVIEW_DIMS.join(' ');
   assert.equal(maCall.coverageWarn(full), '');
+  const four = maCall.PLAN_REVIEW_DIMS.slice(1).join(' ');
+  assert.equal(maCall.coverageWarn(four), '', '4/5 达默认阈值 4 → 不警告');
 });
-test('socai-call coverageWarn：维度不全(<12) → ⚠️ 含计数', () => {
-  assert.match(maCall.coverageWarn('依赖顺序 验收点 批次大小'), /维度不全\(3\/15\)/);
+test('socai-call coverageWarn：维度不全(2/5 无早停标记) → ⚠️ 含计数', () => {
+  assert.match(maCall.coverageWarn('方向与更简解 致命假设与试错'), /维度不全\(2\/5\)/);
+});
+test('socai-call coverageWarn：第一关早停（前 2 维 + 早停标记）→ 不误报；detectPlanReviewEarlyStop 判定', () => {
+  const early = '方向与更简解：❌\n致命假设与试错：✅\n第一关不通过 → SPIKE_REQUIRED';
+  assert.equal(maCall.detectPlanReviewEarlyStop(early), true, '含早停标记 → true');
+  assert.equal(maCall.detectPlanReviewEarlyStop('五维齐全的普通报告'), false, '无早停标记 → false');
+  assert.equal(maCall.detectPlanReviewEarlyStop(''), false, '空报告 → false');
+  assert.equal(maCall.coverageWarn(early), '', '早停时第二关被有意跳过，不算维度不全');
+  // dims 传非 plan-review 数组（如 diff-review）→ 无早停豁免，行为不变
+  assert.match(maCall.coverageWarn('严重 bug 边界 安全', { dims: maCall.DIFF_REVIEW_DIMS }), /维度不全\(3\/6\)/);
+});
+test('socai-call detectPlanReviewEarlyStop：结论行裁决 vs 模板回显', () => {
+  assert.equal(maCall.detectPlanReviewEarlyStop('- 结论：第一关不通过 → SPIKE_REQUIRED'), true);
+  assert.equal(maCall.detectPlanReviewEarlyStop('报告\n- 结论：SPIKE_REQUIRED（方向未证）'), true);
+  assert.equal(maCall.detectPlanReviewEarlyStop(
+    '计划审核：x\n- 方向与更简解：✅\n- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED\n- 下一步：通过 → /socai-run；SPIKE_REQUIRED → /socai-spike',
+  ), false, '模板选项枚举回显不算早停');
+  assert.equal(maCall.detectPlanReviewEarlyStop('- 结论：通过'), false);
+  assert.equal(maCall.detectPlanReviewEarlyStop(''), false);
 });
 test('socai-call stripTrailingJsonLines：去尾部 JSON 行 + 空行', () => {
   assert.equal(maCall.stripTrailingJsonLines('报告\n{"role":"meta"}\n'), '报告');
   assert.equal(maCall.stripTrailingJsonLines('a\nb\n{"x":1}\n{"y":2}'), 'a\nb');
   assert.equal(maCall.stripTrailingJsonLines('纯文本无 JSON'), '纯文本无 JSON');
 });
-test('socai-call plan-review：kimi 正常 → 15 维报告 + exit 0 + 无 JSON 残留', () => {
+test('socai-call plan-review：kimi 正常 → 5 维报告 + exit 0 + 无 JSON 残留', () => {
   const { cfgHome, dir } = makePlanReviewFixtures();
   try {
     const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), path.join(dir, '01.spec.md'), '--timeout=30'] });
     assert.equal(r.status, 0, `期望 exit 0\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-    assert.match(r.stdout, /依赖顺序/);
+    assert.match(r.stdout, /方向与更简解/);
     assert.match(r.stdout, /结论/);
     assert.doesNotMatch(r.stdout, /\{"role":"meta"/, '不应残留 kimi meta JSON');
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -545,7 +570,88 @@ test('socai-call plan-review：维度不全 → 报告 + ⚠️ 警告 + 仍 exi
   try {
     const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], env: { MA_FAKE_PLAN_REVIEW_PARTIAL: '1' } });
     assert.equal(r.status, 0);
-    assert.match(r.stdout, /维度不全\(5\/15\)/);
+    assert.match(r.stdout, /维度不全\(2\/5\)/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review：第一关早停（SPIKE_REQUIRED）→ exit 0 且无维度不全警告', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  try {
+    const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], env: { MA_FAKE_PLAN_REVIEW_EARLY_STOP: '1' } });
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /SPIKE_REQUIRED/);
+    assert.doesNotMatch(r.stdout, /维度不全/, '早停时第二关被有意跳过，不许误报维度不全');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review --slug：活跃 run → 机械写 plan_review 事件（early_stop=false）', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  const logRoot = path.join(dir, 'logroot');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'pr1'], { cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-pr1$/, 'start 应输出 run_id');
+    const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--slug', 'pr1', '--timeout=30'], env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ev = lines.find((e) => e.type === 'plan_review');
+    assert.ok(ev, 'plan_review 事件应落盘');
+    assert.equal(ev.early_stop, false);
+    assert.equal(ev.schema, 2);
+    assert.equal(ev.origin, 'call');
+    assert.equal(ev.verdict, 'APPROVE');
+    assert.match(ev.reviewer, /kimi/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review --slug：第一关早停 → plan_review 事件 early_stop=true', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  const logRoot = path.join(dir, 'logroot');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'pr1'], { cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-pr1$/, 'start 应输出 run_id');
+    const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--slug', 'pr1', '--timeout=30'], env: { SOCAI_LOG_ROOT: logRoot, MA_FAKE_PLAN_REVIEW_EARLY_STOP: '1' } });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ev = lines.find((e) => e.type === 'plan_review');
+    assert.ok(ev, 'plan_review 事件应落盘');
+    assert.equal(ev.early_stop, true, '早停报告 → early_stop 布尔为 true');
+    assert.equal(ev.verdict, 'CONCERNS', '早停（方向被否）是明确「需修订」→ verdict CONCERNS');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review：不带 --slug → 不写 plan_review 事件（CLI 独立可用）', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  const logRoot = path.join(dir, 'logroot');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'pr2'], { cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-pr2$/, 'start 应输出 run_id');
+    const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(lines.some((e) => e.type === 'run_start'), '活跃 run 本身应有 run_start');
+    assert.ok(!lines.some((e) => e.type === 'plan_review'), '无 slug 不得写 plan_review 事件');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review：SOCAI_RUN_SLUG env 路径 → 活跃 run 落 plan_review 事件', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures();
+  const logRoot = path.join(dir, 'logroot');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'pr2'], { cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-pr2$/, 'start 应输出 run_id');
+    const r = runMaCall({
+      configHome: cfgHome, cwd: dir,
+      args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], // 不带 --slug flag
+      env: { SOCAI_LOG_ROOT: logRoot, SOCAI_RUN_SLUG: 'pr2' },
+    });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ev = lines.find((e) => e.type === 'plan_review');
+    assert.ok(ev, 'env SOCAI_RUN_SLUG 指向活跃 run → plan_review 事件应落盘');
+    assert.equal(ev.early_stop, false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('socai-call plan-review：主败 fallback 接管（reviewer 默认带 fallback=claude）→ exit 0 + stderr 降级标记', () => {
@@ -553,8 +659,30 @@ test('socai-call plan-review：主败 fallback 接管（reviewer 默认带 fallb
   try {
     const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], env: { MA_FAKE_EXIT: '1', MA_FAKE_FAIL_AGENT: 'kimi' } });
     assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-    assert.match(r.stdout, /依赖顺序/, 'claude fallback 接管仍应出报告');
+    assert.match(r.stdout, /方向与更简解/, 'claude fallback 接管仍应出报告');
     assert.match(r.stderr, /降级 kimi→claude/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+test('socai-call plan-review --slug：fallback 接管 → 事件 reviewer 记实际 backend（claude 非 kimi）', () => {
+  const { cfgHome, dir } = makePlanReviewFixtures(); // reviewer 主配 kimi（fallback=claude）
+  const logRoot = path.join(dir, 'logroot');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'prX'], { cwd: dir, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-prX$/, 'start 应输出 run_id');
+    const r = runMaCall({
+      configHome: cfgHome, cwd: dir,
+      args: ['plan-review', path.join(dir, 'master.md'), '--slug', 'prX', '--timeout=30'],
+      env: { SOCAI_LOG_ROOT: logRoot, MA_FAKE_EXIT: '1', MA_FAKE_FAIL_AGENT: 'kimi' },
+    });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    assert.match(r.stderr, /降级 kimi→claude/);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ev = lines.find((e) => e.type === 'plan_review');
+    assert.ok(ev, 'plan_review 事件应落盘');
+    assert.equal(ev.reviewer, 'claude', `fallback 接管须记实际执行的 backend，实际: ${ev.reviewer}`);
+    assert.equal(ev.early_stop, false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('socai-call plan-review：主备双败 → exit 1 + stderr 降级建议', () => {
@@ -590,7 +718,7 @@ test('socai-call plan-review：MA_REVIEWER_BACKEND=claude env 覆盖 → 正常�
   try {
     const r = runMaCall({ configHome: cfgHome, cwd: dir, args: ['plan-review', path.join(dir, 'master.md'), '--timeout=30'], env: { MA_REVIEWER_BACKEND: 'claude' } });
     assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
-    assert.match(r.stdout, /依赖顺序/);
+    assert.match(r.stdout, /方向与更简解/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 test('socai-call plan-review：无文件参数 → exit 2', () => {
@@ -644,6 +772,27 @@ test('socai-call diff-review：维度不全 → 报告 + ⚠️ 警告 + 仍 exi
     assert.equal(r.status, 0);
     assert.match(r.stdout, /维度不全\(3\/6\)/);
   } finally { rmSync(cfgDir, { recursive: true, force: true }); rmSync(repo, { recursive: true, force: true }); }
+});
+test('socai-call diff-review：带 --slug 也不写 plan_review 事件（生产写入方仅 plan-review）', () => {
+  const { cfgHome, dir: cfgDir } = makePlanReviewFixtures();
+  const repo = makeDiffRepo();
+  const logRoot = path.join(mkdtempSync(path.join(tmpdir(), 'ma-diff-log-')), 'root');
+  const runLog = path.join(here, '.claude/skills/socai/_runtime/run-log.sh');
+  mkdirSync(logRoot, { recursive: true });
+  try {
+    const started = spawnSync('bash', [runLog, 'start', '--slug', 'dr1'], { cwd: repo, encoding: 'utf8', env: { ...process.env, SOCAI_LOG_ROOT: logRoot } });
+    const runId = started.stdout.trim();
+    assert.match(runId, /-dr1$/, 'start 应输出 run_id');
+    const r = runMaCall({ configHome: cfgHome, cwd: repo, args: ['diff-review', 'HEAD~1', 'HEAD', '--slug', 'dr1', '--timeout=30'], env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, `stdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = readFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.ok(lines.some((e) => e.type === 'run_start'), '活跃 run 本身应有 run_start');
+    assert.ok(!lines.some((e) => e.type === 'plan_review'), 'diff-review 带 --slug 不得写 plan_review 事件');
+  } finally {
+    rmSync(cfgDir, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(path.dirname(logRoot), { recursive: true, force: true });
+  }
 });
 test('socai-call diff-review：reviewer=sparring → 拒绝 + exit 1', () => {
   const { cfgHome, dir: cfgDir } = makePlanReviewFixtures({ reviewer: { backend: 'sparring' } });
