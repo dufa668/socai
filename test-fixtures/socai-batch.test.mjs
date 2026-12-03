@@ -325,7 +325,7 @@ test('verify: 全绿低风险（真 gate + FAIL_TO_PASS）→ next:next + 事件
     assert.match(tg.tail.join('\n'), /FAIL_TO_PASS/, '真 test gate 须过 FAIL_TO_PASS');
     assert.ok(j.gates.find((g) => g.name === 'file_whitelist' && g.exit === 0));
     assert.ok(j.gates.find((g) => g.name === 'source_contract' && g.exit === 0), 'contract: none → 合同门跑且绿');
-    assert.ok(j.gates.find((g) => g.name === 'hack_count' && g.result === 'n/a'));
+    assert.ok(!j.gates.find((g) => g.name === 'hack_count'), 'hack_count 已砍（0/72 零拦截纯摩擦，2026-12-03）');
     assert.ok(j.gates.find((g) => g.name === 'spec_sync' && g.result === 'n/a'));
 
     const gate = readEvents(logRoot, runId).filter((e) => e.type === 'gate').pop();
@@ -544,7 +544,7 @@ test('verify: diff 触 high-risk 路径规则（auth/）→ next:review + rule=p
   }
 });
 
-test('verify: wip_head（非治理 commit 的 wip(batch):）→ gate 事件 + next:fixer（非 exit 2）', () => {
+test('verify: wip_head（非治理 commit 的 wip(batch):）→ 非阻塞 warn（0/105 实测降级），不触发 fixer', () => {
   const dir = mkTmp('socai-batch-wip-');
   git(dir, ['init', '-q']);
   writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
@@ -571,15 +571,14 @@ test('verify: wip_head（非治理 commit 的 wip(batch):）→ gate 事件 + ne
     );
     assert.equal(r.status, 0, r.stderr);
     const j = JSON.parse(r.stdout);
-    assert.equal(j.next, 'fixer');
-    assert.equal(j.reason, 'gate:wip_head');
+    assert.notEqual(j.reason, 'gate:wip_head', 'wip_head 降非阻塞，不再是 fixer 触发源');
     const wip = j.gates.find((g) => g.name === 'wip_head');
-    assert.equal(wip.exit, 2);
+    assert.equal(wip.exit, 0, '非阻塞：exit 0');
+    assert.equal(wip.result, 'warn');
     assert.match(wip.tail.join(' '), /real work/);
     assert.doesNotMatch(wip.tail.join(' '), /gov notes/, 'plans/ 治理 commit 不卡 wip_head');
     const ev = readEvents(logRoot, runId);
-    assert.ok(ev.some((e) => e.type === 'gate' && e.next === 'fixer'), '脏/WIP 必记 gate 事件，不是静默');
-    assert.ok(ev.some((e) => e.type === 'fixer' && e.reason === 'gate:wip_head'));
+    assert.ok(!ev.some((e) => e.type === 'fixer' && e.reason === 'gate:wip_head'), 'wip 不再烧 fixer 轮');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });

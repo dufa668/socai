@@ -21,7 +21,7 @@
  *
  *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
  *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
- *     前置即 gate：tree_clean / wip_head（WIP、脏树不是 exit 2 死路，是 gate:<name> → fixer 吃封顶 3）。
+ *     前置即 gate：tree_clean（脏树 → fixer）；wip_head 已降非阻塞 warn（0/105 实测零拦截，2026-12-03）。
  *     tamper 先于一切 eval（I8：对比 feature_list.orig.json，除 passes|commit 外字段）。
  *     B7 追加（gate 序列之后，fail-fast 不遮真因）：entry 存在时扫 `git log $base..HEAD --format=%B`
  *     非 plans/.socai/ 治理 commit 的 body——缺 `Test-Cmd:` trailer → fail `TRAILER_MISSING`；
@@ -911,15 +911,16 @@ export async function runVerify(opts, { env, out, err }) {
       err.write(`verify: git log ${opts.base}..HEAD 失败（base 无效？）\n`);
       return 2;
     }
-    record({ name: 'wip_head', exit: 0, ms: 0, tail: [] });
+    record({ name: 'wip_head', exit: 0, result: 'warn', ms: 0, tail: [] });
     for (const c of commits) {
       if (c.governance) continue; // 治理 commit（只动 plans/ .socai/）不卡 wip
       if (/^wip\(batch\):/.test(c.subject)) {
+        // 0/105 实测零拦截（report gate_effectiveness，2026-12-03）→ 降非阻塞 warn：
+        // 编排者直接喊 executor 压缩 wip commit（一条消息的事），不再烧整轮 fixer（7min+ 重验证）。
         gates[gates.length - 1] = {
-          name: 'wip_head', exit: 2, ms: 0,
-          tail: [`${c.sha.slice(0, 8)} ${c.subject}`],
+          name: 'wip_head', exit: 0, result: 'warn', ms: 0,
+          tail: [`${c.sha.slice(0, 8)} ${c.subject}`, 'wip 残留 → 编排者喊 executor 压缩（0/105 实测降级非阻塞）'],
         };
-        fail = 'wip_head';
         break;
       }
     }
@@ -1017,14 +1018,8 @@ export async function runVerify(opts, { env, out, err }) {
       }
     }
 
-    // 3. hack-count（目标仓无扫描目录 → n/a 不算 fail）
-    if (!fail) {
-      if (!existsSync(path.join(cwd, 'apps')) && !existsSync(path.join(cwd, 'packages'))) {
-        record({ name: 'hack_count', exit: 0, result: 'n/a', tail: ['目标仓无 apps/ packages/ 扫描目录'] });
-      } else {
-        runScriptGate('hack_count', 'check-hack-count.sh', [synthSpecPath]);
-      }
-    }
+    // 3. hack-count 已砍（2026-12-03）：0/72 零拦截纯摩擦（report gate_effectiveness 实算）。
+    //    脚本留在 socai-run/references/gates/ 供目标仓 /socai-run 按需用，verify 不再跑。
 
     // 4. spec-sync（specs/ 存在才跑；exempt 记 exempt）
     if (!fail) {
@@ -1724,14 +1719,15 @@ function distillLabel(finish) {
  * 单条 gate 事件的检查项展开（价值面 B4）：
  * - schema:2 有 gates[] → 逐项展开（exit 可判 → pass/red；result 字符串可判 → 同理；skipped/N/A 判不了 → 不算一次 check）；
  * - schema:1 / 无 gates 数组 → 整条按 gateState 展开成 1 项（neutral 不算 check），无 per-gate 名 → null（汇总侧缺省 'unknown'）。
- * skipped/n-a 项（verify 生产写法 `{name:'gate_skipped:<n>'|'hack_count', exit:0, result:'skipped'|'n/a'}`）
- * 没真跑 → 不算 check 也不算 catch（gate_effectiveness 分母不掺水，不产虚假 catch_rate:0「纯摩擦」行）；
+ * skipped/n-a/warn 项（verify 生产写法 `{name:'gate_skipped:<n>'|'hack_count', exit:0, result:'skipped'|'n/a'|'warn'}`）
+ * 没真跑/不阻塞 → 不算 check 也不算 catch（gate_effectiveness 分母不掺水，不产虚假 catch_rate:0「纯摩擦」行；
+ * warn 是降级非阻塞 gate 的记录形态，如 wip_head 0/105 实测降级）；
  * skipped 的 exit 恒 0，`exit!==0` 的 catch 计数不受影响。
  */
 function isSkippedGate(o) {
   if (String(o && o.name).startsWith('gate_skipped:')) return true;
   const r = typeof o.result === 'string' ? o.result.trim() : '';
-  return r === 'skipped' || /^n\/a$/i.test(r);
+  return r === 'skipped' || r === 'warn' || /^n\/a$/i.test(r);
 }
 
 function gateCheckItems(g) {

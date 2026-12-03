@@ -650,6 +650,9 @@ async function spawnWithRetry(id, prompt, opts = {}) {
   try {
     return await spawnOnce(id, prompt, opts);
   } catch (e1) {
+    // 超时致死不重试（spike 2026-12-03：300s 配置烧出 643s 的病根）——已知慢/无响应，
+    // 再等一遍只是把预算翻倍烧掉；只有 infra 瞬断（快速失败）才值得重试一次。
+    if (/被 SIGTERM|退出码 143/.test(String(e1.message))) throw e1;
     try {
       return await spawnOnce(id, prompt, opts);
     } catch {

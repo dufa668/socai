@@ -1184,3 +1184,40 @@ test('diff-review CLI：无 --timeout → stderr 报自适应预算行；显式 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('spawnWithRetry 超时致死不重试（spike 病根：300s 配置曾烧出 643s——预算×2）；快速失败仍重试一次', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'socai-retry-'));
+  const marker = path.join(dir, 'runs.txt');
+  const slow = path.join(dir, 'slow.mjs');
+  writeFileSync(slow, `#!/usr/bin/env node\nimport { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(marker)}, 'run\\n');\nsetTimeout(() => {}, 30000);\n`);
+  chmodSync(slow, 0o755);
+  const fastFail = path.join(dir, 'fastfail.sh');
+  writeFileSync(fastFail, `#!/bin/sh\nprintf 'run\\n' >> ${JSON.stringify(marker)}\necho 'boom' >&2\nexit 1\n`);
+  chmodSync(fastFail, 0o755);
+  try {
+    const prev = process.env.MA_AGENT_BIN_CLAUDE;
+    try {
+      // 超时致死（500ms 预算，子进程睡 30s → SIGTERM）：只跑 1 次
+      process.env.MA_AGENT_BIN_CLAUDE = slow;
+      const t0 = Date.now();
+      await assert.rejects(
+        () => backends.runAgent('claude', 'p', { fallback: null, timeoutMs: 500 }),
+        (e) => /被 SIGTERM|退出码 143/.test(e.message),
+      );
+      assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 1, '超时致死不得重试');
+      assert.ok(Date.now() - t0 < 5000, `应在 ~500ms 被杀，实际 ${Date.now() - t0}ms`);
+      // 快速失败（exit 1）：重试 1 次 → 2 次
+      rmSync(marker);
+      process.env.MA_AGENT_BIN_CLAUDE = fastFail;
+      await assert.rejects(
+        () => backends.runAgent('claude', 'p', { fallback: null, timeoutMs: 10_000 }),
+        /退出码 1/,
+      );
+      assert.equal(readFileSync(marker, 'utf8').trim().split('\n').length, 2, 'infra 瞬断仍重试一次');
+    } finally {
+      if (prev === undefined) delete process.env.MA_AGENT_BIN_CLAUDE; else process.env.MA_AGENT_BIN_CLAUDE = prev;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
