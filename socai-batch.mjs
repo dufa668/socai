@@ -448,15 +448,24 @@ function readRunId(env, slug) {
   }
 }
 
-/** attempts 真源 = jsonl：当前 run 已有 fixer 事件数（读不到 → 0）。 */
-export function countFixerEvents(env, slug) {
+/**
+ * attempts 真源 = jsonl：当前 run 已有 fixer 事件数（读不到 → 0）。
+ * 传 feature 时只数该 feature 的（cap 语义 = skill「每批 N」per-batch 封顶，2026-12-02 修正：
+ * run 级总量对多批计划不可行——一个复杂批就能烧光全局预算，后续批一律 STOP 假阳性）。
+ */
+export function countFixerEvents(env, slug, feature = null) {
   const runId = readRunId(env, slug);
   if (!runId) return 0;
   try {
     const lines = readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8').split('\n');
     return lines.filter((l) => {
       if (!l.trim()) return false;
-      try { return JSON.parse(l).type === 'fixer'; } catch { return false; }
+      try {
+        const e = JSON.parse(l);
+        if (e.type !== 'fixer') return false;
+        if (feature && e.feature !== feature) return false;
+        return true;
+      } catch { return false; }
     }).length;
   } catch {
     return 0;
@@ -657,7 +666,7 @@ export function runReviewDone(opts, { env, out, err }) {
   const events = readEvents(env, opts.slug) || [];
   const priorReviews = events.filter((e) => e.type === 'review' && e.feature === opts.feature);
   const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
-  const attemptsNow = countFixerEvents(env, opts.slug); // attempts 真源 = jsonl（含 gate 触发的）
+  const attemptsNow = countFixerEvents(env, opts.slug, opts.feature); // attempts 真源 = jsonl（per-feature cap，见函数注）
   const reviewer = opts.reviewer || null;
   const carryPath = path.join(slugDir, 'carry.md');
   const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
@@ -1113,7 +1122,7 @@ export async function runVerify(opts, { env, out, err }) {
   if (fail) {
     next = 'fixer';
     reason = `gate:${fail}`;
-    attempts = countFixerEvents(env, opts.slug) + 1; // 真源 = jsonl
+    attempts = countFixerEvents(env, opts.slug, opts.feature) + 1; // 真源 = jsonl（per-feature cap）
   } else if (risk.high) {
     next = 'review';
   } else {
