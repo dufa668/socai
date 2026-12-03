@@ -19,3 +19,6 @@ logs/snapshots/
 
 # 依赖
 node_modules/
+
+# Python 字节码噪音
+__pycache__/
