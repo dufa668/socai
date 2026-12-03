@@ -25,6 +25,8 @@ git clone <repo> socai && cd socai && ./install.sh
 /socai <你的目标>
 ```
 
+方向未证 / 核心假设没验证（或 plan-review 第一关判 `SPIKE_REQUIRED`）→ 先敲 `/socai-spike <假设>` 证伪前置快速试错；目标明确的确定性任务不强制走 spike，直接 `/socai`。
+
 可选外部执行者：`echo 'export SOCAI_DEEPSEEK_KEY=sk-...' >> ~/.zshenv`
 
 手册：[`docs/socai-guide.md`](docs/socai-guide.md)。
@@ -56,6 +58,7 @@ git clone <repo> socai && cd socai && ./install.sh
 | 路径 | 角色 |
 |------|------|
 | `.claude/skills/socai/` | `/socai` 编排 skill |
+| `.claude/skills/socai-spike/` | `/socai-spike` 证伪前置快速试错（方向未证专用；确定性任务不强制走 spike，直接 `/socai`） |
 | `.claude/agents/socai-executor.md` | 批次执行 subagent |
 | `.claude/agents/socai-reviewer.md` | 对抗 review subagent |
 | `socai-call.mjs` | `plan-review` / `diff-review` / `exec` |

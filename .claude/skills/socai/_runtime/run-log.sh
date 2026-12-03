@@ -14,6 +14,8 @@
 #   run-log.sh finish [--run-id ID] [--status done|blocked|aborted] [--json '{...}'] [--force]
 #       --json 必带 distill 键（缺 → exit 1）；--status done 且 jsonl 有红 gate 其后同批无 pass → exit 1
 #       refuse（--force 放行）。守卫是兜底，正常收口走 socai-batch finish（I4 前置更严）。
+#   run-log.sh spike   --slug S --hypothesis "<text>" --outcome go|pivot|kill [--duration-min N] [--note "..."]
+#                      [--json '{…}']（附加键透传；与已校验字段冲突 → exit 2 不写）（结案 1 行 → $SOCAI_LOG_ROOT/spikes.jsonl，不碰 runs/ 与 current/）
 #
 # 默认根：SOCAI_LOG_ROOT 或 $SOCAI_HOME/logs（SOCAI_HOME 默认 ~/.local/share/socai）
 set -euo pipefail
@@ -82,6 +84,10 @@ STATUS="done"
 FROM=""
 FORCE=0
 EXTRA=()
+OUTCOME=""
+HYPOTHESIS=""
+DURATION=""
+NOTE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -92,6 +98,10 @@ while [[ $# -gt 0 ]]; do
     --json) JSON="${2:-}"; shift 2 ;;
     --status) STATUS="${2:-}"; shift 2 ;;
     --from) FROM="${2:-}"; shift 2 ;;
+    --outcome) OUTCOME="${2:-}"; shift 2 ;;
+    --hypothesis) HYPOTHESIS="${2:-}"; shift 2 ;;
+    --duration-min) DURATION="${2:-}"; shift 2 ;;
+    --note) NOTE="${2:-}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --target-repo|--goal|--mode|--baseline|--merge|--executor|--reviewer|--host|--model-orchestrator|--model-executor|--model-reviewer|--reason)
       EXTRA+=("$1" "${2:-}")
@@ -292,7 +302,52 @@ print(json.dumps(obj, ensure_ascii=False))
       rm -f "$CURRENT/$SLUG"
     fi
     ;;
+  spike)
+    [[ -n "$SLUG" ]] || die "spike needs --slug"
+    slug_ok "$SLUG" || die "bad slug: $SLUG"
+    [[ -n "$OUTCOME" ]] || die "spike needs --outcome"
+    case "$OUTCOME" in
+      go|pivot|kill) ;;
+      *) die "bad outcome: $OUTCOME（go|pivot|kill）" ;;
+    esac
+    [[ -n "$HYPOTHESIS" ]] || die "spike needs --hypothesis"
+    [[ -z "$DURATION" || "$DURATION" =~ ^[0-9]+$ ]] || die "bad --duration-min: $DURATION（非负整数）"
+    if ! obj="$(python3 -c '
+import json, sys
+from datetime import datetime, timezone
+now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+try:
+    extra = json.loads(sys.argv[6]) if sys.argv[6] else {}
+except Exception:
+    print("run-log: refuse: --json 不是合法 JSON", file=sys.stderr)
+    raise SystemExit(2)
+if not isinstance(extra, dict):
+    print("run-log: refuse: --json 必须是 JSON 对象", file=sys.stderr)
+    raise SystemExit(2)
+canonical = {
+    "ts": now,
+    "slug": sys.argv[1],
+    "type": "spike",
+    "hypothesis": sys.argv[2],
+    "outcome": sys.argv[3],
+    "duration_min": int(sys.argv[4]) if sys.argv[4] else None,
+}
+if sys.argv[5]:
+    canonical["note"] = sys.argv[5]
+clash = sorted(set(extra) & set(canonical))
+if clash:
+    print("run-log: refuse: --json 不能覆盖已校验字段: " + ",".join(clash), file=sys.stderr)
+    raise SystemExit(2)
+# extra 前置：--json 不能覆盖已校验的 canonical 字段（防校验旁路污染漏斗）
+obj = {**extra, **canonical}
+print(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+' "$SLUG" "$HYPOTHESIS" "$OUTCOME" "$DURATION" "$NOTE" "$JSON")"; then
+      exit 2
+    fi
+    mkdir -p "$ROOT"
+    printf '%s\n' "$obj" >> "$ROOT/spikes.jsonl"
+    ;;
   *)
-    die "usage: start|event|snapshot-plans|finish"
+    die "usage: start|event|snapshot-plans|finish|spike"
     ;;
 esac

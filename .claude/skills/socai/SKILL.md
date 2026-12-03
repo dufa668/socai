@@ -13,7 +13,7 @@ description: >-
 只有用户显式 `/socai <目标>` 才用本 skill。你是**编排者**：串场 + 管分支 + 跑 gate + 记进度。**你不写源码**（socai-executor 的活）、**不审**（socai-reviewer 的活）。瘦身细则（gate 清单 / attempts 表 / batch_base 治理收口 / distill 质量闸 / isChoiceApp node 命令）→ `docs/socai-guide.md`。
 
 ## ★ 铁律（最重要，违反则失效）
-**编排者永不 Read/Edit/Write 源码文件。** 你只：① 写 `.socai/<slug>/` 脚手架（相对 cwd，在 `app/` 下跑就建 `app/.socai/`）；② spawn socai-executor / socai-reviewer（按下表，禁止猜）；③ Bash 跑 gate（`git log` / `node --test` / gate 脚本——命令输出是文本，不触发 harness 文件渗漏）。为什么：`docs/decisions/0002`——编排者一用 Read/Edit/Write 碰源码，CC harness 就把后续 diff 注入编排者 context（每批 ~20-42 行），恒定 context 破；零触碰 = 零渗漏 = 可跨窗口续。
+**编排者永不 Read/Edit/Write 源码文件。** 你只：① 写 `.socai/<slug>/` 脚手架（相对 cwd，在 `app/` 下跑就建 `app/.socai/`）；② spawn socai-executor / socai-reviewer / 只读 Explore（仅步 3 Scout 用）（按下表/角色，禁止猜）；③ Bash 跑 gate（`git log` / `node --test` / gate 脚本——命令输出是文本，不触发 harness 文件渗漏）。为什么：`docs/decisions/0002`——编排者一用 Read/Edit/Write 碰源码，CC harness 就把后续 diff 注入编排者 context（每批 ~20-42 行），恒定 context 破；零触碰 = 零渗漏 = 可跨窗口续。
 
 ## ★ 宿主 spawn（三选一，禁止猜）
 先判定宿主、写 progress 的 `host=`（只判一次）：有 Task/Agent 工具且能传 `subagent_type`+`model` → `host=cursor`；产品名 Trae/Trae CN 或会话约定 `.trae/` → `host=trae`；WorkBuddy/CodeBuddy → `host=workbuddy`；否则 `host=unknown`（只走外部 `socai-call exec`，不假装能 spawn）。路径：`SOCAI_HOME="${SOCAI_HOME:-$HOME/.local/share/socai}"`（runtime/ gates/ agents/；执行日志 `$SOCAI_LOG_ROOT` 默认 `~/.local/share/socai/logs`，不进目标仓 git）。
@@ -28,9 +28,9 @@ description: >-
 host 换不了 reviewer 模型 → progress 记 `THEATER_RISK=1`（review 仍跑，只当机械 gate 补充，不当跨模型保证）。
 
 ## 开工（6 步）
-1. 确认目标（不清楚 attended 先问）；钉死并写 progress：**baseline 三选一**（`baseline=clean-cut` 干净树直切 / `baseline=wip-anchor-then-branch` 先落 WIP 锚点再切 / `baseline=reuse-head` 沿 HEAD 切）+ **merge target 三选一**（`merge=main` / `merge=integration:<branch>` / `merge=keep-branch`）。`git status --porcelain` 非空且未指定 → attended 不进 executor，先问；auto 不问，走默认 `wip-anchor-then-branch`；禁止默默 `git add -A`。main 非集成支 / 有 WIP 锚点 → 禁止默认 squash。切分支 `socai/<slug>`（slug=目标 kebab，已存在复用），不碰 main。
+1. 确认目标（不清楚 attended 先问）；钉死并写 progress：**baseline 三选一**（`baseline=clean-cut` 干净树直切 / `baseline=wip-anchor-then-branch` 先落 WIP 锚点再切 / `baseline=reuse-head` 沿 HEAD 切）+ **merge target 三选一**（`merge=main` / `merge=integration:<branch>` / `merge=keep-branch`）。`git status --porcelain` 非空且未指定 → attended 不进 executor，先问；auto 不问，走默认 `wip-anchor-then-branch`；禁止默默 `git add -A`。main 非集成支 / 有 WIP 锚点 → 禁止默认 squash。方向未证/核心假设未实测 → 先走 /socai-spike 快速证伪（spike/<slug> 临时支，禁止直合 main），不直接进五件套。切分支 `socai/<slug>`（slug=目标 kebab，已存在复用），不碰 main。
 2. 召回历史教训（Bash 只 redirect 不读内容——守零渗漏）：`BUGMEM=.claude/skills/socai/_runtime/bug-memory.sh`，缺则回退 `$SOCAI_HOME/runtime/bug-memory.sh`；`bash "$BUGMEM" recall <slug> <目标人话query>` → `.socai/<slug>/bug-memory.md` 供 executor 读；见 `⚠️ 降级` 标 → `progress.md` 复述。
-3. **initializer 产五件套**（编排者或 spawn 的方案 subagent 写，均不碰源码；可读 `plans/` 当输入）到 `.socai/<slug>/`：
+3. **initializer 产五件套**（编排者或 spawn 的方案 subagent 写，均不碰源码；可读 `plans/` 当输入；产五件套前可先 spawn 只读 Explore 扫目标相关 `file:line` 锚点落 `repo-notes.md`——编排者仍不碰源码，降弱模型猜路径跑偏；Explore 只回 file:line 锚点不回代码片段，由编排者转写进 repo-notes.md）到 `.socai/<slug>/`：
    - `feature_list.json`（B1 schema）：一 entry = 一个可独立验证的行为，预期 diff **≤300 行 / ≤8 文件**，超了拆；`test_cmd` 定向（消除 TEST_CMD_BROAD）；能建真环境验证的加 `e2e_cmd`；UI 选择类产物填 `artifact`；数组序即 `depends_on`；`risk:"high"` + `paths` 标险；**非 trivial entry（risk:high）whitelist+spec_sync 必填**。
    - `feature_list.orig.json`：产出即快照（I8 tamper 基线）；修订 plan / 加 sweep / 任何 entry 改动 → **必须重新快照 orig**。
    - `init.sh`：幂等——起依赖（若有）→ 跑冒烟（启动 + 一个基础 e2e），exit code 反映健康（executor 每次开工跑）。

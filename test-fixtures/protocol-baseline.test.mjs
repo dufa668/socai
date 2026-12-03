@@ -297,3 +297,45 @@ test('plan skill: 自审切方向核对（去横跨教条与 40% 假定量）', 
   assert.ok(!plan.includes('40%'), 'plan 仍含 symptom+scaffold 40% 假定量');
   assert.ok(!plan.includes('横跨 3+ 层'), 'plan 仍含横跨 3+ 层教条');
 });
+
+// --- direction-first-slim B3: 证伪前后取舍（/socai-spike + Scout） ---
+const SPIKE_PATH = path.join(root, '.claude/skills/socai-spike/SKILL.md');
+const README_PATH = path.join(root, 'README.md');
+const AGENTS_PATH = path.join(root, 'AGENTS.md');
+
+test('B3: socai-spike skill 存在 + 3 条硬约束锚点 + 非强制边界', () => {
+  assert.ok(existsSync(SPIKE_PATH), '缺 socai-spike/SKILL.md');
+  const spike = readFileSync(SPIKE_PATH, 'utf8');
+  assert.match(spike, /spike\/<slug>/, '缺隔离分支锚点');
+  assert.match(spike, /禁止直接 merge/, '缺禁直合 main 锚点');
+  assert.match(spike, /squash/, '禁直合须同时覆盖 squash');
+  for (const v of ['GO', 'PIVOT', 'KILL']) assert.ok(spike.includes(v), `缺裁决 ${v}`);
+  assert.match(spike, /run-log\.sh spike|RUNLOG" spike/, '缺 run-log spike 结案锚点');
+  assert.match(spike, /RUNLOG" spike --slug|run-log\.sh spike --slug/, '须含实际结案命令行（不止散文提及）');
+  assert.match(spike, /^disable-model-invocation: true$/m, '须禁模型自动触发（只能用户显式 /socai-spike）');
+  assert.match(spike, /关闭 spec-sync|不跑 `check-spec-sync/, '缺关闭 spec-sync 锚点');
+  assert.match(spike, /确定性任务直接走/, '缺「清晰任务不强制走 spike」边界');
+  assert.match(spike, /Pass \/ Fail|Pass\/Fail/, '缺客观判据锚点');
+});
+
+test('B3: /socai SKILL 分流 + Scout 锚点（行数仍 ≤100）', () => {
+  assert.match(SKILL, /\/socai-spike/, '缺 spike 分流提示');
+  assert.match(SKILL, /只读 Explore[^\n]*repo-notes\.md/, 'Scout 与落点须同句（防别处 repo-notes 字样兜底假绿）');
+  assert.match(SKILL, /repo-notes\.md/, 'Scout 落点锚点');
+  assert.ok(SKILL.split('\n').length <= 100, `SKILL 行数 ${SKILL.split('\n').length} > 100`);
+});
+
+test('B3: orchestration spec 证伪前后取舍 GWT 节', () => {
+  const orch = readFileSync(ORCH_SPEC_PATH, 'utf8');
+  assert.match(orch, /证伪前后取舍/, '缺 GWT 节标题');
+  assert.match(orch, /run-log\.sh spike/, '缺 spike 结案 GWT');
+  assert.match(orch, /只读 Scout|只读 Explore/, '缺 Scout GWT');
+});
+
+test('B3: README 与 AGENTS 入口钉死（用途 + 非强制边界）', () => {
+  for (const [label, text] of [['README', readFileSync(README_PATH, 'utf8')], ['AGENTS', readFileSync(AGENTS_PATH, 'utf8')]]) {
+    assert.ok(text.includes('/socai-spike'), `${label} 缺 /socai-spike 入口`);
+    assert.match(text, /证伪|试错/, `${label} 缺用途描述`);
+    assert.match(text, /确定性任务不强制|不强制走 spike|直接走 `?\/socai/, `${label} 缺非强制边界`);
+  }
+});

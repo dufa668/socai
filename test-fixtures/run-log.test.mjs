@@ -163,3 +163,149 @@ test('run-log finish 守卫: 红 gate 其后同批无 pass → exit 1 refuse；�
   run(['finish', '--slug', 'guard3', '--status', 'blocked', '--reason', 'x', '--json', '{"distill":"skipped"}'], env);
   assert.equal(existsSync(path.join(root, 'current', 'guard3')), false);
 });
+
+// --- direction-first-slim B3: spike 子命令（结案 1 行 → spikes.jsonl，不碰 runs/ 与 current/） ---
+
+test('run-log spike 合法: 写 spikes.jsonl 1 行（type/outcome/duration/slug/ts）且不污染 runs/ 与 current/', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  run(['spike', '--slug', 's1', '--hypothesis', 'h', '--outcome', 'kill', '--duration-min', '15'], env);
+  const lines = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1, 'spike 只追加 1 行');
+  const e = JSON.parse(lines[0]);
+  assert.equal(e.type, 'spike');
+  assert.equal(e.outcome, 'kill');
+  assert.equal(e.duration_min, 15);
+  assert.equal(e.slug, 's1');
+  assert.equal(e.hypothesis, 'h');
+  assert.match(e.ts, /Z$/, 'ts 必须是 UTC ISO');
+  assert.equal(existsSync(path.join(root, 'current', 's1')), false, 'spike 不写 current 指针');
+  assert.equal(existsSync(path.join(root, 'runs')), false, 'spike 不写 runs/');
+});
+
+test('run-log spike 非法 outcome: exit 2 且 spikes.jsonl 不新增行', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-outcome-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  run(['spike', '--slug', 's0', '--hypothesis', 'h', '--outcome', 'go'], env);
+  const before = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').length;
+  assert.throws(
+    () => run(['spike', '--slug', 's2', '--hypothesis', 'h', '--outcome', 'bogus'], env),
+    (e) => {
+      assert.equal(e.status, 2, '非法 outcome 须 exit 2（用法错）');
+      assert.match(e.stderr, /bad outcome/);
+      return true;
+    },
+    '非法 outcome 须拒',
+  );
+  const after = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').length;
+  assert.equal(after, before, '非法 outcome 不得追加行');
+});
+
+test('run-log spike 缺 --slug: exit 2 不写文件', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-noslug-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  assert.throws(
+    () => run(['spike', '--hypothesis', 'h', '--outcome', 'go'], env),
+    (e) => {
+      assert.equal(e.status, 2);
+      assert.match(e.stderr, /needs --slug/);
+      return true;
+    },
+    '缺 --slug 须 exit 2',
+  );
+  assert.equal(existsSync(path.join(root, 'spikes.jsonl')), false, '拒后不得写文件');
+});
+
+test('run-log spike --json 校验旁路: 覆盖已校验字段 → exit 2 且不新增行（防 bogus 污染漏斗）', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-json-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  run(['spike', '--slug', 's8', '--hypothesis', 'h', '--outcome', 'go'], env);
+  const before = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').length;
+  assert.throws(
+    () =>
+      run(
+        [
+          'spike',
+          '--slug',
+          's9',
+          '--hypothesis',
+          'h',
+          '--outcome',
+          'go',
+          '--json',
+          '{"outcome":"bogus","ts":"1970-01-01T00:00:00Z","type":"run_finish"}',
+        ],
+        env,
+      ),
+    (e) => {
+      assert.equal(e.status, 2, '--json 覆盖已校验字段须 exit 2（写之前拒）');
+      assert.match(e.stderr, /不能覆盖已校验字段/);
+      return true;
+    },
+    '--json 校验旁路须拒',
+  );
+  const after = readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').length;
+  assert.equal(after, before, '旁路尝试不得新增行（exit 2 在写之前）');
+  const last = JSON.parse(readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').at(-1));
+  assert.notEqual(last.outcome, 'bogus', '落盘行 outcome 不得是旁路注入值');
+  assert.notEqual(last.type, 'run_finish', '落盘行 type 不得被旁路改写');
+
+  // 非法 JSON 同样 exit 2 不写
+  assert.throws(
+    () => run(['spike', '--slug', 's9', '--hypothesis', 'h', '--outcome', 'go', '--json', 'not-json'], env),
+    (e) => {
+      assert.equal(e.status, 2);
+      assert.match(e.stderr, /不是合法 JSON/);
+      return true;
+    },
+    '非法 --json 须 exit 2',
+  );
+  assert.equal(readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim().split('\n').length, before, '非法 JSON 不得新增行');
+});
+
+test('run-log spike --json 非冲突键透传: src=test 落盘且 canonical 不被覆盖', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-json-ok-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  run(
+    ['spike', '--slug', 'sm1', '--hypothesis', 'h', '--outcome', 'kill', '--duration-min', '5', '--json', '{"src":"test"}'],
+    env,
+  );
+  const e = JSON.parse(readFileSync(path.join(root, 'spikes.jsonl'), 'utf8').trim());
+  assert.equal(e.type, 'spike');
+  assert.equal(e.outcome, 'kill');
+  assert.equal(e.duration_min, 5);
+  assert.equal(e.src, 'test', '--json 附加键透传落盘');
+  assert.match(e.ts, /Z$/, 'canonical ts 不被 --json 覆盖');
+});
+
+test('run-log spike 非法 --duration-min: abc / -5 → exit 2 不写', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-dur-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  for (const bad of ['abc', '-5']) {
+    assert.throws(
+      () => run(['spike', '--slug', 's3', '--hypothesis', 'h', '--outcome', 'kill', '--duration-min', bad], env),
+      (e) => {
+        assert.equal(e.status, 2, `--duration-min ${bad} 须 exit 2（用法错）`);
+        assert.match(e.stderr, /duration-min/);
+        return true;
+      },
+      `--duration-min ${bad} 须拒`,
+    );
+  }
+  assert.equal(existsSync(path.join(root, 'spikes.jsonl')), false, '拒后不得写文件');
+});
+
+test('run-log spike 缺 --hypothesis: exit 2 不写文件', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'socai-run-log-spike-nohyp-'));
+  const env = { SOCAI_LOG_ROOT: root };
+  assert.throws(
+    () => run(['spike', '--slug', 's4', '--outcome', 'go'], env),
+    (e) => {
+      assert.equal(e.status, 2);
+      assert.match(e.stderr, /needs --hypothesis/);
+      return true;
+    },
+    '缺 --hypothesis 须 exit 2',
+  );
+  assert.equal(existsSync(path.join(root, 'spikes.jsonl')), false, '拒后不得写文件');
+});

@@ -11,7 +11,7 @@ CFG_DIR="$HOME/.config/socai"
 LEGACY_CFG_DIR="$HOME/.config/ma"
 HOSTS="all"
 
-SKILLS="socai socai-plan socai-run socai-attack"
+SKILLS="socai socai-plan socai-run socai-attack socai-spike"
 AGENTS="socai-executor socai-reviewer"
 
 usage() {
@@ -223,14 +223,17 @@ verify_host() {
   case "$host" in
     cursor)
       check "cursor skill socai" "$HOME/.agents/skills/socai/SKILL.md" || rc=1
+      check "cursor skill socai-spike" "$HOME/.agents/skills/socai-spike/SKILL.md" || rc=1
       check "cursor agent executor" "$HOME/.claude/agents/socai-executor.md" || rc=1
       ;;
     trae)
       check "trae skill socai" "$HOME/.trae/skills/socai/SKILL.md" || rc=1
+      check "trae skill socai-spike" "$HOME/.trae/skills/socai-spike/SKILL.md" || rc=1
       check "trae agent executor" "$HOME/.trae/agents/socai-executor.md" || rc=1
       ;;
     workbuddy)
       check "workbuddy skill socai" "$HOME/.workbuddy/skills/socai/SKILL.md" || rc=1
+      check "workbuddy skill socai-spike" "$HOME/.workbuddy/skills/socai-spike/SKILL.md" || rc=1
       check "workbuddy agent executor" "$HOME/.workbuddy/agents/socai-executor.md" || rc=1
       ;;
   esac

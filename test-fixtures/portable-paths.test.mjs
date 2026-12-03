@@ -15,6 +15,8 @@ const RUNLOG = readFileSync(path.join(root, '.claude/skills/socai/_runtime/run-l
 const BUGMEM = readFileSync(path.join(root, '.claude/skills/socai/_runtime/bug-memory.sh'), 'utf8');
 const INSTALL = readFileSync(path.join(root, 'install.sh'), 'utf8');
 const README = readFileSync(path.join(root, 'README.md'), 'utf8');
+const SPIKE = readFileSync(path.join(root, '.claude/skills/socai-spike/SKILL.md'), 'utf8');
+const AGENTS = readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
 
 function bannedPersonalPaths(text, label) {
   const hits = [];
@@ -30,6 +32,8 @@ test('portable: 脚本/skill/readme 不含个人路径', () => {
   bannedPersonalPaths(BUGMEM, 'bug-memory.sh');
   bannedPersonalPaths(INSTALL, 'install.sh');
   bannedPersonalPaths(README, 'README.md');
+  bannedPersonalPaths(SPIKE, 'socai-spike/SKILL.md');
+  bannedPersonalPaths(AGENTS, 'AGENTS.md');
 });
 
 test('portable: run-log 默认 $SOCAI_HOME/logs', () => {
@@ -75,6 +79,7 @@ test('portable: install.sh --host=cursor 在隔离 HOME 可装可验', () => {
     cwd: root,
   });
   assert.ok(existsSync(path.join(home, '.agents/skills/socai/SKILL.md')));
+  assert.ok(existsSync(path.join(home, '.agents/skills/socai-spike/SKILL.md')));
   assert.ok(existsSync(path.join(home, '.local/share/socai/runtime/bug-memory.sh')));
   assert.ok(existsSync(path.join(home, '.local/bin/socai-call')));
   const verify = execFileSync('sh', [path.join(root, 'install.sh'), '--verify'], {
@@ -83,5 +88,6 @@ test('portable: install.sh --host=cursor 在隔离 HOME 可装可验', () => {
     cwd: root,
   });
   assert.match(verify, /cursor skill socai/);
+  assert.match(String(verify), /skill socai-spike/, '--verify 须覆盖 socai-spike（三 host 任一命中即可）');
   writeFileSync(path.join(home, 'ok'), '1');
 });

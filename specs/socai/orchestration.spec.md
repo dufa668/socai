@@ -116,6 +116,32 @@ When report 逐条读
 Then 坏行跳过不崩，剩余可解析事件照常出指标；runs/ 为空 → exit 0 提示无事可报
 ```
 
+## 证伪前后取舍（/socai-spike vs /socai）
+
+```GWT
+Given 方向未证 / 需求有歧义 / 技术前提未实测 / plan-review 第一关打 ❌（SPIKE_REQUIRED）
+When 走 /socai-spike 快速证伪
+Then 切临时分支 spike/<slug>，动工前在 .socai/spike-<slug>.md 写 ≤10 行（单假设 + 最小实验动作 + 客观 Pass / Fail 判据）
+And 明文禁止直接 merge / squash 回 main（原型代码不得借任何豁免混入主干）
+And 关闭五件套（feature_list.json / orig / init.sh）、关闭 spec-sync（不跑 check-spec-sync.sh）、关闭 whitelist 门禁、不要求生产级结构
+And 目标明确、无未知数的确定性任务不强制走 spike，直接 /socai（守 ADR 0001，不对清晰任务叠仪式）
+```
+
+```GWT
+Given 探针结束（单次时间盒，只做 1 轮最小探针）
+When `run-log.sh spike --slug S --hypothesis "…" --outcome go|pivot|kill [--duration-min N] [--note "…"]`
+Then $SOCAI_LOG_ROOT/spikes.jsonl 追加 1 行规范 JSON（UTC ts；type=spike；duration_min 缺省 null）
+And 非法 outcome（∉ {go, pivot, kill}）或缺 --slug → exit 2 且不写文件
+And 不碰 runs/ 与 current/（spike 不写 current 指针、不 resolve_run_id、不污染目标仓 git）
+And 裁决三选一：GO（带走 file:line 锚点/接口实测/坑点进正式 /socai 重写或收口）｜PIVOT（改假设再开新探针）｜KILL（立即止损删支）；落完裁决提醒清理 spike/<slug> 分支
+```
+
+```GWT
+Given 正式 /socai 开工（产五件套前）
+When 编排者 spawn 只读 Scout（只读 Explore）扫目标相关 file:line 锚点
+Then 锚点落 repo-notes.md（编排者仍不碰源码——零渗漏铁律不变，降弱模型猜路径跑偏）
+```
+
 ## 评估基线（改前改后必跑 report 对照，mechanical-loop B8）
 
 ```GWT

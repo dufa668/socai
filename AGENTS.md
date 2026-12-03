@@ -10,6 +10,7 @@
 | 入口 | 说明 |
 |------|------|
 | `/socai <目标>` | 编排 skill（`.claude/skills/socai/`） |
+| `/socai-spike <假设>` | 证伪前置快速试错（`.claude/skills/socai-spike/`）；方向未证/SPIKE_REQUIRED 时用，清晰确定性任务直接走 /socai |
 | `socai-executor` / `socai-reviewer` | subagent（`.claude/agents/`） |
 | `socai-call` | 多模型薄壳：`plan-review` / `diff-review` / `exec` |
 | `socai-backends.mjs` | `runAgent` / `resolveRouting` spawn 单点 |
