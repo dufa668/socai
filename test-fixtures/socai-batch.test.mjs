@@ -2392,3 +2392,71 @@ test('anchor: goal + 00-master 非目标/Invariants + 进度，≤20 行（防�
     cleanup(dir, logRoot);
   }
 });
+
+// ---------- delta 复审机械咽喉（2026-12-04：verify 算 delta_base，编排者只透传） ----------
+
+test('verify: 上轮 review 事件记 head 且有新 commit → delta_base=上轮 head；同 head 回落批基线；review-done 记 head', () => {
+  const dir = mkTmp('socai-batch-delta-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, '.gitignore'), '.socai/\n');
+  writeFileSync(path.join(dir, 'check.js'), 'process.exit(0);\n');
+  mkdirSync(path.join(dir, 'app'), { recursive: true });
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 0 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'base']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  mkdirSync(path.join(dir, 'auth'), { recursive: true });
+  writeFileSync(path.join(dir, 'auth', 'x.ts'), 'export const x = 1;\n');
+  writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 42 };\n');
+  git(dir, ['add', '-A']);
+  git(dir, ['commit', '-q', '-m', 'feat: touch auth', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+  writeFeatureList(dir, 'dl1', { orig: [ENTRY], mutate: (es) => { es[0].passes = true; es[0].commit = 'auth0000'; } });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'dl1');
+  const home = mkFakeHome({ 'check-test-gate.sh': greenTestGate });
+  const env = { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home };
+  const vargs = ['verify', '--slug', 'dl1', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'];
+  try {
+    // 首审：无上轮 review → delta_base = 批基线，无 delta_review 标记
+    const r1 = runBatch(vargs, { cwd: dir, env });
+    assert.equal(r1.status, 0, r1.stderr);
+    const j1 = JSON.parse(r1.stdout);
+    assert.equal(j1.next, 'review');
+    assert.equal(j1.delta_base, base, '首审 delta_base = 批基线');
+    assert.ok(!('delta_review' in j1));
+    const head1 = j1.head;
+
+    // review-done 落 APPROVE verdict → review 事件必须记 head（delta 闭环的锚）
+    const rd = runBatch(
+      ['review-done', '--slug', 'dl1', '--feature', 'fix-answer', '--verdict-json', JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [] })],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(rd.status, 0, rd.stderr);
+    const rev = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.equal(rev.head, head1, 'review 事件记本轮回看 head');
+
+    // fixer 后新 commit → 再 verify：delta_base = 上轮 review head（机械，编排者只透传）
+    writeFileSync(path.join(dir, 'app', 'feature.js'), 'module.exports = { answer: 43 };\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'fix: 43', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+    const r2 = runBatch(vargs, { cwd: dir, env });
+    const j2 = JSON.parse(r2.stdout);
+    assert.equal(j2.next, 'review');
+    assert.equal(j2.delta_base, head1, '复审 delta_base = 上轮 review head');
+    assert.equal(j2.delta_review, true);
+
+    // 上轮 head == 当前 head（无新 commit）→ 回落批基线，防 delta diff 为空
+    const rd2 = runBatch(
+      ['review-done', '--slug', 'dl1', '--feature', 'fix-answer', '--verdict-json', JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [] })],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(rd2.status, 0, rd2.stderr);
+    const r3 = runBatch(vargs, { cwd: dir, env });
+    const j3 = JSON.parse(r3.stdout);
+    assert.equal(j3.delta_base, j3.head === head1 ? base : j3.delta_base, '同 head 时不得给出会导致空 diff 的 delta_base');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});

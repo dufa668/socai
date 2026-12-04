@@ -688,6 +688,10 @@ export function runReviewDone(opts, { env, out, err }) {
   const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
   const attemptsNow = countFixerEvents(env, opts.slug, opts.feature); // attempts 真源 = jsonl（per-feature cap，见函数注）
   const reviewer = opts.reviewer || null;
+  // 本轮 review 的 head 锚（verify 的 delta 复审据此算「上轮审到哪」——机械闭环，见 runVerify）
+  const reviewedHead = (() => {
+    try { return git(['rev-parse', 'HEAD'], cwd, env).stdout.trim() || null; } catch { return null; }
+  })();
   const carryPath = path.join(slugDir, 'carry.md');
   const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
   const warnings = [...(parsed.ok ? parsed.warnings : [])];
@@ -709,6 +713,7 @@ export function runReviewDone(opts, { env, out, err }) {
       schema: 2, origin: 'batch', feature: opts.feature, verdict: 'unavailable',
       blocker: [], concern: [], nit: [], topics: [], delta, reviewer, next, retry,
       reason: 'review_unavailable',
+      ...(reviewedHead ? { head: reviewedHead } : {}),
     }, evCtx);
     mirrorProgress(slugDir, `review ${opts.feature} verdict=unavailable retry=${retry} next=${next} (review-done)`, err);
     writeJson(out, {
@@ -759,6 +764,7 @@ export function runReviewDone(opts, { env, out, err }) {
     blocker: blockers, concern: concerns, nit: parsed.nit, topics, delta, reviewer, next,
     ...(reason ? { reason } : {}),
     ...(next === 'fixer' ? { attempts } : {}),
+    ...(reviewedHead ? { head: reviewedHead } : {}),
   }, evCtx);
   if (next === 'fixer') {
     logEvent('fixer', { schema: 2, origin: 'batch', feature: opts.feature, reason, attempts }, evCtx);
@@ -1223,6 +1229,18 @@ export async function runVerify(opts, { env, out, err }) {
   ].slice(0, 15);
   for (const line of summary) err.write(`${line}\n`);
 
+  // delta 复审机械咽喉（2026-12-04）：上轮 review 事件记有 head 且其后有新 commit → delta_base=上轮 head。
+  // 编排者只透传 stdout 的 delta_base——「复审只审增量」从 prompt 约束（复刻版实证会被即兴）降为机械输出；
+  // 上轮 head == 当前 head（无新 commit，delta diff 会为空）→ 回落批基线全量审。
+  let deltaBase = opts.base;
+  if (next === 'review') {
+    const prior = (readEvents(env, opts.slug) || [])
+      .filter((e) => e.type === 'review' && e.feature === opts.feature
+        && typeof e.head === 'string' && e.head && e.head !== head)
+      .pop();
+    if (prior) deltaBase = prior.head;
+  }
+
   writeJson(out, {
     next,
     ...(reason ? { reason } : {}),
@@ -1234,7 +1252,7 @@ export async function runVerify(opts, { env, out, err }) {
     ...(opts.batch !== undefined ? { batch: Number(opts.batch) || opts.batch } : {}),
     gates,
     ...(warnings.length ? { warnings } : {}),
-    ...(next === 'review' ? { delta_base: opts.base } : {}),
+    ...(next === 'review' ? { delta_base: deltaBase, ...(deltaBase !== opts.base ? { delta_review: true } : {}) } : {}),
     ...(gateSummaryPath ? { gate_summary_path: gateSummaryPath } : {}),
   });
   return 0;
