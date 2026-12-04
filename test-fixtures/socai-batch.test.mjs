@@ -3,13 +3,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { computeRunMetrics, computeSummary } from '../socai-batch.mjs';
+import { computeRunMetrics, computeSummary, detectEventDrift } from '../socai-batch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -2458,5 +2458,55 @@ test('verify: 上轮 review 事件记 head 且有新 commit → delta_base=上�
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+/** 事件形状审计的模块级薄封装（computeRunMetrics 已内联同函数，测试直连导出）。 */
+function computeDrift(events) { return detectEventDrift(events); }
+function appendEvent(logRoot, runId, obj) {
+  appendFileSync(path.join(logRoot, 'runs', `${runId}.jsonl`), JSON.stringify(obj) + '\n');
+}
+
+// ---------- 事件形状审计（2026-12-04：抓绕过机械写方的手拼事件，护报表地基） ----------
+
+test('detectEventDrift: 复数键/非 batch|call origin 的 gate/review/fixer 记 drift；schema2 机械形状与 schema1 legacy 零误报', () => {
+  const d1 = computeDrift([
+    { ts: 't1', type: 'review', verdict: 'CONCERNS', blockers: [], concerns: [], nits: [] }, // 复刻版手拼形态
+  ]);
+  assert.equal(d1.count, 1, '复数键 review = 手拼漂移');
+  assert.match(d1.items[0], /复数键/);
+
+  const d2 = computeDrift([
+    { ts: 't2', type: 'review', origin: 'llm', blocker: [], concern: [], nit: [] }, // origin 声明了但不是机械写方
+    { ts: 't3', type: 'gate', origin: 'batch', gates: [] }, // 机械写方 → 不记
+    { ts: 't4', type: 'fixer', origin: 'batch', reason: 'gate:x' }, // 不记
+    { ts: 't5', type: 'review', blocker: [], concern: [], nit: [], origin: 'batch', schema: 2 }, // 不记
+    { ts: 't6', type: 'review', verdict: 'CONCERNS', attempt: 1 }, // schema:1 legacy（缺 origin）→ 不记
+    { ts: 't7', type: 'recall', status: 'ok', origin: 'llm-ish' }, // 非审计类型 → 不记
+    { ts: 't8', type: 'gate', gates: [] }, // 缺 origin（legacy）→ 不记
+  ]);
+  assert.equal(d2.count, 1, '只有非机械 origin 的 review 记 drift');
+  assert.match(d2.items[0], /origin=llm/);
+  assert.equal(computeDrift([]).count, 0);
+  assert.equal(computeDrift(null).count, 0);
+});
+
+test('finish: events_drift 警告进 stderr + stdout JSON；干净 run 零 drift 静默', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'fd1', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'fd1');
+  try {
+    // 手拼一条复数键 review 事件（复刻版形态）
+    appendEvent(logRoot, runId, { ts: new Date().toISOString(), run_id: runId, type: 'review', feature: 'fix-answer', verdict: 'CONCERNS', blockers: [{ id: 'B1' }], concerns: [], nits: [] });
+    const r = runBatch(['finish', '--slug', 'fd1', '--status', 'aborted', '--reason', 'test'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /events_drift:1/);
+    assert.match(r.stderr, /复数键/);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.events_drift, 1);
+  } finally {
+    cleanup(dir, logRoot);
   }
 });

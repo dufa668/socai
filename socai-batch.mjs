@@ -510,6 +510,33 @@ function logEvent(type, payload, { slug, batch, cwd, env, err }) {
 // ---------- review-done / finish：jsonl 与 carry 读取 ----------
 
 /** 当前 run 的全部事件（坏行跳过；无指针/读不到 → null）。 */
+/**
+ * 事件形状审计（2026-12-04）：抓「绕过机械写方的手拼事件」。只取零误报两条规则——
+ * ① review 事件带 blockers/concerns/nits 复数键（两种 schema 的机械写方都用单数；
+ *   conversation-kernel 复刻版实证手拼形态，导致 report blockers_caught=0 系统性低估）；
+ * ② gate/review/fixer 事件 origin 存在且 ∉ {batch, call}（recall/plan_snapshot/spike/run_*
+ *   等其它类型与缺 origin 的 schema:1 legacy 均不查，零误报）。
+ * 返回 {count, items}；消费方：finish 收口警告 + report 暴露。
+ */
+export function detectEventDrift(events) {
+  const items = [];
+  for (const e of Array.isArray(events) ? events : []) {
+    if (!e || typeof e !== 'object') continue;
+    const at = e.ts || '?';
+    if (e.type === 'review') {
+      if ('blockers' in e || 'concerns' in e || 'nits' in e) {
+        items.push(`review@${at} 复数键 blockers/concerns/nits（机械写方用单数 blocker/concern/nit）`);
+      } else if (e.origin !== undefined && e.origin !== 'batch' && e.origin !== 'call') {
+        items.push(`review@${at} origin=${e.origin}（非 batch/call 机械写方）`);
+      }
+    } else if ((e.type === 'gate' || e.type === 'fixer')
+      && e.origin !== undefined && e.origin !== 'batch' && e.origin !== 'call') {
+      items.push(`${e.type}@${at} origin=${e.origin}（非 batch/call 机械写方）`);
+    }
+  }
+  return { count: items.length, items };
+}
+
 function readEvents(env, slug) {
   const runId = readRunId(env, slug);
   if (!runId) return null;
@@ -1559,6 +1586,16 @@ export function runFinish(opts, { env, out, err }) {
   }
 
   const carry = carryStats(path.join(slugDir, 'carry.md'));
+  // 事件形状审计（2026-12-04，conversation-kernel 实证）：复刻版编排者手拼 review 事件用
+  // blockers/concerns/nits 复数键，绕过 review-done 机械写方 → report blockers_caught=0 系统性
+  // 低估。账本是所有决策的输入，污染必须显式暴露（警告不拒绝——拒绝会被加 flag 绕过，
+  // 暴露已足够让报表读者知道该 run 数字不可信）。规则只取零误报两条。
+  const drift = detectEventDrift(events);
+  if (drift.count > 0) {
+    err.write(`⚠️ events_drift:${drift.count} —— ${drift.count} 条事件形状偏离机械写方（手拼嫌疑），该 run 的报表数字不可全信:\n`);
+    for (const d of drift.items.slice(0, 5)) err.write(`  ⚠️ ${d}\n`);
+    if (drift.count > drift.items.length) err.write(`  …共 ${drift.count} 条\n`);
+  }
   const attemptsTotal = events.filter((e) => e.type === 'fixer').length;
   const featuresTotal = features ? features.length : (markdownRows ? markdownRows.length : 0);
   const featuresPassed = features
@@ -1652,6 +1689,7 @@ export function runFinish(opts, { env, out, err }) {
     status,
     distill: distillValue,
     run_id: runId,
+    ...(drift.count > 0 ? { events_drift: drift.count } : {}),
     carry_open: carry.open.length,
     unreviewed: carry.unreviewed.length,
     attempts_total: attemptsTotal,
@@ -2179,6 +2217,7 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
     repo: start && start.target_repo ? path.basename(String(start.target_repo)) : null,
     schema: declared === 2 || (declared === undefined && hasSchema2) ? '2' : (hasSchema2 ? '1+2' : '1→2'),
     events: events.length,
+    events_drift: detectEventDrift(events).count, // >0 = 有手拼事件混入，该 run 报表数字不可全信
     unfinished: !finish || status === 'aborted',
     total_min: totalMin,
     gap_min: r1(gapMs),
@@ -2766,6 +2805,11 @@ export function runReport(opts, { env, out, err }) {
     const gateTotal = runs.reduce((s, r) => s + (Number.isFinite(r.gate_catches) ? r.gate_catches : 0), 0);
     const blockerTotal = runs.reduce((s, r) => s + (Number.isFinite(r.blockers_caught) ? r.blockers_caught : 0), 0);
     err.write(`价值汇总 — gate拦截 ${gateTotal} / review BLOCKER ${blockerTotal} / spike GO ${sf.go}·PIVOT ${sf.pivot}·KILL ${sf.kill}\n`);
+    const driftRuns = runs.filter((r) => (r.events_drift || 0) > 0);
+    if (driftRuns.length > 0) {
+      err.write(`⚠️ events_drift — ${driftRuns.length} 条 run 混入手拼事件（blockers_caught 等数字被低估，见 jsonl）: `
+        + `${driftRuns.map((r) => `${r.run_id.slice(-24)}:${r.events_drift}`).join(' ')}\n`);
+    }
     err.write(`${execStderrLine(runs)}\n`);
   }
 
