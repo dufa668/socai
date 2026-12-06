@@ -73,6 +73,7 @@ test('声明 app-size 但目录无 .app/.dmg → 非 0（fail-loud，禁止 stag
   });
 });
 
+// keep: 收尾产物测量命令引用
 test('SKILL.md 收尾含 acceptance.artifact / check-artifact.sh 锚点', () => {
   assert.match(SKILL, /acceptance\.artifact/, 'SKILL 缺 acceptance.artifact 字段协议');
   assert.match(SKILL, /check-artifact\.sh/, 'SKILL 收尾缺 check-artifact.sh 锚点');

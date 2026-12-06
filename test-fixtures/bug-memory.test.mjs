@@ -297,6 +297,7 @@ test('bug-memory: doctor 有 search.ts + db（无 tsx）→ exit 0 且不报「�
   }
 });
 
+// keep: 降级复述纪律，无机器等价物
 test('bug-memory: SKILL step 0.3 mentions ⚠️ 降级 → progress.md 复述', () => {
   const skill = readFileSync(path.join(root, '.claude/skills/socai/SKILL.md'), 'utf8');
   assert.match(skill, /⚠️.*降级.*progress\.md/);

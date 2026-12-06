@@ -984,6 +984,7 @@ test('verify B7: entry.artifact → isChoiceApp 观测 risk.paradigm（choice / 
 
 // ---------- 协议锚点 ----------
 
+// keep: 编排者必须跑的命令引用（verify / plan-next 动词）
 test('协议锚点：SKILL.md 步骤 2.2 走 socai-batch verify；orchestration.spec 有 socai-batch 协议节', () => {
   const skill = readFileSync(SKILL_PATH, 'utf8');
   assert.match(skill, /socai-batch\.mjs verify/, 'SKILL.md 2.2 须改为跑 socai-batch verify 读 next');

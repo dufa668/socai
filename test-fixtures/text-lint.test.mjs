@@ -15,6 +15,8 @@
 // L5 lint：.claude/skills/ 一级目录名 allowlist（防手造孤儿 skill 目录——没进 installer 就是不存在的能力）。
 // L6 lint：install.sh SKILLS= 列表 == README「仓库里有什么」表 skill 行（装的和宣传的必须同一份清单）。
 // L7 lint：docs 手抄测试计数禁令（/\d+ (测试绿|pass|tests)/）——计数随提交即过期，读者无从核对。
+// L8 lint：protocol-baseline 锚点三分类收口——保留的判断铁律锚必须带 // keep: 理由；
+//   行为已覆盖的 gate 名不得再作 SKILL 散文锚（socai-batch.test.mjs 有机械行为测试兜底）。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -301,4 +303,26 @@ test('L2 真文件扫描：编排者文案无批次 ID 断链 token', () => {
   });
   const detail = violations.map((v) => `${v.file}:${v.line} ${v.tokens.join(',')}`).join('\n  ');
   assert.deepEqual(violations, [], `批次 ID 断链（改 spec 节名或描述词）：\n  ${detail}`);
+});
+
+/** L8 禁锚：行为已由 socai-batch.test.mjs 机械覆盖的 gate 名，不得再作 SKILL 散文锚 */
+export const L8_GATE_ANCHORS = [
+  'E2E_MISSING',
+  'TRAILER_MISSING',
+  'PASSES_NOT_FLIPPED',
+  'fixer_exhausted',
+  'NO_GATE_EVENT',
+  'review_retry',
+];
+
+test('L8 真文件扫描：protocol-baseline keep 注释 ≥15 且 gate 名不再作 SKILL 散文锚', () => {
+  const src = readFileSync(path.join(root, 'test-fixtures/protocol-baseline.test.mjs'), 'utf8');
+  const keepCount = (src.match(/\/\/ keep:/g) ?? []).length;
+  assert.ok(keepCount >= 15, `判断铁律锚必须带 // keep: 理由：实际 ${keepCount} < 15`);
+  const banned = L8_GATE_ANCHORS.filter((g) => new RegExp(`assert\\.match\\(SKILL,\\s*/${g}/`).test(src));
+  assert.deepEqual(
+    banned,
+    [],
+    `gate 名不得再作 SKILL 散文锚（行为测试在 socai-batch.test.mjs）：${banned.join(', ')}`,
+  );
 });
