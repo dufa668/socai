@@ -235,6 +235,7 @@ test('B7: executor.md 开工仪式 + init.sh 冒烟 + trailer + 翻 passes 锚�
   assert.match(executor, /test-first|test-first/i, '保留 test-first 纪律');
   assert.match(executor, /wip\(batch\):/, '保留 wip 规则');
   assert.match(executor, /switch\/merge\/push|绝不 switch/, '保留不 switch/merge/push 纪律');
+  assert.match(executor, /禁止 `git add -A`/, '并行纪律：禁 add -A');
 });
 
 // keep: orch spec 四动词/收工 GWT 存在性锚——脚本行为分流到 socai-batch.test.mjs 后，spec 侧条文仍是 SSOT 的一部分
