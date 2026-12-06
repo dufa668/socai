@@ -73,14 +73,14 @@ test('fixture SKILL.md 9000B → 恰一行 WARN（exit 0）；--fail → FAIL �
   assert.equal(warn.status, 0, `warn exit 0, stderr=${warn.stderr}`);
   assert.equal(
     warn.stdout,
-    'TEXT_BUDGET_WARN:path:.claude/skills/socai/SKILL.md bytes=9000 budget=8192\n',
+    'TEXT_BUDGET_WARN:path:.claude/skills/socai/SKILL.md bytes=9000 budget=2560\n',
   );
 
   const fail = runCliIn(['--fail'], dir);
   assert.equal(fail.status, 1);
   assert.equal(
     fail.stdout,
-    'TEXT_BUDGET_FAIL:path:.claude/skills/socai/SKILL.md bytes=9000 budget=8192\n',
+    'TEXT_BUDGET_FAIL:path:.claude/skills/socai/SKILL.md bytes=9000 budget=2560\n',
   );
 });
 
@@ -134,7 +134,7 @@ test('--json：stdout 单行 {ok, over:[{key,bytes,budget}]}', () => {
   assert.equal(r.stdout.trimEnd().split('\n').length, 1);
   assert.deepEqual(JSON.parse(r.stdout), {
     ok: false,
-    over: [{ key: 'path:.claude/skills/socai/SKILL.md', bytes: 9000, budget: 8192 }],
+    over: [{ key: 'path:.claude/skills/socai/SKILL.md', bytes: 9000, budget: 2560 }],
   });
 });
 
@@ -173,11 +173,15 @@ test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru
   }
 });
 
-test('真仓编排者 SKILL.md 字节预算：≤8192B（SOCAI_SKILL_SLIM 剪枝红线——机器行为散文改命令引用）', () => {
+test('真仓编排者 SKILL.md 字节预算：≤2560B + SSOT 数字未松绑（skill-shrink-to-run 四步收口）', () => {
+  assert.equal(
+    BUDGETS.find((b) => b.key === 'path:.claude/skills/socai/SKILL.md').budget, 2560,
+    'BUDGETS 的 SKILL 预算被改松（四步脚本口径退役编排散文后的红线）',
+  );
   const bytes = Buffer.byteLength(
     readFileSync(path.join(repoRoot, '.claude/skills/socai/SKILL.md'), 'utf8'),
   );
-  assert.ok(bytes <= 8192, `.claude/skills/socai/SKILL.md=${bytes}B 超预算 8192B`);
+  assert.ok(bytes <= 2560, `.claude/skills/socai/SKILL.md=${bytes}B 超预算 2560B`);
 });
 
 // runCli 机制锚：超限 → 1 钉在合成 fixture 上（不依赖真仓瞬时状态）；

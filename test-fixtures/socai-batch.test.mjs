@@ -17,8 +17,8 @@ const root = path.join(here, '..');
 const BATCH = path.join(root, 'socai-batch.mjs');
 const RUN_LOG = path.join(root, '.claude/skills/socai/_runtime/run-log.sh');
 const REAL_GATES = path.join(root, '.claude/skills/socai-run/references/gates');
-const SKILL_PATH = path.join(root, '.claude/skills/socai/SKILL.md');
 const ORCH_SPEC_PATH = path.join(root, 'specs/socai/orchestration.spec.md');
+const SKILL_PATH = path.join(root, '.claude/skills/socai/SKILL.md');
 
 const GIT_CFG = ['-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false'];
 
@@ -1250,14 +1250,17 @@ test('verify/review-done --repo: git 在 worktree 跑，.socai/<slug>/ 仍从主
 
 // ---------- 协议锚点 ----------
 
-// keep: 编排者必须跑的命令引用（verify / plan-next 动词；裸 PATH 形态——装到目标仓也能用，B1）
-test('协议锚点：SKILL.md 步骤 2.2 走 socai-batch verify；orchestration.spec 有 socai-batch 协议节', () => {
-  const skill = readFileSync(SKILL_PATH, 'utf8');
-  assert.match(skill, /socai-batch(\.mjs)? verify/, 'SKILL.md 2.2 须改为跑 socai-batch verify 读 next');
-  assert.match(skill, /socai-batch(\.mjs)? plan-next/, 'SKILL.md 2.1 须提 plan-next');
-  assert.ok(!skill.includes('node socai-batch.mjs'), 'SKILL.md 不得再含 node socai-batch.mjs 死链形态（B1：目标仓无此相对路径）');
+// keep: spec 协议节存在性锚（SKILL 命令引用锚已退役——四动词由 socai-batch run 自己跑，行为测试在本文件）
+test('协议锚点：orchestration.spec 有 socai-batch 协议节', () => {
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(spec, /socai-batch 协议/, 'orchestration.spec.md 缺 socai-batch 协议节');
+});
+
+// keep: SKILL 报告步命令引用 + 基线文档指针（anchors 烟测要求 ≥3 test 文件钉 SKILL，防孤儿 skill）
+test('协议锚点：SKILL 报告步指向 report --json + eval 基线文档', () => {
+  const skill = readFileSync(SKILL_PATH, 'utf8');
+  assert.match(skill, /socai-batch report --slug <slug> --json/, 'SKILL 报告步缺 report 命令');
+  assert.match(skill, /docs\/socai-eval-baseline\.md/, 'SKILL 缺 eval 基线对照指针');
 });
 
 // ---------- review-done（mechanical-loop B4a：I5 blocker-only + carry disposition + I12） ----------

@@ -27,10 +27,3 @@ test('dir migration: .gitignore contains .socai/', () => {
   const gitignore = readFileSync(path.join(root, '.gitignore'), 'utf8');
   assert.match(gitignore, /^\.socai/m);
 });
-
-// keep: 编排者产物与执行单元铁律
-test('dir migration: SKILL step 0.4 has two-layer plan structure', () => {
-  const skill = readFileSync(path.join(root, '.claude/skills/socai/SKILL.md'), 'utf8');
-  assert.match(skill, /NN-<topic>\.spec\.md/);
-  assert.match(skill, /executor 只读本批/);
-});

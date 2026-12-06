@@ -11,7 +11,6 @@ import test from 'node:test';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const SCRIPT = path.join(root, '.claude/skills/socai/_runtime/check-artifact.sh');
-const SKILL = readFileSync(path.join(root, '.claude/skills/socai/SKILL.md'), 'utf8');
 
 const APP_FIXTURE = 'test-fixtures/artifact-app-size'; // 内含假 Lexi.app（约 2MB）
 const EMPTY_FIXTURE = 'test-fixtures/artifact-app-size/empty'; // 无 .app/.dmg
@@ -71,10 +70,4 @@ test('声明 app-size 但目录无 .app/.dmg → 非 0（fail-loud，禁止 stag
   withSpec([`acceptance.artifact: kind=app-size max=250M measure=du-app path=${EMPTY_FIXTURE}`], ({ code }) => {
     assert.notEqual(code, 0, '找不到产物必须 fail-loud');
   });
-});
-
-// keep: 收尾产物测量命令引用
-test('SKILL.md 收尾含 acceptance.artifact / check-artifact.sh 锚点', () => {
-  assert.match(SKILL, /acceptance\.artifact/, 'SKILL 缺 acceptance.artifact 字段协议');
-  assert.match(SKILL, /check-artifact\.sh/, 'SKILL 收尾缺 check-artifact.sh 锚点');
 });

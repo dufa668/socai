@@ -1018,32 +1018,11 @@ test('Batch 06 无 CoT 反模式：executor.md / SKILL 无 step-by-step 类 prom
   assert.doesNotMatch(skill, cotPattern, 'SKILL.md 不应含 CoT 反模式');
 });
 
-test('cursor-host：SKILL 三选一含 Cursor 宿主 Task，禁止 host 路径走 socai-call exec', () => {
-  const skill = readFileSync(path.join(here, '.claude/skills/socai/SKILL.md'), 'utf8');
-  assert.match(skill, /三选一/, '步骤 0 应写 executor 模式三选一');
-  assert.match(skill, /cursor-host/, '应出现 cursor-host 记法');
-  assert.match(skill, /cursor-cli/, '应出现 cursor-cli 回落记法');
-  assert.match(skill, /host=cursor/, 'cursor-host 须绑定 host=cursor');
-  assert.match(skill, /显式.*model|model=<config model>/, 'cursor-host 须显式传 model');
-  // host 路径明确禁止对本批再跑 socai-call exec
-  assert.match(skill, /禁止.*socai-call exec|不.*走 `socai-call exec`/, 'cursor-host 禁止 socai-call exec');
-  const spec = readFileSync(path.join(here, 'specs/ma-v3-architecture.spec.md'), 'utf8');
-  assert.match(spec, /cursor-host/, 'ma-v3 spec 应含 cursor-host GWT');
-  assert.match(spec, /cursor-cli/, 'ma-v3 spec 应含 cursor-cli GWT');
-});
-
 // --- B01 common-sense-loop: default timeouts + spine strings ---
 test('B01 socai-call：exec 默认 timeout 3600，diff-review/plan-review 默认 600', () => {
   assert.equal(maCall.defaultTimeoutSec('exec'), 3600, 'exec 无 --timeout 时默认 3600');
   assert.equal(maCall.defaultTimeoutSec('diff-review'), 600, 'diff-review 无 --timeout 时默认 600');
   assert.equal(maCall.defaultTimeoutSec('plan-review'), 600, 'plan-review 无 --timeout 时默认 600');
-});
-
-test('B01 skill：含 batch_base= 与 wip(batch): 开工禁令', () => {
-  const skill = readFileSync(path.join(here, '.claude/skills/socai/SKILL.md'), 'utf8');
-  assert.match(skill, /batch_base=/, 'SKILL 须写清 progress 记 batch_base=');
-  assert.match(skill, /wip\(batch\):/, 'SKILL 须出现 wip(batch): 约定');
-  assert.match(skill, /不得.*下一批|禁止.*下一批|不开下一批/, 'HEAD 仍是 wip 时禁止开下一批');
 });
 
 // --- B03 common-sense-loop: risk: 派写手 ---

@@ -21,7 +21,7 @@ import { collect } from './agent-text-inventory.mjs';
 
 // ---- 预算常量表（数字 SSOT 在这里，spec 不抄数字；mode 全 fail：真仓已达标零超限，任何回归超限即红）----
 export const BUDGETS = [
-  { key: 'path:.claude/skills/socai/SKILL.md', budget: 8192, mode: 'fail' },
+  { key: 'path:.claude/skills/socai/SKILL.md', budget: 2560, mode: 'fail' },
   { key: 'path:docs/socai-guide.md', budget: 8192, mode: 'fail' },
   { key: 'path:.claude/agents/socai-executor.md', budget: 3072, mode: 'fail' },
   { key: 'path:.claude/agents/socai-reviewer.md', budget: 6144, mode: 'fail' },
