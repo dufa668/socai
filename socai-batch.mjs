@@ -98,7 +98,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 import { resolveRouting, runAgent, backendFamily } from './socai-backends.mjs';
-import { setupWorktree, teardownWorktree, listWorktrees } from './socai-worktree.mjs';
+import { setupWorktree, teardownWorktree, listWorktrees, worktreeBranch } from './socai-worktree.mjs';
 import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff } from './socai-call.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -287,12 +287,19 @@ export function paradigmHit(bugMemPath) {
  * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
  * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令。gate-summary 不在此（B2：verify 落盘
  * `.socai/<slug>/.review/<feature>.gate-summary.md`，next:review 时给 reviewer 消费），prompt 无占位。
+ * worktree 流覆写（B1 worktree 契约）：branch=per-entry worktree 分支（socai/<slug>-<id>，与
+ * socai-worktree.worktreeBranch 同源）；ledgerDir=主仓 .socai/<slug> 绝对路径——repo-notes 指主仓
+ * 正本（worktree 拷贝只读，追加才持久），并新增 `- ledger:` 行点名 feature_list.json：账本面在主仓
+ * 是 executor「只在给定仓库工作目录里动」铁律的唯一 sanctioned 例外，prompt 不点名 executor 就只能
+ * 猜（猜 = 违铁律停，或干脆翻不了）。init.sh 行保持 worktree 相对路径——开工仪式在 worktree 里跑
+ * orchestration 拷入的副本。不传覆写（plan-next 经典流）→ 原形状逐字不变。
  */
-export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = {}) {
+export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false, branch, ledgerDir } = {}) {
   const e = entry || {};
   const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
   const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
   const e2eCmd = typeof e.e2e_cmd === 'string' ? e.e2e_cmd : '';
+  const notesPath = ledgerDir ? path.join(ledgerDir, 'repo-notes.md') : `.socai/${slug}/repo-notes.md`;
   const lines = [
     `risk: ${e.risk || 'low'}`,
     `tags: ${tags}`,
@@ -315,9 +322,10 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
     '',
     '## 环境（开工仪式见 .claude/agents/socai-executor.md）',
     `- 仓目录: ${cwd}`,
-    `- 分支: socai/${slug}`,
-    `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
-    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
+    `- 分支: ${branch || `socai/${slug}`}`,
+    `- repo-notes: ${notesPath}（开工必读；收工追加 ≤10 行${ledgerDir ? '——主仓正本，worktree 内拷贝只读' : ''}）`,
+    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码${ledgerDir ? '；跑 worktree 内拷贝' : ''}）`,
+    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许改此文件——账本面在主仓，源码面在 worktree，其余主仓文件一律不碰）`] : []),
     '',
   ];
   return lines.join('\n');
@@ -327,12 +335,14 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
  * fixer spawn prompt（fixer-prompt-builder）：verify next:fixer / review-done next:fixer 时编排者
  * spawn fixer 用。头两行 risk/tags 同 buildSpawnPrompt（外部模式 extractRiskField 只认 ^risk: 行），
  * entry 全文节同款；环境节分支 = `socai/<slug>-<id>`（per-entry worktree 分支，socai-worktree）。
+ * ledgerDir 覆写同 buildSpawnPrompt（B1）：repo-notes 指主仓正本绝对路径 + `- ledger:` 行点名
+ * feature_list.json（worktree 流 fixer 与 executor 同一 worktree、同一账本契约）。
  * 增量两节：「本轮 gate 红」——exit≠0 的 gate name/exit/tail（tail 截 ≤TAIL_MAX 行，同 writeGateSummary
  * 口径）+ reason 原样 + review 存在时 blocker/concern 的 id/severity/file:line/title/fix（nit 不进，
  * nit 不触发 fixer）；「纪律」三行 + attempt <n>/<cap>（封顶计数真源 = jsonl fixer 事件，P2-10 双通道）。
  * gates 空数组 / review 缺失 / opts 缺省都要不崩——fixer 拿到的 verifyResult 形状随失败路径变化。
  */
-export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap = 3, cwd } = {}) {
+export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap = 3, cwd, ledgerDir } = {}) {
   const e = entry || {};
   const v = verifyResult || {};
   const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
@@ -363,9 +373,9 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
     '## 环境（开工仪式见 .claude/agents/socai-executor.md）',
     `- 仓目录: ${cwd || '（未给；用当前仓）'}`,
     `- 分支: socai/${slug}-${e.id}`,
-    `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
-    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
-    '',
+    `- repo-notes: ${ledgerDir ? path.join(ledgerDir, 'repo-notes.md') : `.socai/${slug}/repo-notes.md`}（开工必读；收工追加 ≤10 行${ledgerDir ? '——主仓正本，worktree 内拷贝只读' : ''}）`,
+    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码${ledgerDir ? '；跑 worktree 内拷贝' : ''}）`,
+    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许改此文件——账本面在主仓，源码面在 worktree，其余主仓文件一律不碰）`] : []),
     '## 本轮 gate 红',
     ...(v.reason !== undefined && v.reason !== null ? [`- reason: ${v.reason}`] : []),
     ...(redGates.length
@@ -1853,6 +1863,24 @@ export function runFinish(opts, { env, out, err }) {
     const violations = donePreconditions({
       features, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
     });
+    // ⑤ NOT_MERGED（B2 兜底，worktree 流专用）：②的 head==entry.commit 在 worktree 流两端同为
+    // worktree sha 永真——拦不住「未合入却 done」。机械真值按 patch-id：cherry-pick 重写 sha
+    // （worktree commit ≠ 主仓 commit），merge-base --is-ancestor entry.commit 对已合入 entry 也
+    // 恒假；`git cherry HEAD <commit>` 出 `+` 行才是 patch 未进 HEAD。空 commit（重试重写同内容）
+    // 无 patch 可等价 → 单独豁免。非 git 仓 / commit 对象不可解析 → 无从验证，不挡（没有 HEAD 可比）。
+    if (features && git(['rev-parse', 'HEAD'], cwd, env).status === 0) {
+      for (const e of features) {
+        if (e.passes !== true || typeof e.commit !== 'string' || e.commit === '') continue;
+        const ch = git(['cherry', 'HEAD', e.commit], cwd, env);
+        const plus = ch.status === 0
+          ? String(ch.stdout || '').split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(2).trim())
+          : [];
+        const unapplied = plus.some((sha) => git(['diff', '--quiet', `${sha}~`, sha], cwd, env).status !== 0);
+        if (ch.status === 0 && unapplied) {
+          violations.push(`NOT_MERGED:${e.id}（entry.commit patch 不在主仓 HEAD——未合入却 passes，done 即假 done）`);
+        }
+      }
+    }
     if (violations.length > 0) {
       err.write(`finish: refuse --status done（I4 前置未满足，done 即真 done）:\n`);
       for (const x of violations) err.write(`  ✗ ${x}\n`);
@@ -2368,11 +2396,14 @@ function pruneOrphanWorktrees(repo, slug, env) {
  *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
  *   F 波循环（--parallel 1 串行；真并行扇出归 run-loop-parallel）：启动先清「已无分支」的残留 worktree；
  *     每波重读 feature_list.json（passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD +
- *     progress.md 追加 wave 行；逐 entry：f1 setupWorktree(batch_base) → f2 buildSpawnPrompt 落盘 →
- *     f3 spawnFeature（INFRA 计数，≥2 STOP）→ f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）读
- *     stdout next → f5 next=fixer 双通道计数 ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走 →
- *     f7 cherry-pick（冲突 → MERGE_CONFLICT STOP，worktree 留证）+ merge 事件 + teardown →
- *     f8 entry.artifact → check-artifact（红 → artifact_failed STOP）。
+ *     progress.md 追加 wave 行；逐 entry：f1 setupWorktree(batch_base) → f1.5 init.sh/repo-notes 拷进
+ *     worktree（B1：worktree 无 .socai，executor 开工仪式不落空）→ f2 buildSpawnPrompt 落盘（branch=
+ *     per-entry worktree 分支 + ledger 行指主仓，B1）→ f3 spawnFeature（INFRA 计数，≥2 STOP）→
+ *     f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）读 stdout next → f5 next=fixer 双通道计数
+ *     ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走 → f7 cherry-pick（patch 已在 HEAD → skip
+ *     pick 走验收；冲突 → rewindEntry 翻回 passes:false + MERGE_CONFLICT STOP，worktree 留证）+
+ *     merge 事件 + teardown → f8 entry.artifact → check-artifact（红 → rewindEntry + artifact_failed
+ *     STOP）。B2：STOP 翻回保重试，finish NOT_MERGED 兜底假 done。
  *   L 停点：波末 --max-waves 到 → stdout 状态卡 exit 0；readySet 空 → runFinish done（distill 要求则
  *     打印 distill required 后 exit 0；finish 拒绝透传 exit 1）；其余 STOP 一律 stdout 单行
  *     {next:"STOP",reason,feature} + exit 1，worktree 不清。
@@ -2544,6 +2575,21 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     return 1;
   };
 
+  // B2 翻回（保重试）：STOP 时 entry 若已被 executor 翻 passes:true，机械翻回 false + 清 commit——
+  // 否则重跑被 selectReadySet 排除 → readySet 空 → finish done「未合入却 done」。只动 passes/commit
+  // （I8 同款两字段）；翻回失败不遮蔽原 STOP reason（done 假 done 还有 finish NOT_MERGED 兜底）。
+  const rewindEntry = (id) => {
+    try {
+      const cur = readList();
+      const me = Array.isArray(cur) ? cur.find((x) => x && x.id === id) : null;
+      if (me && me.passes === true) {
+        me.passes = false;
+        delete me.commit;
+        writeFileSync(flPath, JSON.stringify(cur, null, 2));
+      }
+    } catch { /* 盘上 list 读不了/写不了 → 原样 STOP，兜底在 finish */ }
+  };
+
   // f1–f8 单 entry（串行段；--parallel>1 时同波仍顺序跑，真扇出归 run-loop-parallel）。
   // 返回 {ok:true}（merge 完成）| {infra:true}（spawn 失败一次，调用方计数）| {stop:{reason,feature}}。
   const runEntryWave = async (entry, batchBase) => {
@@ -2555,9 +2601,29 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     } catch {
       return stop(`worktree_failed:${entry.id}`);
     }
-    // f2 spawn prompt（仓目录 = worktree——executor 在隔离分支干活）
+    // f1.5 账本拷贝进 worktree（B1）：worktree 不带 .socai（gitignore 不 checkout）→ executor 开工
+    // 仪式（跑 init.sh / 读 repo-notes）在 worktree cwd 会落空 → 开工即停 BLOCKER env。拷副本进去；
+    // 正本仍在主仓 ledger（prompt 的 repo-notes 行指主仓绝对路径，追加才持久）。
+    try {
+      const wtLedger = path.join(wt, '.socai', opts.slug);
+      mkdirSync(wtLedger, { recursive: true });
+      for (const f of ['init.sh', 'repo-notes.md']) {
+        const srcP = path.join(slugDir, f);
+        if (existsSync(srcP)) {
+          copyFileSync(srcP, path.join(wtLedger, f));
+          if (f === 'init.sh') chmodSync(path.join(wtLedger, f), 0o755);
+        }
+      }
+    } catch {
+      return stop(`worktree_ledger_copy_failed:${entry.id}`);
+    }
+    // f2 spawn prompt（仓目录 = worktree——executor 在隔离分支干活；分支/账本契约按 worktree 流覆写）
     let promptPath = path.join(slugDir, `feature-${entry.id}.prompt.md`);
-    writeFileSync(promptPath, buildSpawnPrompt(opts.slug, entry, { cwd: wt }));
+    writeFileSync(promptPath, buildSpawnPrompt(opts.slug, entry, {
+      cwd: wt,
+      branch: worktreeBranch(opts.slug, entry.id),
+      ledgerDir: slugDir,
+    }));
     for (;;) {
       // f3 spawn executor / fixer（throw 一律 INFRA——真假由计数与封顶兜，循环里不判读）
       try {
@@ -2580,7 +2646,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         const attempt = countFixerEvents(env, opts.slug, entry.id, klass) + 1;
         if (attempt > FIXER_CAP) return stop(`fixer_exhausted:${klass}`);
         promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
-        writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt }));
+        writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
         continue; // 回 f4：fixer 产物再过一轮 verify（prompt 已换）
       }
       break; // f6：next=next / next=review（本 entry 占位——review 接入在 run-loop-review-fixer）→ 可合并
@@ -2592,11 +2658,20 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     } catch { /* 落盘被外部动过 → commit_missing */ }
     const commit = fresh && typeof fresh.commit === 'string' && fresh.commit ? fresh.commit : null;
     if (!commit) return stop(`commit_missing:${entry.id}`);
-    const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit], { encoding: 'utf8', env });
-    if (cp.status !== 0) {
-      const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
-      spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
-      return stop(/conflict/i.test(msg) ? `MERGE_CONFLICT:${entry.id}` : `merge_failed:${entry.id}`);
+    // 已合入短路（B2 翻回重试配套）：重试 entry 的 patch 已在主仓 HEAD（或重试 commit 是空树差）
+    // → 再 pick 必「now empty」exit 1 假死（git 实证）→ 跳过 pick 直接走验收；dst=当前 HEAD。
+    const noOp = git(['diff', '--quiet', 'HEAD', commit], cwd, env).status === 0;
+    if (!noOp) {
+      const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit], { encoding: 'utf8', env });
+      if (cp.status !== 0) {
+        const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
+        spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
+        if (/conflict/i.test(msg)) {
+          rewindEntry(entry.id); // 翻回 passes:false——否则重跑被 readySet 排除 → 假 done（B2）
+          return stop(`MERGE_CONFLICT:${entry.id}`);
+        }
+        return stop(`merge_failed:${entry.id}`);
+      }
     }
     logEvent('merge', {
       schema: 2,
@@ -2612,6 +2687,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       writeFileSync(specPath, synthesizeSpec(entry.id, fresh, fresh.test_cmd));
       const checker = resolveRuntime('check-artifact.sh', cwd, env);
       if (!checker || (spawnSync('bash', [checker, specPath], { cwd, encoding: 'utf8', env }).status ?? 1) !== 0) {
+        rewindEntry(entry.id); // 同 B2：验收红但已翻 passes → 翻回让重跑能重试（改动已合入，重试走 noOp 短路）
         return stop(`artifact_failed:${entry.id}`);
       }
     }

@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
+import { buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
 import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -3663,13 +3663,17 @@ const CONFLICT_LIST = [
 ];
 
 /**
- * run-loop executor mock（按 entry 约定）：按 prompt 首部 `# feature <id>` / `# fixer <id>` 识别，
- * 在 worktree（opts.cwd）写白名单文件 → git add → commit（带 Test-Cmd/E2E trailer）→ 翻主仓
- * .socai/s/feature_list.json 的 passes/commit（I8 只许这两个字段）。变体：
+ * run-loop executor mock——与真实 executor 铁律同款（B1）：不硬编码任何主仓路径，只按 spawn prompt
+ * 契约干活——解析 `- 分支:`（铁律 6 开工认分支，不符即停）、`- init.sh:`（开工必跑，缺 = BLOCKER env
+ * 开工即停）、`- repo-notes:`/`- ledger:`（账本面主仓绝对路径；翻 passes 只写 prompt 点名的 ledger，
+ * prompt 没给 ledger 行就不翻——真实 executor 不会去猜铁律禁动的主仓文件）。工作记录进 calls：
+ * {id, branch, actualBranch, worktree, initPath, initExists, repoNotes, ledger}。
+ * 在 worktree（opts.cwd）写白名单文件 → git add → commit（带 Test-Cmd/E2E trailer）。变体：
  *   - noFlip：照常干活但不翻 passes → verify 恒 next:fixer（fixer_exhausted 路径）
  *   - throwAll：每次 throw ETIMEDOUT → spawn INFRA（infra_fails 路径）
  *   - drift {entry,file,worktreeContent,mainContent}：该 entry 在 worktree 写 worktreeContent，
- *     并向主仓任务分支 commit mainContent（模拟并发漂移 → cherry-pick 冲突）
+ *     并向主仓任务分支 commit mainContent（模拟并发漂移 → cherry-pick 冲突；这是 harness 扮演
+ *     另一个主仓写者，不是 executor 行为）
  */
 function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null } = {}) {
   const calls = [];
@@ -3678,11 +3682,34 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null 
     runAgent: async (_backend, prompt, opts = {}) => {
       const m = /^# (?:feature|fixer) (\S+)/m.exec(prompt);
       const id = m ? m[1] : '?';
-      calls.push(id);
       if (throwAll) {
+        calls.push({ id });
         const e = new Error('ETIMEDOUT');
         e.code = 'ETIMEDOUT';
         throw e;
+      }
+      // 开工仪式：解析 prompt 契约（路径相对 仓目录=worktree 解析，同真实 executor；
+      // prompt 行格式为 `路径（注）`——注解紧跟路径无空格，取值截到全角括号前）
+      const promptVal = (re) => {
+        const raw = (re.exec(prompt) || [])[1] || '';
+        const cut = raw.indexOf('（');
+        return (cut >= 0 ? raw.slice(0, cut) : raw).trim();
+      };
+      const wt = opts.cwd ? path.resolve(opts.cwd) : '';
+      const resolveForExecutor = (p) => (p && path.isAbsolute(p) ? p : p && wt ? path.join(wt, p) : '');
+      const branch = promptVal(/^- 分支: (\S+)/m);
+      const initPath = resolveForExecutor(promptVal(/^- init\.sh: (\S+)/m));
+      const repoNotes = resolveForExecutor(promptVal(/^- repo-notes: (\S+)/m));
+      const ledger = resolveForExecutor(promptVal(/^- ledger: (\S+)/m));
+      const actualBranch = wt
+        ? spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: wt, encoding: 'utf8' }).stdout.trim()
+        : '';
+      calls.push({ id, branch, actualBranch, worktree: wt, initPath, initExists: initPath ? existsSync(initPath) : false, repoNotes, ledger });
+      if (branch && actualBranch && branch !== actualBranch) {
+        throw new Error(`BLOCKER branch: prompt 分支 ${branch} ≠ worktree 实际 ${actualBranch}（铁律 6 认分支，停）`);
+      }
+      if (!initPath || !existsSync(initPath)) {
+        throw new Error(`BLOCKER env: init.sh 不在（${initPath || 'prompt 无 init.sh 行'}）——开工必跑，非 0/缺 → 停`);
       }
       const cwd = opts.cwd;
       const entry = list.find((e) => e.id === id);
@@ -3694,13 +3721,13 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null 
         throw new Error(`mock git commit ${id} 失败`);
       }
       if (!noFlip) {
+        if (!ledger) throw new Error('BLOCKER contract: prompt 无 ledger 行——executor 没有 sanctioned 账本路径，不猜不碰主仓');
         const sha = gitIn(['rev-parse', 'HEAD']).stdout.trim();
-        const flPath = path.join(fx.repo, '.socai', 's', 'feature_list.json');
-        const cur = JSON.parse(readFileSync(flPath, 'utf8'));
+        const cur = JSON.parse(readFileSync(ledger, 'utf8'));
         const me = cur.find((e) => e.id === id);
         me.passes = true;
         me.commit = sha;
-        writeFileSync(flPath, JSON.stringify(cur, null, 2));
+        writeFileSync(ledger, JSON.stringify(cur, null, 2));
       }
       if (drift && id === drift.entry) {
         writeFileSync(path.join(fx.repo, drift.file), drift.mainContent);
@@ -3807,7 +3834,11 @@ test('run loop: 不翻 passes → verify next:fixer → fixer spawn（prompt 换
   assert.equal(stop.next, 'STOP');
   assert.equal(stop.reason, 'fixer_exhausted:gate');
   assert.equal(stop.feature, 'loop-a');
-  assert.deepEqual(hooks.calls, ['loop-a', 'loop-a', 'loop-a'], 'executor 1 次 + fixer 2 次（attempt 4 > cap 3 停）');
+  assert.deepEqual(hooks.calls.map((c) => c.id), ['loop-a', 'loop-a', 'loop-a'], 'executor 1 次 + fixer 2 次（attempt 4 > cap 3 停）');
+  const fxCall = hooks.calls[1];
+  assert.equal(fxCall.branch, 'socai/s-loop-a', 'fixer prompt 分支 = 同一 worktree 分支');
+  assert.equal(fxCall.ledger, path.join(fx.repo, '.socai', 's', 'feature_list.json'), 'fixer prompt ledger = 主仓绝对路径');
+  assert.equal(fxCall.initExists, true, 'fixer prompt init.sh = worktree 拷贝（在）');
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'fixer-loop-a.prompt.md')), true, 'fixer prompt 落盘');
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, 'STOP worktree 不清');
 });
@@ -3853,4 +3884,129 @@ test('run loop: --max-waves 1 → 波末状态卡 exit 0（passes/next/waves/inf
   const card = JSON.parse(out.split('\n').filter(Boolean).pop());
   assert.deepEqual(card, { next: ['loop-b'], passes: '1/2', waves: 1, infra_fails: 0 });
   assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), true, '未 finish，指针保留（下轮 run 续跑）');
+});
+
+// ---------- B1：spawn prompt worktree 契约（branch=worktree 分支 / ledger 指主仓 / worktree 有 init.sh） ----------
+
+test('buildSpawnPrompt/buildFixerPrompt: {branch, ledgerDir} 覆写——worktree 模式分支=per-entry 分支、账本=主仓绝对路径；缺省调用方形状不变', () => {
+  const entry = LOOP_LIST[0];
+  const wt = buildSpawnPrompt('s', entry, { cwd: '/wt/loop-a', branch: 'socai/s-loop-a', ledgerDir: '/repo/.socai/s' });
+  assert.match(wt, /^- 分支: socai\/s-loop-a$/m, '分支 = worktree 分支（socai-worktree.worktreeBranch 同款），非 socai/<slug>');
+  assert.match(wt, /^- repo-notes: \/repo\/\.socai\/s\/repo-notes\.md（/m, 'repo-notes = 主仓正本绝对路径（worktree cwd 下也可读；追加持久）');
+  assert.match(wt, /^- init\.sh: \.socai\/s\/init\.sh（/m, 'init.sh = worktree 内拷贝相对路径（开工仪式在 worktree 跑）');
+  assert.match(wt, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json（收工翻 passes\/commit 只许改此文件/m, 'ledger = 主仓绝对路径 + sanctioned 范围');
+  const fxp = buildFixerPrompt('s', entry, {}, { attempt: 1, cap: 3, cwd: '/wt/loop-a', ledgerDir: '/repo/.socai/s' });
+  assert.match(fxp, /^- 分支: socai\/s-loop-a$/m, 'fixer prompt 分支 = 同一 worktree 分支');
+  assert.match(fxp, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json/m, 'fixer prompt 也带 ledger 行');
+  // 非 worktree 调用方（plan-next 经典流）不传覆写 → 原形状逐字不变
+  const plain = buildSpawnPrompt('s', entry, { cwd: '/repo' });
+  assert.match(plain, /^- 分支: socai\/s$/m);
+  assert.match(plain, /^- repo-notes: \.socai\/s\/repo-notes\.md（开工必读；收工追加 ≤10 行）$/m);
+  assert.match(plain, /^- init\.sh: \.socai\/s\/init\.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）$/m);
+  assert.doesNotMatch(plain, /^- ledger:/m, '经典流无 ledger 覆写行');
+});
+
+test('run loop: B1 真实链路——prompt 契约与 worktree 流程一致（branch/init.sh/ledger），闭环照常全过', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  const hooks = mkLoopHooks(fx, LOOP_LIST);
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const [c1, c2] = hooks.calls;
+  assert.equal(c1.branch, 'socai/s-loop-a', 'prompt 分支 = worktree 分支 socai/<slug>-<id>');
+  assert.equal(c1.actualBranch, 'socai/s-loop-a', 'worktree 实际分支与 prompt 一致（铁律 6 认分支，mock 不符即 throw）');
+  assert.equal(c1.worktree, path.join(fx.repo, '.socai', 's', 'wt', 'loop-a'), 'executor cwd = entry worktree');
+  assert.equal(c1.initPath, path.join(fx.repo, '.socai', 's', 'wt', 'loop-a', '.socai', 's', 'init.sh'), 'init.sh 行按 worktree 解析');
+  assert.equal(c1.initExists, true, 'worktree 里有 init.sh（spawn 前拷入——worktree 不带 .socai，不拷 = executor 开工即停）');
+  assert.equal(c1.repoNotes, path.join(fx.repo, '.socai', 's', 'repo-notes.md'), 'repo-notes = 主仓正本绝对路径');
+  assert.equal(c1.ledger, path.join(fx.repo, '.socai', 's', 'feature_list.json'), 'ledger = 主仓绝对路径（唯一 sanctioned 主仓写）');
+  assert.equal(c2.branch, 'socai/s-loop-b', '第二 entry 分支 = socai/s-loop-b');
+  assert.equal(c2.initExists, true, '第二 worktree 同样有 init.sh 拷贝');
+  assert.equal(c2.ledger, path.join(fx.repo, '.socai', 's', 'feature_list.json'));
+});
+
+// ---------- B2：STOP 假 done（翻回保重试 + finish NOT_MERGED 兜底） ----------
+
+test('run loop: B2 MERGE_CONFLICT STOP 机械翻回 passes:false——重跑重试成功、finish done 真合入', async (t) => {
+  const fx = mkRunFixture(t, { list: CONFLICT_LIST });
+  const hooks1 = mkLoopHooks(fx, CONFLICT_LIST, {
+    // drift 主仓内容不得含 test_cmd 的 needle（'loop-b'）——否则重跑波 FAIL_TO_PASS revert 到
+    // base（含 needle）跑出绿 → test_gate 假红（假先行），重试路径被遮
+    drift: { entry: 'loop-b', file: 'a.ts', worktreeContent: 'loop-b\n', mainContent: 'main-drift\n' },
+  });
+  const r1 = await runLoop(fx, hooks1);
+  assert.equal(r1.code, 1, `err: ${r1.err}`);
+  assert.match(r1.err, /MERGE_CONFLICT/);
+  const flPath = path.join(fx.repo, '.socai', 's', 'feature_list.json');
+  const led1 = JSON.parse(readFileSync(flPath, 'utf8'));
+  const b1 = led1.find((e) => e.id === 'loop-b');
+  assert.equal(b1.passes, false, 'STOP 后 entry 翻回 passes:false（重跑能被 readySet 再选）');
+  assert.equal(b1.commit, undefined, '假 sha（worktree commit，未合入）一并清');
+  assert.equal(led1.find((e) => e.id === 'loop-a').passes, true, '已合入 entry 不动');
+  // 重跑：新波 batch_base 已含漂移 commit → 3-way 干净 → loop-b 重试合入 → readySet 空 → done
+  const hooks2 = mkLoopHooks(fx, CONFLICT_LIST);
+  const r2 = await runLoop(fx, hooks2, { json: true });
+  assert.equal(r2.code, 0, `err: ${r2.err}\nout: ${r2.out}`);
+  const led2 = JSON.parse(readFileSync(flPath, 'utf8'));
+  assert.equal(led2.find((e) => e.id === 'loop-b').passes, true, '重试后翻真');
+  assert.equal(readFileSync(path.join(fx.repo, 'a.ts'), 'utf8'), 'loop-b\n', '重试 patch 落主仓（覆盖漂移内容）');
+  const subjects = git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n');
+  assert.equal(subjects.filter((s) => s === 'feat: loop-b').length, 1, '主仓恰一个 loop-b 合入 commit');
+  assert.equal(subjects[0], 'feat: loop-b', 'done 前 HEAD = 重试合入 commit');
+});
+
+test('run loop: B2 artifact_failed STOP 翻回 passes:false——重跑已合入 patch 走 skip-pick 短路（不再 merge_failed 假死），验收再红仍 artifact_failed', async (t) => {
+  const list = [{ ...LOOP_LIST[0], artifact: 'kind=app-size max=10M' }];
+  const fx = mkRunFixture(t, { list });
+  const hooks1 = mkLoopHooks(fx, list);
+  const r1 = await runLoop(fx, hooks1);
+  assert.equal(r1.code, 1, `err: ${r1.err}`);
+  assert.match(r1.err, /artifact_failed/);
+  const led1 = JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', 'feature_list.json'), 'utf8'));
+  assert.equal(led1[0].passes, false, 'artifact_failed 同样翻回（重跑可重试）');
+  assert.equal(led1[0].commit, undefined);
+  const hooks2 = mkLoopHooks(fx, list);
+  const r2 = await runLoop(fx, hooks2);
+  assert.equal(r2.code, 1, `err: ${r2.err}`);
+  assert.match(r2.err, /artifact_failed/, '重试 = 重跑验收红（若 pick 假死会是 merge_failed——skip-pick 短路必须接住）');
+  assert.doesNotMatch(r2.err, /merge_failed/);
+  const subjects = git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n');
+  assert.equal(subjects.filter((s) => s === 'feat: loop-a').length, 1, '主仓不重复落同一 patch');
+});
+
+test('finish: B2 NOT_MERGED 兜底——passes:true 但 entry.commit patch 不在主仓 HEAD → refuse；cherry-pick 重写 sha（patch-id 等价）不误杀', () => {
+  const dir = mkTmp('socai-finish-nm-');
+  const logRoot = mkTmp('socai-finish-nm-log-');
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'user.email', 't@t']);
+  git(dir, ['config', 'user.name', 't']);
+  writeFileSync(path.join(dir, 'a.ts'), 'base\n');
+  git(dir, ['add', 'a.ts']);
+  git(dir, ['commit', '-qm', 'base']);
+  const baseBranch = git(dir, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  // 模拟 worktree commit（分支已删、sha 被 cherry-pick 重写）：patch 未在主仓 HEAD 的孤儿 commit
+  git(dir, ['checkout', '-qb', 'side']);
+  writeFileSync(path.join(dir, 'a.ts'), 'work\n');
+  git(dir, ['commit', '-qam', 'feat: w']);
+  const orphan = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  git(dir, ['checkout', '-q', baseBranch]);
+  writeFeatureList(dir, 'nm', { entries: [doneEntry('f1', orphan)] });
+  const runId = startRun(logRoot, 'nm');
+  addEvent(logRoot, 'nm', 'gate', { schema: 2, origin: 'batch', feature: 'f1', head: orphan, exit: 0 }, 1);
+  try {
+    // head==commit 前置在 worktree 流里两端同为 worktree sha 永真（B2）——只有 patch-id 面才拦得住
+    let r = runBatch(['finish', '--slug', 'nm', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 1, '未合入却 passes:true → done 必拒');
+    assert.match(r.stderr, /NOT_MERGED:f1/);
+    // 同一 orphan sha 被 cherry-pick 落主仓（sha 重写；patch-id 等价）→ 不误杀，done 过
+    const cp = git(dir, ['cherry-pick', orphan]);
+    assert.equal(cp.status, 0, cp.stderr);
+    r = runBatch(['finish', '--slug', 'nm', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, `合入后 done 应过: ${r.stderr}`);
+    const evs = readEvents(logRoot, runId);
+    assert.equal(evs.at(-1).type, 'run_finish');
+    assert.equal(evs.at(-1).status, 'done');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+  }
 });
