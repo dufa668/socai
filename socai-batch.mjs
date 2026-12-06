@@ -308,6 +308,69 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
   return lines.join('\n');
 }
 
+/**
+ * fixer spawn prompt（fixer-prompt-builder）：verify next:fixer / review-done next:fixer 时编排者
+ * spawn fixer 用。头两行 risk/tags 同 buildSpawnPrompt（外部模式 extractRiskField 只认 ^risk: 行），
+ * entry 全文节同款；环境节分支 = `socai/<slug>-<id>`（per-entry worktree 分支，socai-worktree）。
+ * 增量两节：「本轮 gate 红」——exit≠0 的 gate name/exit/tail（tail 截 ≤TAIL_MAX 行，同 writeGateSummary
+ * 口径）+ reason 原样 + review 存在时 blocker/concern 的 id/severity/file:line/title/fix（nit 不进，
+ * nit 不触发 fixer）；「纪律」三行 + attempt <n>/<cap>（封顶计数真源 = jsonl fixer 事件，P2-10 双通道）。
+ * gates 空数组 / review 缺失 / opts 缺省都要不崩——fixer 拿到的 verifyResult 形状随失败路径变化。
+ */
+export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap = 3, cwd } = {}) {
+  const e = entry || {};
+  const v = verifyResult || {};
+  const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
+  const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
+  const e2eCmd = typeof e.e2e_cmd === 'string' ? e.e2e_cmd : '';
+  const redGates = (Array.isArray(v.gates) ? v.gates : []).filter((g) => g && g.exit !== 0);
+  const reviewFindings = v.review && typeof v.review === 'object'
+    ? [].concat(Array.isArray(v.review.blocker) ? v.review.blocker : [], Array.isArray(v.review.concern) ? v.review.concern : [])
+    : [];
+  const lines = [
+    `risk: ${e.risk || 'low'}`,
+    `tags: ${tags}`,
+    '',
+    `# fixer ${e.id} — ${e.title || ''}`,
+    '',
+    '## 目标与验收（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
+    ...(Array.isArray(e.steps) && e.steps.length
+      ? ['- steps:'].concat(e.steps.map((s) => `  - ${s}`))
+      : ['- steps:（无）']),
+    `- test_cmd: \`${testCmd}\`（commit trailer: \`Test-Cmd: ${testCmd}\`）`,
+    ...(e2eCmd ? [`- e2e_cmd: \`${e2eCmd}\`（commit trailer: \`E2E: pass ${e2eCmd}\`）`] : ['- e2e_cmd: （无；commit trailer: `E2E: n/a`）']),
+    ...(Array.isArray(e.whitelist) && e.whitelist.length ? [`- whitelist: ${e.whitelist.join(', ')}`] : []),
+    ...(e.spec_sync ? [`- spec_sync: ${JSON.stringify(e.spec_sync)}`] : []),
+    ...(e.contract ? [`- contract: ${e.contract}`] : []),
+    ...(e.artifact ? [`- artifact: ${e.artifact}`] : []),
+    ...(e.spec_path ? [`- spec_path: ${e.spec_path}`] : []),
+    '',
+    '## 环境（开工仪式见 .claude/agents/socai-executor.md）',
+    `- 仓目录: ${cwd || '（未给；用当前仓）'}`,
+    `- 分支: socai/${slug}-${e.id}`,
+    `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
+    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
+    '',
+    '## 本轮 gate 红',
+    ...(v.reason !== undefined && v.reason !== null ? [`- reason: ${v.reason}`] : []),
+    ...(redGates.length
+      ? redGates.flatMap((g) => [
+          `- ${g.name} exit=${g.exit}`,
+          ...String(Array.isArray(g.tail) ? g.tail.join('\n') : (g.tail ?? '')).split('\n').filter((l) => l.trim()).slice(0, TAIL_MAX).map((l) => `  | ${l}`),
+        ])
+      : ['-（本轮无 exit≠0 的 gate 记录；按下述 reason / review 定位）']),
+    ...(reviewFindings.length ? ['- review blocker/concern：'].concat(reviewFindings.map((f) => `- ${f.id} [${f.severity}] ${f.file}:${f.line} ${f.title}${f.fix ? ` → 修法: ${f.fix}` : ''}`)) : []),
+    '',
+    '## 纪律',
+    '- 只修红 gate / reason / review 指向的问题，不扩范围；不顺手重构；只动白名单内文件。',
+    '- 不改 whitelist（whitelist 红 = 计划预估错 → 停回报，等人的 plan-revise）。',
+    '- 收口压成一个最终 commit，commit message 末尾保留 Test-Cmd 与 E2E trailer。',
+    `attempt ${attempt}/${cap}`,
+    '',
+  ];
+  return lines.join('\n');
+}
+
 function runPlanNext(opts, { env, out, err }) {
   if (!opts.slug) {
     err.write(`${USAGE}\nplan-next: 缺 --slug\n`);

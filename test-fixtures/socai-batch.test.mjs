@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { computeRunMetrics, computeSummary, detectEventDrift, selectReadySet } from '../socai-batch.mjs';
+import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet } from '../socai-batch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -2791,4 +2791,80 @@ test('finish: events_drift 警告进 stderr + stdout JSON；干净 run 零 drift
   } finally {
     cleanup(dir, logRoot);
   }
+});
+
+test('buildFixerPrompt: 头两行/标题/entry 全文/环境/红 gate tail/attempt/reason（fixer-prompt-builder）', () => {
+  const entry = {
+    id: 'fp1',
+    title: '修红 gate 的示例 entry',
+    risk: 'high',
+    tags: ['code'],
+    steps: ['第一步：写测试', '第二步：写实现'],
+    test_cmd: 'node --test test-fixtures/socai-batch.test.mjs',
+    e2e_cmd: 'node --test socai.test.mjs test-fixtures/*.test.mjs',
+    whitelist: ['a.mjs', 'b.mjs'],
+    spec_sync: { exempt: 'tooling' },
+  };
+  const verifyJson = {
+    next: 'fixer',
+    reason: 'gate:file_whitelist',
+    gates: [
+      { name: 'tree_clean', exit: 2, tail: [' M a.mjs', ' M d.txt'] },
+      { name: 'spec_sync', exit: 0, tail: [] },
+      { name: 'file_whitelist', exit: 1, tail: ['越界: c.mjs', '（file_whitelist gate）'] },
+    ],
+  };
+  const prompt = buildFixerPrompt('s', entry, verifyJson, { attempt: 1, cap: 3, cwd: '/wt' });
+  const lines = prompt.split('\n');
+  assert.equal(lines[0], 'risk: high', '首行 risk: <risk>（extractRiskField 只认 ^risk: 行）');
+  assert.match(lines[1], /^tags:/, '次行 tags:');
+  assert.match(prompt, /^# fixer fp1 — 修红 gate 的示例 entry$/m, '# fixer <id> — <title>');
+  for (const step of entry.steps) assert.ok(prompt.includes(step), `含 entry.steps 每一条: ${step}`);
+  assert.ok(prompt.includes('a.mjs, b.mjs'), '含 whitelist');
+  assert.ok(prompt.includes(entry.test_cmd), '含 test_cmd');
+  assert.ok(prompt.includes(entry.e2e_cmd), '含 e2e_cmd');
+  assert.ok(prompt.includes('/wt'), '环境：仓目录 = cwd（worktree）');
+  assert.ok(prompt.includes('socai/s-fp1'), '环境：分支 = socai/<slug>-<id>');
+  assert.ok(prompt.includes('.socai/s/repo-notes.md'), '环境：repo-notes 路径');
+  assert.ok(prompt.includes('.socai/s/init.sh'), '环境：init.sh 路径');
+  assert.ok(prompt.includes('attempt 1/3'), 'attempt 行 attempt <n>/<cap>');
+  assert.ok(prompt.includes('gate:file_whitelist'), '含 verifyJson.reason 原样');
+  // 红榜节：只列 exit≠0 的 gate（name / exit / tail 行）
+  const red = prompt.split('## 本轮 gate 红')[1]?.split('## 纪律')[0] || '';
+  assert.ok(red.includes('tree_clean'), '红榜含红 gate name tree_clean');
+  assert.ok(red.includes('file_whitelist'), '红榜含红 gate name file_whitelist');
+  assert.ok(red.includes(' M a.mjs') && red.includes('越界: c.mjs'), '红榜含 tail 行');
+  assert.ok(!red.includes('spec_sync'), 'exit=0 的 gate 不进红榜');
+  assert.match(prompt, /## 纪律/, '含纪律节');
+  assert.match(prompt, /Test-Cmd/, '纪律提 Test-Cmd trailer');
+  assert.match(prompt, /E2E/, '纪律提 E2E trailer');
+});
+
+test('buildFixerPrompt: tail 截 ≤20 行；review blocker/concern 全字段；gates 空数组不崩仍含 reason', () => {
+  const entry = { id: 'fp2', title: 't', risk: 'low', steps: ['s'], test_cmd: 'true', whitelist: ['a.mjs'] };
+  const longTail = Array.from({ length: 25 }, (_, i) => `line${i + 1}`);
+  const p1 = buildFixerPrompt('s', entry, { reason: 'gate:test_cmd', gates: [{ name: 'test_cmd', exit: 1, tail: longTail }] }, { attempt: 2, cap: 3, cwd: '/wt' });
+  const red = p1.split('## 本轮 gate 红')[1]?.split('## 纪律')[0] || '';
+  assert.ok(red.includes('line20'), 'tail 保留到第 20 行');
+  assert.ok(!red.includes('line21'), `tail 超过 20 行截断（实际含 line21）`);
+  const p2 = buildFixerPrompt('s', entry, {
+    reason: 'blocker:b1,c1',
+    gates: [],
+    review: {
+      verdict: 'CONCERNS',
+      blocker: [{ id: 'b1', severity: 'crash', file: 'a.mjs', line: 3, title: '空指针', fix: '判空后再取' }],
+      concern: [{ id: 'c1', severity: 'acceptance', file: 'b.mjs', line: 9, title: '缺验收', fix: '补断言' }],
+      nit: [{ id: 'n1', severity: 'crash', file: 'x.mjs', line: 1, title: 'nit 不进 prompt' }],
+    },
+  }, { attempt: 1, cap: 3, cwd: '/wt' });
+  assert.ok(p2.includes('b1'), '含 blocker id');
+  assert.ok(p2.includes('a.mjs:3'), 'blocker 输出 file:line');
+  assert.ok(p2.includes('判空后再取'), 'blocker 输出 fix');
+  assert.ok(p2.includes('c1') && p2.includes('b.mjs:9') && p2.includes('补断言'), 'concern 同款输出');
+  assert.ok(!p2.includes('n1'), 'nit 不进 fixer prompt（不触发 fixer）');
+  const p3 = buildFixerPrompt('s', entry, { reason: 'gate:test_cmd', gates: [] }, { attempt: 1, cap: 3, cwd: '/wt' });
+  assert.ok(p3.includes('gate:test_cmd'), 'gates 空数组 → 输出仍含 reason 不崩');
+  const p4 = buildFixerPrompt('s', entry, { reason: 'gate:test_cmd' });
+  assert.ok(p4.includes('gate:test_cmd'), 'gates/review 全缺省也不崩，attempt 缺省 1/3');
+  assert.ok(p4.includes('attempt 1/3'), 'attempt/cap 缺省 1/3');
 });
