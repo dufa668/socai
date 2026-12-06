@@ -41,12 +41,12 @@ function padTo(prefix, n) {
 }
 const SKILL_9000 = padTo('---\ndescription: socai orchestration skill\n---\n\n# socai\n\n', 9000);
 
-test('BUDGETS 常量表：10 条预算键齐全，mode 全 warn（供后续翻 fail）', () => {
+test('BUDGETS 常量表：10 条预算键齐全，mode 全 fail（真仓达标零超限，回归即红）', () => {
   assert.equal(BUDGETS.length, 10);
   for (const b of BUDGETS) {
     assert.equal(typeof b.key, 'string');
     assert.equal(typeof b.budget, 'number');
-    assert.equal(b.mode, 'warn');
+    assert.equal(b.mode, 'fail');
   }
   assert.deepEqual(
     BUDGETS.map((b) => b.key),
@@ -182,6 +182,17 @@ test('真仓编排者 SKILL.md 字节预算：≤8192B（SOCAI_SKILL_SLIM 剪枝
 
 // runCli 机制锚：超限 → 1 钉在合成 fixture 上（不依赖真仓瞬时状态）；
 // 真仓 sum:specs 遗留超限已清零（ma-v3 spec 分流），--fail 应回 0——回 1 即新遗留混入，照红。
+
+// 预算键全量翻 fail 后的子进程级真仓断言：mode=fail 的每一键在真仓都达标，
+// `node scripts/text-budget.mjs --fail` 必须 exit 0 且无 FAIL 行——任何一条回归超限即 exit 1。
+test('真仓 --fail 子进程：exit 0 无输出（全部 mode=fail 键真仓达标，bud-budget-flip 收口）', () => {
+  const cli = runCliIn(['--fail'], repoRoot);
+  assert.equal(
+    cli.status, 0,
+    `真仓 --fail 回 ${cli.status}，回归超限：${cli.stdout.trim() || cli.stderr.trim()}`,
+  );
+  assert.equal(cli.stdout, '', '零超限 → 无 FAIL 行');
+});
 test('runCli(argv) 可直接调用：返回 exit code（合成超限仓 --fail → 1；真仓已达标 → 0）', () => {
   const over = makeFixture({ 'specs/big.md': 'a'.repeat(50000) });
   assert.equal(runCli(['--fail', over]), 1, '合成超限仓 --fail → 1');

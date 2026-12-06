@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// text-budget.mjs — bud-text-budget-script：agent-facing 文本字节预算（warn 模式）
+// text-budget.mjs — bud-text-budget-script：agent-facing 文本字节预算（预算键全 fail 模式）
 // 零依赖（node 内建）。数据源：同目录 agent-text-inventory.mjs 的 collect(root)（path/tier/bytes/description_bytes）。
 // CLI：node scripts/text-budget.mjs [--fail] [--json] [root]
 //   默认（warn） 每条超限一行 `TEXT_BUDGET_WARN:<key> bytes=<n> budget=<n>` → stdout，exit 0
@@ -19,18 +19,18 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { collect } from './agent-text-inventory.mjs';
 
-// ---- 预算常量表（数字 SSOT 在这里，spec 不抄数字；mode 供后续逐条翻 fail）----
+// ---- 预算常量表（数字 SSOT 在这里，spec 不抄数字；mode 全 fail：真仓已达标零超限，任何回归超限即红）----
 export const BUDGETS = [
-  { key: 'path:.claude/skills/socai/SKILL.md', budget: 8192, mode: 'warn' },
-  { key: 'path:docs/socai-guide.md', budget: 8192, mode: 'warn' },
-  { key: 'path:.claude/agents/socai-executor.md', budget: 3072, mode: 'warn' },
-  { key: 'path:.claude/agents/socai-reviewer.md', budget: 6144, mode: 'warn' },
-  { key: 'path:AGENTS.md', budget: 2048, mode: 'warn' },
-  { key: 'desc:max', budget: 400, mode: 'warn' },
-  { key: 'tier:0', budget: 1536, mode: 'warn' },
-  { key: 'tier:2', budget: 20480, mode: 'warn' },
-  { key: 'sum:specs', budget: 40960, mode: 'warn' },
-  { key: 'path:.claude/skills/socai-run/references/gates/README.md', budget: 2048, mode: 'warn' },
+  { key: 'path:.claude/skills/socai/SKILL.md', budget: 8192, mode: 'fail' },
+  { key: 'path:docs/socai-guide.md', budget: 8192, mode: 'fail' },
+  { key: 'path:.claude/agents/socai-executor.md', budget: 3072, mode: 'fail' },
+  { key: 'path:.claude/agents/socai-reviewer.md', budget: 6144, mode: 'fail' },
+  { key: 'path:AGENTS.md', budget: 2048, mode: 'fail' },
+  { key: 'desc:max', budget: 400, mode: 'fail' },
+  { key: 'tier:0', budget: 1536, mode: 'fail' },
+  { key: 'tier:2', budget: 20480, mode: 'fail' },
+  { key: 'sum:specs', budget: 40960, mode: 'fail' },
+  { key: 'path:.claude/skills/socai-run/references/gates/README.md', budget: 2048, mode: 'fail' },
 ];
 
 /** 单条预算键 → 当前字节值。未知键形按 0（不超）。 */
