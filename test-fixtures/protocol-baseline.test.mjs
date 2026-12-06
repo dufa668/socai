@@ -1,5 +1,5 @@
 // protocol-baseline.test.mjs — capability-hardening B01 + mechanical-loop B6/B7:
-// 开工协议锚点（baseline / merge target / auto 停点）+ initializer 五件套 + SKILL 瘦身 ≤100 行
+// 开工协议锚点（baseline / merge target / auto 停点）+ initializer 五件套 + SKILL 预算归 scripts/text-budget.mjs 字节门
 // + executor 开工仪式 / e2e trailer / 翻 passes。
 // 协议批：对 SKILL.md、executor.md 与 specs/ 做字符串锚点校验，机械验条文，不验模型是否遵守。
 import assert from 'node:assert/strict';
@@ -130,7 +130,6 @@ test('B2 真值闭环: SKILL gate_summary_path 透传 + reviewer 4 类集成盲�
   const reviewer = readFileSync(REVIEWER_PATH, 'utf8');
   assert.match(SKILL, /gate_summary_path/, 'SKILL 缺 gate_summary_path 透传条文');
   assert.match(SKILL, /gate-summary\.md/, 'SKILL 缺 gate-summary 文件锚点');
-  assert.ok(SKILL.split('\n').length <= 100, 'SKILL 行数超 100');
   assert.match(reviewer, /gate_summary_path/, 'reviewer 缺 gate_summary_path 消费说明');
   assert.match(reviewer, /Mock 遮蔽真实边界/, 'reviewer 缺盲区1 mock');
   assert.match(reviewer, /生产未接线/, 'reviewer 缺盲区2 接线');
@@ -210,12 +209,7 @@ test('B6: SKILL initializer 五件套锚点 + validator 门（非 0 不得进 ex
   assert.match(spec, /repo-notes/, 'spec 缺 repo-notes GWT');
 });
 
-// --- mechanical-loop B7: SKILL 瘦身 ≤100 行 + 循环四动词 + executor 开工仪式 ---
-
-test('B7: SKILL.md 行数 ≤100（瘦身硬上限，test 读文件）', () => {
-  const lines = SKILL.replace(/\n$/, '').split('\n').length;
-  assert.ok(lines <= 100, `SKILL.md 行数 ${lines} > 100（B7 瘦身后须 ≤100）`);
-});
+// --- mechanical-loop B7: 循环四动词 + executor 开工仪式 ---
 
 test('B7: SKILL 循环四动词 + verify 新 gate 锚点 + recall 事件描述（B8 report 要读）+ guide 指针', () => {
   assert.match(SKILL, /socai-batch\.mjs plan-next/, 'SKILL 缺 plan-next 动词');
@@ -318,11 +312,10 @@ test('B3: socai-spike skill 存在 + 3 条硬约束锚点 + 非强制边界', ()
   assert.match(spike, /Pass \/ Fail|Pass\/Fail/, '缺客观判据锚点');
 });
 
-test('B3: /socai SKILL 分流 + Scout 锚点（行数仍 ≤100）', () => {
+test('B3: /socai SKILL 分流 + Scout 锚点', () => {
   assert.match(SKILL, /\/socai-spike/, '缺 spike 分流提示');
   assert.match(SKILL, /只读 Explore[^\n]*repo-notes\.md/, 'Scout 与落点须同句（防别处 repo-notes 字样兜底假绿）');
   assert.match(SKILL, /repo-notes\.md/, 'Scout 落点锚点');
-  assert.ok(SKILL.split('\n').length <= 100, `SKILL 行数 ${SKILL.split('\n').length} > 100`);
 });
 
 test('B3: orchestration spec 证伪前后取舍 GWT 节', () => {
