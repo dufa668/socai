@@ -1,5 +1,6 @@
 # socai gates — 门禁行为契约
 
+> 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 > 机械校验：`node --test test-fixtures/file-whitelist-exempt.test.mjs`（白名单豁免）。
 > 后批只追加新节，不得重写已钉 GWT。
 

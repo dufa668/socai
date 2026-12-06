@@ -188,9 +188,12 @@ test('真仓编排者 SKILL.md 字节预算：≤8192B（SOCAI_SKILL_SLIM 剪枝
   assert.ok(bytes <= 8192, `.claude/skills/socai/SKILL.md=${bytes}B 超预算 8192B`);
 });
 
-test('runCli(argv) 可直接调用：返回 exit code（真仓 cwd 下 --fail → 1）', () => {
-  const code = runCli(['--fail']);
-  assert.equal(code, 1);
+// runCli 机制锚：超限 → 1 钉在合成 fixture 上（不依赖真仓瞬时状态）；
+// 真仓 sum:specs 遗留超限已清零（ma-v3 spec 分流），--fail 应回 0——回 1 即新遗留混入，照红。
+test('runCli(argv) 可直接调用：返回 exit code（合成超限仓 --fail → 1；真仓已达标 → 0）', () => {
+  const over = makeFixture({ 'specs/big.md': 'a'.repeat(50000) });
+  assert.equal(runCli(['--fail', over]), 1, '合成超限仓 --fail → 1');
+  assert.equal(runCli(['--fail', repoRoot]), 0, '真仓预算达标 --fail → 0');
 });
 
 test('真仓 gates/README.md 字节预算：≤2048B（ret-socai-run 退役后仅存 gate 速查表）', () => {

@@ -1,5 +1,6 @@
 # socai bug-memory — life-kb 路径解析 / doctor / FTS fallback / ingest（行为契约）
 
+> 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 > 记忆层 SSOT：`.claude/skills/socai/_runtime/bug-memory.sh` + `life-fts-fallback.py` 的行为锚点。
 > 机械校验：`node --test test-fixtures/bug-memory.test.mjs`（临时 mock life 仓，hermetic，不依赖本机真实 life）。
 > 上游契约（召回产物 / 降级标 / frontmatter 范式）见 `specs/ma-v3-architecture.spec.md` 的 bug-memory 节。
