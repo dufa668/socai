@@ -91,7 +91,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -126,6 +126,14 @@ const USAGE = [
   '      node socai-batch.mjs anchor --slug S [--cwd P]   （每批 goal/非目标/invariants 锚定卡，≤20 行，只读）',
   '      node socai-batch.mjs doctor --slug S [--cwd P]   （五件套六检查，只读，stdout 单行 JSON）',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
+  '      node socai-batch.mjs run --slug S [--from <dir>] [--goal T] [--mode auto|attended]',
+  '                               [--parallel N] [--max-waves N] [--dry-run] [--json] [--cwd P]',
+  '    脚本化编排初始化段（run-init）：--from 拷五件套（00-master/feature_list/init.sh/repo-notes/run.json',
+  '    + orig 字节副本 + init.sh 可执行；目标 list 已存在则跳过）→ doctor 六检查（红 → exit 2）→ run-log start',
+  '    （goal 必填；current/<slug> 已有指针不重复 start）→ 分支 socai/<slug>（脏树按 run.json.baseline：',
+  '    clean-cut 拒 exit 1 / reuse-head 照切 / wip-anchor-then-branch 先 anchor commit；merge 收口由人）。',
+  '    run.json 另读 wave_cmd / review_waves（波末 checkpoint 消费）。--dry-run 只出 ready-set 预览',
+  '    {next:[ids],remaining,waves:"preview"}：不 start / 不切分支 / 零模型调用。本段不 spawn 不 verify。',
 ].join('\n');
 
 const TAIL_MAX = 20;
@@ -167,6 +175,7 @@ const FLAG_KEYS = new Set([
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
   'run', 'all', 'last', // report (B8)
+  'parallel', 'max-waves', 'from', 'goal', 'mode', 'dry-run', // run (run-init：脚本化编排初始化段)
 ]);
 const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
 
@@ -2182,7 +2191,6 @@ export function runAnchor(opts, { env, out, err }) {
  * 只读：不写文件 / 不记 run-log / 不 spawn；缺 --slug 或目录不存在 → exit 2（stderr 用法）。
  */
 export function runDoctor(opts, { env, out, err }) {
-  void env; // 只读体检，不读 run-log / SOCAI_HOME
   if (!opts.slug) {
     err.write(`${USAGE}\ndoctor: 缺 --slug\n`);
     return 2;
@@ -2193,6 +2201,19 @@ export function runDoctor(opts, { env, out, err }) {
     err.write(`${USAGE}\ndoctor: .socai/${opts.slug}/ 不存在\n`);
     return 2;
   }
+  const issues = doctorIssues(opts.slug, cwd, env);
+  writeJson(out, { ok: issues.length === 0, issues });
+  return issues.length === 0 ? 0 : 1;
+}
+
+/**
+ * doctor 六检查纯函数化（run-init：脚本化编排初始化段复用；runDoctor 的行为不变）。
+ * 只读不写盘 / 不记 run-log / 不 spawn；返回 issues 数组（空数组 = 全绿）。
+ * 缺 --slug / 目录不存在是用法错，归调用方处置（runDoctor exit 2；run 步骤 A 已保证目录存在）。
+ */
+function doctorIssues(slug, cwd, env) {
+  void env; // 六检查全是盘上只读，不读 run-log / SOCAI_HOME
+  const dir = slugDirOf(cwd, slug);
   const issues = [];
   const FIVE = ['feature_list.json', 'feature_list.orig.json', 'init.sh', 'repo-notes.md', '00-master.md'];
   const present = new Map(FIVE.map((f) => [f, existsSync(path.join(dir, f))]));
@@ -2252,8 +2273,204 @@ export function runDoctor(opts, { env, out, err }) {
     }
   }
 
-  writeJson(out, { ok: issues.length === 0, issues });
-  return issues.length === 0 ? 0 : 1;
+  return issues;
+}
+
+// ---------- run：脚本化编排初始化段（run-init；不 spawn / 不 verify——归后续 run-loop entry） ----------
+
+/** --from 拷贝清单（script-run 五件套；orig 由 feature_list.json 字节副本另出）。 */
+const RUN_COPY_FILES = ['00-master.md', 'feature_list.json', 'init.sh', 'repo-notes.md', 'run.json'];
+
+/**
+ * run 配置合成：`.socai/<slug>/run.json`（schema：goal / mode / baseline / merge / executor{backend,model} /
+ * reviewer{backend,model} / parallel / wave_cmd / review_waves，全部可选）+ flag 覆盖（goal/mode/parallel）。
+ * baseline 无 flag，json-only；缺省口径 clean-cut（脏树拒绝，最保守）。
+ */
+function mergeRunConfig(runJson, opts) {
+  const j = runJson && typeof runJson === 'object' && !Array.isArray(runJson) ? runJson : {};
+  const num = (v) => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+  return {
+    goal: opts.goal || j.goal,
+    mode: opts.mode || j.mode,
+    baseline: j.baseline,
+    merge: j.merge,
+    executor: j.executor,
+    reviewer: j.reviewer,
+    parallel: num(opts.parallel) ?? num(j.parallel) ?? 1,
+    maxWaves: num(opts['max-waves']) ?? num(j.max_waves) ?? 0,
+    waveCmd: j.wave_cmd,
+    reviewWaves: Array.isArray(j.review_waves) ? j.review_waves : undefined,
+  };
+}
+
+/** 工作树脏路径（git status --porcelain，排除 .socai/——编排账本不算脏）。 */
+function dirtyPaths(cwd, env) {
+  const st = git(['status', '--porcelain'], cwd, env);
+  if (st.status !== 0) return [];
+  return (st.stdout || '')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => l.slice(3).trim())
+    .filter((p) => p && !p.startsWith('.socai/'));
+}
+
+/**
+ * run（run-init）：把「编排者跑命令读 next」的初始化段脚本化——
+ *   A --from：目标 feature_list.json 不存在且给了 --from → 拷五件套到 .socai/<slug>/（任一缺失 exit 2 点名）
+ *     + feature_list.orig.json 字节副本 + init.sh chmod +x；目标 list 已存在 → 整段跳过（重跑不覆盖）。
+ *   B doctor：复用 doctorIssues 六检查，issues 非空 → stderr 列 issues、exit 2。
+ *   C run-log start：读 run.json（flag 覆盖），缺 goal → exit 2；current/<slug> 无指针 → run-log.sh start
+ *     --slug --goal --mode --baseline --merge --executor <backend/model> --host=script --target-repo <cwd>，
+ *     随后 snapshot-plans --slug --from .socai/<slug>（快照失败 warn 不阻塞）；已有指针 → 不重复 start。
+ *   D 分支 socai/<slug>：不在其上才动；切前脏树按 baseline——reuse-head 照切 / wip-anchor-then-branch 先
+ *     `git commit -am 'wip(anchor): <slug>'` 再切 / 其余（含缺省 clean-cut）→ exit 1 列脏路径；merge 收口由人。
+ *   E --dry-run：selectReadySet(entries, {max: parallel}) → stdout 单行 {next:[ids],remaining,waves:"preview"}，
+ *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
+ * 退出码：0 完成 / 1 前置拒绝与 git·run-log 失败 / 2 用法错与 doctor 红。--json → stdout 单行结果
+ * {ok,phase:"init",branch,run_id,next,remaining,parallel,max_waves,wave_cmd?,review_waves?}；缺省人读行走 stderr。
+ */
+export async function runRun(opts, { env, out, err, hooks = {} }) {
+  void hooks; // 本段零模型调用（spawn/verify 归 run-loop-serial / run-loop-parallel entry）
+  if (!opts.slug) {
+    err.write(`${USAGE}\nrun: 缺 --slug\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = slugDirOf(cwd, opts.slug);
+  const dryRun = opts['dry-run'] === true || opts.dryRun === true;
+
+  // 步骤 A：--from 拷五件套（幂等——目标 list 已存在即整段跳过）
+  if (!existsSync(path.join(dir, 'feature_list.json'))) {
+    if (!opts.from) {
+      err.write(`${USAGE}\nrun: .socai/${opts.slug}/feature_list.json 不存在且未给 --from\n`);
+      return 2;
+    }
+    const from = path.resolve(opts.from);
+    const missing = RUN_COPY_FILES.filter((f) => !existsSync(path.join(from, f)));
+    if (missing.length > 0) {
+      err.write(`run: --from 缺文件: ${missing.join(', ')}\n`);
+      return 2;
+    }
+    mkdirSync(dir, { recursive: true });
+    for (const f of RUN_COPY_FILES) copyFileSync(path.join(from, f), path.join(dir, f));
+    copyFileSync(path.join(from, 'feature_list.json'), path.join(dir, 'feature_list.orig.json'));
+    chmodSync(path.join(dir, 'init.sh'), 0o755);
+  }
+
+  // 步骤 B：doctor 六检查（复用 runDoctor 同款逻辑；红 → exit 2）
+  const issues = doctorIssues(opts.slug, cwd, env);
+  if (issues.length > 0) {
+    for (const i of issues) err.write(`run: doctor 红 ${i.code}${i.detail ? ` — ${i.detail}` : ''}\n`);
+    return 2;
+  }
+
+  // run.json + flag → 配置（doctor 已验 list 合法，此处解析不设防）
+  const entries = JSON.parse(readFileSync(path.join(dir, 'feature_list.json'), 'utf-8'));
+  let runJson;
+  try {
+    runJson = JSON.parse(readFileSync(path.join(dir, 'run.json'), 'utf-8'));
+  } catch {
+    runJson = undefined; // 缺/坏 run.json → 全部走缺省（goal 由 --flag 补）
+  }
+  const cfg = mergeRunConfig(runJson, opts);
+  if (cfg.mode && cfg.mode !== 'auto' && cfg.mode !== 'attended') {
+    err.write(`${USAGE}\nrun: --mode 只认 auto|attended，得到 ${cfg.mode}\n`);
+    return 2;
+  }
+  const remaining = entries.filter((e) => e.passes === false).length;
+
+  // 步骤 E：--dry-run 只读预览（在 start/分支 之前短路——零副作用是 dry-run 的本体承诺）
+  if (dryRun) {
+    const set = selectReadySet(entries, { max: cfg.parallel });
+    writeJson(out, { next: set.map((e) => e.id), remaining, waves: 'preview' });
+    return 0;
+  }
+
+  // 步骤 C：run-log start（goal 缺一不可：flag 覆盖 run.json）
+  if (!cfg.goal) {
+    err.write(`${USAGE}\nrun: 缺 --goal（flag 或 run.json.goal）\n`);
+    return 2;
+  }
+  const currentPtr = path.join(logRoot(env), 'current', opts.slug);
+  let runId = existsSync(currentPtr) ? readFileSync(currentPtr, 'utf-8').trim() : '';
+  if (!runId) {
+    const runLog = resolveRuntime('run-log.sh', cwd, env);
+    if (!runLog) {
+      err.write('run: run-log.sh 不可用（$SOCAI_HOME/runtime 与仓内副本都缺），run_start 未记\n');
+      return 1;
+    }
+    const role = (r) => (r && r.backend ? `${r.backend}${r.model ? `/${r.model}` : ''}` : undefined);
+    const args = ['start', '--slug', opts.slug, '--goal', cfg.goal, '--host', 'script', '--target-repo', cwd];
+    if (cfg.mode) args.push('--mode', cfg.mode);
+    if (cfg.baseline) args.push('--baseline', cfg.baseline);
+    if (cfg.merge) args.push('--merge', cfg.merge);
+    if (role(cfg.executor)) args.push('--executor', role(cfg.executor));
+    if (role(cfg.reviewer)) args.push('--reviewer', role(cfg.reviewer));
+    const r = spawnSync('bash', [runLog, ...args], { cwd, encoding: 'utf8', env });
+    if (r.status !== 0) {
+      err.write(`run: run-log start 失败（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
+      return 1;
+    }
+    runId = (r.stdout || '').trim();
+    const snap = spawnSync('bash', [runLog, 'snapshot-plans', '--slug', opts.slug, '--from', dir], { cwd, encoding: 'utf8', env });
+    if (snap.status !== 0) err.write(`⚠️ run: snapshot-plans 失败（exit ${snap.status}）——不阻塞初始化\n`);
+  }
+
+  // 步骤 D：分支 socai/<slug>（已在其上 → 整段跳过；merge 不在本步处理——收口由人）
+  const branch = `socai/${opts.slug}`;
+  const cur = git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd, env);
+  if (cur.status !== 0) {
+    err.write(`run: git rev-parse 失败: ${(cur.stderr || '').trim()}\n`);
+    return 1;
+  }
+  if ((cur.stdout || '').trim() !== branch) {
+    const dirty = dirtyPaths(cwd, env);
+    if (dirty.length > 0) {
+      if (cfg.baseline === 'reuse-head') {
+        err.write(`run: baseline=reuse-head——脏树 ${dirty.length} 个路径照旧带进 ${branch}\n`);
+      } else if (cfg.baseline === 'wip-anchor-then-branch') {
+        const c = git(['commit', '-am', `wip(anchor): ${opts.slug}`], cwd, env);
+        if (c.status !== 0) {
+          err.write(`run: wip anchor commit 失败（exit ${c.status}）: ${(c.stderr || '').trim()}\n`);
+          return 1;
+        }
+      } else {
+        err.write(`run: 工作树脏（${dirty.length} 个路径），先处理或改 baseline（baseline=${cfg.baseline || 'clean-cut'}）:\n`);
+        for (const p of dirty.slice(0, TAIL_MAX)) err.write(`  ${p}\n`);
+        return 1;
+      }
+    }
+    const has = git(['rev-parse', '--verify', `refs/heads/${branch}`], cwd, env);
+    const sw = has.status === 0
+      ? git(['switch', branch], cwd, env)
+      : git(['switch', '-c', branch], cwd, env);
+    if (sw.status !== 0) {
+      err.write(`run: git switch ${branch} 失败: ${(sw.stderr || '').trim()}\n`);
+      return 1;
+    }
+  }
+
+  const set = selectReadySet(entries, { max: cfg.parallel });
+  const result = {
+    ok: true,
+    phase: 'init',
+    slug: opts.slug,
+    branch,
+    run_id: runId,
+    next: set.map((e) => e.id),
+    remaining,
+    parallel: cfg.parallel,
+    max_waves: cfg.maxWaves,
+  };
+  if (cfg.waveCmd !== undefined) result.wave_cmd = cfg.waveCmd;
+  if (cfg.reviewWaves !== undefined) result.review_waves = cfg.reviewWaves;
+  if (opts.json === true || opts.json === 'true') writeJson(out, result);
+  else err.write(`run ${opts.slug}: init ok branch=${branch} run=${runId} ready=${result.next.length} remaining=${remaining}\n`);
+  return 0;
 }
 
 // ---------- report：9 指标从 jsonl 出表（B8，eval 基线对照；jsonl 只读） ----------
@@ -3245,14 +3462,14 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     out.write(`${USAGE}\n`);
     return 0;
   }
-  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor') {
+  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor' && cmd !== 'run') {
     err.write(`${USAGE}\n`);
     return 2;
   }
   let opts;
   try {
     // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
-    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : []);
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : cmd === 'run' ? ['dry-run', 'json'] : []);
   } catch (e) {
     err.write(`${USAGE}\n${e.message}\n`);
     return 2;
@@ -3265,6 +3482,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   if (cmd === 'resume') return runResume(opts, { env, out, err });
   if (cmd === 'anchor') return runAnchor(opts, { env, out, err });
   if (cmd === 'doctor') return runDoctor(opts, { env, out, err });
+  if (cmd === 'run') return runRun(opts, { env, out, err, hooks });
   return runFinish(opts, { env, out, err });
 }
 

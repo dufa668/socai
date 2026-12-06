@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
+import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
 import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -3390,4 +3390,197 @@ test('reviewFeature: repo≠ledgerCwd → verdict 落 ledgerCwd 侧（与 review
   } finally {
     cleanup(mainDir, wtDir, logRoot);
   }
+});
+
+// ---------- run（run-init：脚本化编排初始化段——--from 拷五件套 + doctor + run-log start + 分支 + --dry-run） ----------
+
+const RUN_LIST = [
+  { id: 'run-a', title: 'a', steps: ['a'], test_cmd: 'node a.test.mjs', risk: 'low', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['run'], passes: false },
+  { id: 'run-b', title: 'b', steps: ['b'], test_cmd: 'node b.test.mjs', risk: 'low', whitelist: ['b.ts'], spec_sync: { exempt: 'tooling' }, tags: ['run'], passes: false },
+];
+
+const RUN_JSON = {
+  goal: 'demo goal',
+  mode: 'auto',
+  baseline: 'clean-cut',
+  merge: 'manual',
+  executor: { backend: 'fake', model: 'm1' },
+  reviewer: { backend: 'rv', model: 'm2' },
+  parallel: 1,
+  wave_cmd: 'node --test socai.test.mjs test-fixtures/*.test.mjs',
+  review_waves: [2],
+};
+
+/** script-run fixture：干净 git 仓（repo 级 identity 供 runRun 内部 git commit 用）+ --from 源目录（五件套）+ tmp LOG_ROOT。 */
+function mkRunFixture(t, { runJson = RUN_JSON, list = RUN_LIST } = {}) {
+  const repo = mkTmp('socai-run-repo-');
+  const src = mkTmp('socai-run-src-');
+  const logRoot = mkTmp('socai-run-log-');
+  t.after(() => {
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(src, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+  });
+  git(repo, ['init', '-q']);
+  git(repo, ['config', 'user.email', 't@t']);
+  git(repo, ['config', 'user.name', 't']);
+  writeFileSync(path.join(repo, '.gitignore'), '.socai/\n');
+  writeFileSync(path.join(repo, 'app.js'), 'console.log("hi");\n');
+  git(repo, ['add', '.gitignore', 'app.js']);
+  git(repo, ['commit', '-q', '-m', 'base']);
+  writeFileSync(path.join(src, 'feature_list.json'), JSON.stringify(list, null, 2));
+  writeFileSync(path.join(src, '00-master.md'), '# s — master\n\n## 目标\nfake\n');
+  writeFileSync(path.join(src, 'init.sh'), '#!/bin/sh\nexit 0\n');
+  writeFileSync(path.join(src, 'repo-notes.md'), '- notes\n');
+  writeFileSync(path.join(src, 'run.json'), JSON.stringify(runJson, null, 2));
+  return { repo, src, logRoot };
+}
+
+function runRunEnv(fx) {
+  return { SOCAI_LOG_ROOT: fx.logRoot };
+}
+
+function currentRunId(fx) {
+  return readFileSync(path.join(fx.logRoot, 'current', 's'), 'utf8').trim();
+}
+
+test('run: --from 拷五件套到位 + orig 字节副本 + init.sh 可执行；重跑 --from 不覆盖已存在 list', (t) => {
+  const fx = mkRunFixture(t);
+  let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  const dir = path.join(fx.repo, '.socai', 's');
+  for (const f of ['00-master.md', 'feature_list.json', 'init.sh', 'repo-notes.md', 'run.json']) {
+    assert.equal(existsSync(path.join(dir, f)), true, `五件套到位: ${f}`);
+  }
+  assert.equal(
+    readFileSync(path.join(dir, 'feature_list.orig.json'), 'utf8'),
+    readFileSync(path.join(dir, 'feature_list.json'), 'utf8'),
+    'orig = list 字节副本',
+  );
+  assert.notEqual(statSync(path.join(dir, 'init.sh')).mode & 0o111, 0, 'init.sh 有 x 位');
+
+  // 重跑：目标 list 已被 executor 翻过 passes → --from 不得覆盖
+  const cur = JSON.parse(readFileSync(path.join(dir, 'feature_list.json'), 'utf8'));
+  cur[0].passes = true;
+  cur[0].commit = 'feed';
+  writeFileSync(path.join(dir, 'feature_list.json'), JSON.stringify(cur, null, 2));
+  r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.deepEqual(
+    JSON.parse(readFileSync(path.join(dir, 'feature_list.json'), 'utf8')),
+    cur,
+    '已翻 passes 的目标 list 不被 --from 覆盖',
+  );
+});
+
+test('run: doctor 红（缺 init.sh）→ exit 2 且 stderr 含 DOCTOR_MISSING', (t) => {
+  const fx = mkRunFixture(t);
+  // 手工摆 .socai/s/（缺 init.sh），不走 --from
+  const dir = path.join(fx.repo, '.socai', 's');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, 'feature_list.json'), JSON.stringify(RUN_LIST, null, 2));
+  writeFileSync(path.join(dir, 'feature_list.orig.json'), JSON.stringify(RUN_LIST, null, 2));
+  writeFileSync(path.join(dir, 'repo-notes.md'), '- notes\n');
+  writeFileSync(path.join(dir, '00-master.md'), '# s\n');
+  const r = runBatch(['run', '--slug', 's', '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /DOCTOR_MISSING:init\.sh/);
+});
+
+test('run: 缺 --slug → exit 2', (t) => {
+  const fx = mkRunFixture(t);
+  const r = runBatch(['run', '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2);
+});
+
+test('run: run-log start——current/s 指针 + 首条 run_start 含 goal/mode/baseline/merge；已有指针不重复 start', (t) => {
+  const fx = mkRunFixture(t);
+  let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  const runId = currentRunId(fx);
+  assert.match(runId, /-s$/, '指针写出 run_id');
+  const events = readEvents(fx.logRoot, runId);
+  assert.equal(events[0].type, 'run_start');
+  assert.equal(events[0].goal, 'demo goal');
+  assert.equal(events[0].mode, 'auto');
+  assert.equal(events[0].baseline, 'clean-cut');
+  assert.equal(events[0].merge, 'manual');
+  assert.equal(events[0].executor, 'fake/m1', 'executor backend/model 拼 --executor');
+  assert.equal(events[0].host, 'script');
+
+  r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(currentRunId(fx), runId, 'current/s 指针不变');
+  assert.equal(
+    readEvents(fx.logRoot, runId).filter((e) => e.type === 'run_start').length,
+    1,
+    '不重复 start',
+  );
+});
+
+test('run: 脏树 baseline=clean-cut → exit 1 不切分支；wip-anchor-then-branch → anchor commit 后切 socai/s', (t) => {
+  const fx = mkRunFixture(t, { runJson: { ...RUN_JSON, baseline: 'clean-cut' } });
+  const baseBranch = git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  writeFileSync(path.join(fx.repo, 'app.js'), 'console.log("changed");\n'); // 脏（tracked）
+  let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /工作树脏/);
+  assert.equal(git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim(), baseBranch, 'clean-cut 拒绝 → 不切分支');
+  assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), true, '步骤序 C(start) 在 D(分支) 前——refusal 时 run 已 start');
+
+  const fx2 = mkRunFixture(t, { runJson: { ...RUN_JSON, baseline: 'wip-anchor-then-branch' } });
+  writeFileSync(path.join(fx2.repo, 'app.js'), 'console.log("changed");\n');
+  r = runBatch(['run', '--slug', 's', '--from', fx2.src, '--cwd', fx2.repo], { cwd: fx2.repo, env: runRunEnv(fx2) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(git(fx2.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim(), 'socai/s', '切到任务分支');
+  assert.equal(git(fx2.repo, ['log', '-1', '--format=%s']).stdout.trim(), 'wip(anchor): s', 'anchor commit message');
+  assert.equal(git(fx2.repo, ['status', '--porcelain']).stdout.trim(), '', 'anchor commit 后树净');
+});
+
+test('run: --dry-run 输出 ready-set 计划（--parallel 取前 N）且零 hooks.runAgent 调用，exit 0', async (t) => {
+  const fx = mkRunFixture(t);
+  const baseBranch = git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo, '--dry-run', '--parallel', '2'], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  const lines = r.stdout.split('\n').filter(Boolean);
+  const j = JSON.parse(lines[lines.length - 1]);
+  assert.deepEqual(j.next, ['run-a', 'run-b'], 'ready-set ids（互斥白名单两 entry 可并行）');
+  assert.equal(j.waves, 'preview');
+  assert.equal(j.remaining, 2);
+  assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), false, 'dry-run 不 start run');
+  assert.equal(git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim(), baseBranch, 'dry-run 不切分支');
+
+  // in-process：数 hooks.runAgent（子进程数不到 hooks）
+  let calls = 0;
+  const chunks = [];
+  const code = await runRun(
+    { slug: 's', from: fx.src, cwd: fx.repo, 'dry-run': true, parallel: '1' },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => chunks.push(s) },
+      err: { write: (s) => chunks.push(s) },
+      hooks: { runAgent: async () => { calls += 1; return { content: 'x' }; } },
+    },
+  );
+  assert.equal(code, 0);
+  assert.equal(calls, 0, 'dry-run 零模型调用');
+  const j2 = JSON.parse(chunks.join('').split('\n').filter(Boolean).pop());
+  assert.deepEqual(j2.next, ['run-a'], '--parallel 1 → 单 entry');
+});
+
+test('run: 非 dry-run 初始化完成 → --json 单行 JSON（branch/run_id/next/remaining + wave_cmd/review_waves 读入）', (t) => {
+  const fx = mkRunFixture(t);
+  const r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo, '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  const lines = r.stdout.split('\n').filter(Boolean);
+  const j = JSON.parse(lines[lines.length - 1]);
+  assert.equal(j.ok, true);
+  assert.equal(j.phase, 'init');
+  assert.equal(j.branch, 'socai/s');
+  assert.equal(j.run_id, currentRunId(fx));
+  assert.deepEqual(j.next, ['run-a']);
+  assert.equal(j.remaining, 2);
+  assert.equal(j.wave_cmd, 'node --test socai.test.mjs test-fixtures/*.test.mjs', 'run.json.wave_cmd 读入');
+  assert.deepEqual(j.review_waves, [2], 'run.json.review_waves 读入');
+  assert.equal(j.parallel, 1);
 });
