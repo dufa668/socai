@@ -3674,12 +3674,17 @@ const CONFLICT_LIST = [
  *   - drift {entry,file,worktreeContent,mainContent}：该 entry 在 worktree 写 worktreeContent，
  *     并向主仓任务分支 commit mainContent（模拟并发漂移 → cherry-pick 冲突；这是 harness 扮演
  *     另一个主仓写者，不是 executor 行为）
+ *   - sleepMs {id: ms}：该 entry 的 mock 开跑先睡指定毫秒（run-loop-parallel：拉开 spawn 时长，
+ *     让两条 spawn 区间可判重叠；串行实现下区间必然错开）
+ * calls 记录 {id, t0, t1, ...}——t0=runAgent 进入、t1=干活完成（真并发判重叠的直接证据；
+ * throw 路径无 t1）
  */
-function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null } = {}) {
+function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null } = {}) {
   const calls = [];
   return {
     calls,
     runAgent: async (_backend, prompt, opts = {}) => {
+      const t0 = Date.now();
       const m = /^# (?:feature|fixer) (\S+)/m.exec(prompt);
       const id = m ? m[1] : '?';
       if (throwAll) {
@@ -3688,6 +3693,7 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null 
         e.code = 'ETIMEDOUT';
         throw e;
       }
+      if (sleepMs && sleepMs[id]) await new Promise((r) => setTimeout(r, sleepMs[id]));
       // 开工仪式：解析 prompt 契约（路径相对 仓目录=worktree 解析，同真实 executor；
       // prompt 行格式为 `路径（注）`——注解紧跟路径无空格，取值截到全角括号前）
       const promptVal = (re) => {
@@ -3704,7 +3710,7 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null 
       const actualBranch = wt
         ? spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: wt, encoding: 'utf8' }).stdout.trim()
         : '';
-      calls.push({ id, branch, actualBranch, worktree: wt, initPath, initExists: initPath ? existsSync(initPath) : false, repoNotes, ledger });
+      calls.push({ id, t0, branch, actualBranch, worktree: wt, initPath, initExists: initPath ? existsSync(initPath) : false, repoNotes, ledger });
       if (branch && actualBranch && branch !== actualBranch) {
         throw new Error(`BLOCKER branch: prompt 分支 ${branch} ≠ worktree 实际 ${actualBranch}（铁律 6 认分支，停）`);
       }
@@ -3734,6 +3740,7 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null 
         const d = spawnSync('git', ['commit', '-am', `drift: ${id}`], { cwd: fx.repo, encoding: 'utf8' });
         if (d.status !== 0) throw new Error(`mock drift commit 失败: ${d.stderr}`);
       }
+      calls[calls.length - 1].t1 = Date.now();
       return { content: 'done', usage: {} };
     },
   };
@@ -3904,6 +3911,70 @@ test('buildSpawnPrompt/buildFixerPrompt: {branch, ledgerDir} 覆写——worktre
   assert.match(plain, /^- repo-notes: \.socai\/s\/repo-notes\.md（开工必读；收工追加 ≤10 行）$/m);
   assert.match(plain, /^- init\.sh: \.socai\/s\/init\.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）$/m);
   assert.doesNotMatch(plain, /^- ledger:/m, '经典流无 ledger 覆写行');
+});
+
+// ---------- run loop 并行（run-loop-parallel）：波内 ready-set 并行 spawn（f1–f6），波末按数组序串行 merge（f7–f8） ----------
+
+const PAR_LIST = [
+  { id: 'par-a', title: 'a', steps: ['par-a step'], test_cmd: checkCmd('a.ts', 'par-a'), risk: 'low', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['par'], passes: false },
+  { id: 'par-b', title: 'b', steps: ['par-b step'], test_cmd: checkCmd('b.ts', 'par-b'), risk: 'low', whitelist: ['b.ts'], spec_sync: { exempt: 'tooling' }, tags: ['par'], passes: false },
+  { id: 'par-c', title: 'c', steps: ['par-c step'], test_cmd: checkCmd('c.ts', 'par-c'), risk: 'low', whitelist: ['c.ts'], depends_on: ['par-a'], spec_sync: { exempt: 'tooling' }, tags: ['par'], passes: false },
+];
+
+test('run loop 并行: --parallel 2 → 波1 [a,b] spawn 区间重叠 + 波2 [c]（depends_on）；merge 序 a→b→c；report max_concurrency=2', async (t) => {
+  const fx = mkRunFixture(t, { list: PAR_LIST });
+  // 两 mock 各睡 1500ms：串行实现下 a/b 区间必然错开（间隔 > 窗宽）→ 断言红；
+  // 窗宽 ≥1.5s 还兜住 jsonl spawn 事件窗（ts 秒级截断 + duration_ms 端锚）在 report 口径下的重叠判
+  const hooks = mkLoopHooks(fx, PAR_LIST, { sleepMs: { 'par-a': 1500, 'par-b': 1500 } });
+  const { code, out, err } = await runLoop(fx, hooks, { parallel: '2', json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+
+  const outLines = out.split('\n').filter(Boolean);
+  const init = JSON.parse(outLines[0]);
+  assert.deepEqual(init.next, ['par-a', 'par-b'], '波 1 ready-set 两 entry（白名单互不交集）');
+  const fin = JSON.parse(outLines[outLines.length - 1]);
+  assert.equal(fin.status, 'done');
+  assert.equal(fin.waves, 2, '波 2 = [par-c]（depends_on par-a）');
+
+  // 真并发直接证据：mock 执行区间重叠
+  const by = Object.fromEntries(hooks.calls.map((c) => [c.id, c]));
+  assert.ok(by['par-a'].t0 < by['par-b'].t1 && by['par-b'].t0 < by['par-a'].t1, 'a/b mock 执行区间重叠');
+
+  // merge 顺序 = ready-set 数组序（与完成顺序无关）
+  const subjects = git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n');
+  assert.deepEqual(subjects, ['feat: par-c', 'feat: par-b', 'feat: par-a', 'base'], 'merge 序 a→b→c');
+  const progress = readFileSync(path.join(fx.repo, '.socai', 's', 'progress.md'), 'utf8');
+  assert.match(progress, /wave=1 batch_base=[0-9a-f]{40} entries=par-a,par-b\n/);
+  assert.match(progress, /wave=2 batch_base=[0-9a-f]{40} entries=par-c\n/);
+
+  // report 并行面：spawn 事件区间重叠 → max_concurrency=2（finish done 清指针 → 从 runs/ 枚举 runId）
+  const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  const spawns = readEvents(fx.logRoot, runId).filter((e) => e.type === 'spawn');
+  assert.equal(spawns.length, 3, '恰 3 条 executor spawn 事件');
+  const win = Object.fromEntries(spawns.map((e) => [e.feature, { s: Date.parse(e.ts), e: Date.parse(e.ts) + e.duration_ms }]));
+  assert.ok(win['par-a'].s < win['par-b'].e && win['par-b'].s < win['par-a'].e, 'spawn 事件区间重叠');
+  const rep = runBatch(['report', '--slug', 's', '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(rep.status, 0, rep.stderr);
+  const rj = JSON.parse(rep.stdout);
+  assert.equal(rj.runs[0].max_concurrency, 2, 'report max_concurrency=2');
+});
+
+test('run loop 并行: 白名单相交的两 entry 不进同一波——--parallel 2 仍逐波跑（执行区间不重叠）', async (t) => {
+  const list = [
+    { id: 'par-x', title: 'x', steps: ['x'], test_cmd: checkCmd('x.ts', 'par-x'), risk: 'low', whitelist: ['x.ts'], spec_sync: { exempt: 'tooling' }, tags: ['par'], passes: false },
+    { id: 'par-y', title: 'y', steps: ['y'], test_cmd: checkCmd('x.ts', 'par-y'), risk: 'low', whitelist: ['x.ts'], spec_sync: { exempt: 'tooling' }, tags: ['par'], passes: false },
+  ];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list);
+  const { code, out, err } = await runLoop(fx, hooks, { parallel: '2', json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const init = JSON.parse(out.split('\n').filter(Boolean)[0]);
+  assert.deepEqual(init.next, ['par-x'], '相交白名单 → ready-set 单 entry');
+  const progress = readFileSync(path.join(fx.repo, '.socai', 's', 'progress.md'), 'utf8');
+  assert.match(progress, /wave=1 batch_base=[0-9a-f]{40} entries=par-x\n/);
+  assert.match(progress, /wave=2 batch_base=[0-9a-f]{40} entries=par-y\n/);
+  const by = Object.fromEntries(hooks.calls.map((c) => [c.id, c]));
+  assert.ok(by['par-x'].t1 <= by['par-y'].t0, '不同波 → x 跑完才轮到 y（区间不重叠）');
 });
 
 test('run loop: B1 真实链路——prompt 契约与 worktree 流程一致（branch/init.sh/ledger），闭环照常全过', async (t) => {

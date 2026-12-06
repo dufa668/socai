@@ -2383,7 +2383,8 @@ function pruneOrphanWorktrees(repo, slug, env) {
 }
 
 /**
- * run（run-init + run-loop-serial）：把「编排者跑命令读 next」的初始化段与串行波循环脚本化——
+ * run（run-init + run-loop-parallel）：把「编排者跑命令读 next」的初始化段与波循环（波内并行 spawn）
+ * 脚本化——
  *   A --from：目标 feature_list.json 不存在且给了 --from → 拷五件套到 .socai/<slug>/（任一缺失 exit 2 点名）
  *     + feature_list.orig.json 字节副本 + init.sh chmod +x；目标 list 已存在 → 整段跳过（重跑不覆盖）。
  *   B doctor：复用 doctorIssues 六检查，issues 非空 → stderr 列 issues、exit 2。
@@ -2394,16 +2395,18 @@ function pruneOrphanWorktrees(repo, slug, env) {
  *     `git commit -am 'wip(anchor): <slug>'` 再切 / 其余（含缺省 clean-cut）→ exit 1 列脏路径；merge 收口由人。
  *   E --dry-run：selectReadySet(entries, {max: parallel}) → stdout 单行 {next:[ids],remaining,waves:"preview"}，
  *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
- *   F 波循环（--parallel 1 串行；真并行扇出归 run-loop-parallel）：启动先清「已无分支」的残留 worktree；
- *     每波重读 feature_list.json（passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD +
- *     progress.md 追加 wave 行；逐 entry：f1 setupWorktree(batch_base) → f1.5 init.sh/repo-notes 拷进
- *     worktree（B1：worktree 无 .socai，executor 开工仪式不落空）→ f2 buildSpawnPrompt 落盘（branch=
- *     per-entry worktree 分支 + ledger 行指主仓，B1）→ f3 spawnFeature（INFRA 计数，≥2 STOP）→
- *     f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）读 stdout next → f5 next=fixer 双通道计数
- *     ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走 → f7 cherry-pick（patch 已在 HEAD → skip
- *     pick 走验收；冲突 → rewindEntry 翻回 passes:false + MERGE_CONFLICT STOP，worktree 留证）+
- *     merge 事件 + teardown → f8 entry.artifact → check-artifact（红 → rewindEntry + artifact_failed
- *     STOP）。B2：STOP 翻回保重试，finish NOT_MERGED 兜底假 done。
+ *   F 波循环（run-loop-parallel：波内 ready-set 并行 spawn，波末按数组序串行 merge；--parallel 1 走同一
+ *     条路径单元素退化为串行）：启动先清「已无分支」的残留 worktree；每波重读 feature_list.json
+ *     （passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD + progress.md 追加 wave 行；
+ *     f1–f6 波内全部 entry 同时发起（Promise.all，各自 worktree/prompt/spawn）：f1 setupWorktree
+ *     (batch_base) → f1.5 init.sh/repo-notes 拷进 worktree（B1：worktree 无 .socai，executor 开工仪式
+ *     不落空）→ f2 buildSpawnPrompt 落盘（branch=per-entry worktree 分支 + ledger 行指主仓，B1）→
+ *     f3 spawnFeature（INFRA 波内累计，≥2 STOP）→ f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）
+ *     读 stdout next → f5 next=fixer 双通道计数 ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走；
+ *     任一 entry STOP 不中途杀——等本波其余全部跑完再整体 STOP。f7–f8 串行、按 ready-set 数组序：
+ *     f7 cherry-pick（patch 已在 HEAD → skip pick 走验收；冲突 → rewindEntry 翻回 passes:false +
+ *     MERGE_CONFLICT STOP，worktree 留证）+ merge 事件 + teardown → f8 entry.artifact → check-artifact
+ *     （红 → rewindEntry + artifact_failed STOP）。B2：STOP 翻回保重试，finish NOT_MERGED 兜底假 done。
  *   L 停点：波末 --max-waves 到 → stdout 状态卡 exit 0；readySet 空 → runFinish done（distill 要求则
  *     打印 distill required 后 exit 0；finish 拒绝透传 exit 1）；其余 STOP 一律 stdout 单行
  *     {next:"STOP",reason,feature} + exit 1，worktree 不清。
@@ -2562,7 +2565,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
   if (opts.json === true || opts.json === 'true') writeJson(out, result);
   else err.write(`run ${opts.slug}: init ok branch=${branch} run=${runId} ready=${result.next.length} remaining=${remaining}\n`);
 
-  // ---------- 步骤 F：波循环（run-loop-serial）。循环里不放判断：每波重读 feature_list.json
+  // ---------- 步骤 F：波循环（run-loop-parallel）。循环里不放判断：每波重读 feature_list.json
   // （executor 收工翻的是盘上文件），run 只消费 verify stdout 的 next 与四停点。
   const slugDir = path.join(cwd, '.socai', opts.slug);
   const flPath = path.join(slugDir, 'feature_list.json');
@@ -2590,10 +2593,13 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     } catch { /* 盘上 list 读不了/写不了 → 原样 STOP，兜底在 finish */ }
   };
 
-  // f1–f8 单 entry（串行段；--parallel>1 时同波仍顺序跑，真扇出归 run-loop-parallel）。
-  // 返回 {ok:true}（merge 完成）| {infra:true}（spawn 失败一次，调用方计数）| {stop:{reason,feature}}。
-  const runEntryWave = async (entry, batchBase) => {
-    const stop = (reason) => ({ stop: { reason, feature: entry.id } });
+  // f1–f6 单 entry 可并行段（run-loop-parallel）：worktree→prompt→spawn→verify→fixer 循环。
+  // --parallel N 时波内全部 entry 的本段同时发起（Promise.all，各自 worktree/prompt/spawn）；
+  // --parallel 1 单元素，与串行同一条代码路径。不改 runVerify/spawn 语义——并行只是编排面扇出。
+  // 返回 {ok:true}（验证过、待 merge）| {infra:true}（spawn 失败一次，波内累计）| {stop:{reason,feature}}。
+  const stopOf = (entry) => (reason) => ({ stop: { reason, feature: entry.id } });
+  const runEntrySpawn = async (entry, batchBase) => {
+    const stop = stopOf(entry);
     // f1 worktree（base=波头 batch_base；INVALID_BASE 等 → STOP）
     let wt;
     try {
@@ -2651,6 +2657,14 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       }
       break; // f6：next=next / next=review（本 entry 占位——review 接入在 run-loop-review-fixer）→ 可合并
     }
+    return { ok: true };
+  };
+
+  // f7–f8 merge 段：串行、按 ready-set 数组序（cherry-pick 顺序确定，结果不随完成顺序漂移）。
+  // 同波各 entry 的 worktree 同基于波头 batch_base、白名单互不交集——并行段不写主仓树，
+  // merge 是唯一的主仓写者，串行化后与逐 entry 跑完全同语义。
+  const mergeEntry = async (entry) => {
+    const stop = stopOf(entry);
     // f7 merge：entry.commit 以盘上 list 为准（executor 收工翻的是文件，内存 entry 没有它）
     let fresh = null;
     try {
@@ -2713,15 +2727,27 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       return 1;
     }
     appendFileSync(path.join(slugDir, 'progress.md'), `wave=${waves} batch_base=${batchBase} entries=${ready.map((e) => e.id).join(',')}\n`);
-    for (const entry of ready) {
-      const outcome = await runEntryWave(entry, batchBase);
-      if (outcome.stop) return stopExit(outcome.stop.reason, outcome.stop.feature);
-      if (outcome.infra) {
-        infraFails += 1;
-        if (infraFails >= 2) return stopExit(`infra_fails:${infraFails}`, entry.id);
-        // 单次 infra：entry 留在盘上（passes 仍 false），下一波重试——不解读不重判
+    // 并行扇出（run-loop-parallel）：波内全部 entry 的 f1–f6 同时发起；--parallel 1 → 单元素同路径。
+    const outcomes = await Promise.all(ready.map((e) => runEntrySpawn(e, batchBase)));
+    // 收口：merge 串行、ready-set 数组序；任一 STOP 不中途杀——本波其余 entry 照常跑完并收口，波末整体 STOP。
+    let stopInfo = null;
+    let lastInfra = null;
+    for (let i = 0; i < ready.length; i++) {
+      const outcome = outcomes[i];
+      if (outcome.stop) {
+        if (!stopInfo) stopInfo = outcome.stop; // 数组序首个 STOP 为上报口径
+        continue;
       }
+      if (outcome.infra) {
+        infraFails += 1; // 波内累计（infraFails 跨波持续）
+        lastInfra = ready[i].id;
+        continue; // 单次 infra：entry 留在盘上（passes 仍 false），下一波重试——不解读不重判
+      }
+      const merged = await mergeEntry(ready[i]);
+      if (merged.stop && !stopInfo) stopInfo = merged.stop;
     }
+    if (!stopInfo && infraFails >= 2) stopInfo = { reason: `infra_fails:${infraFails}`, feature: lastInfra };
+    if (stopInfo) return stopExit(stopInfo.reason, stopInfo.feature);
     if (cfg.maxWaves > 0 && waves >= cfg.maxWaves) {
       const after = readList();
       const nxt = selectReadySet(after, { max: cfg.parallel }).map((e) => e.id);
