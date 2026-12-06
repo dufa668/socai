@@ -3493,6 +3493,57 @@ test('run: 缺 --slug → exit 2', (t) => {
   assert.equal(r.status, 2);
 });
 
+test('run: 恶意 slug `..` → exit 2 报合法格式且零写盘（不覆盖 repo 根）', (t) => {
+  const fx = mkRunFixture(t);
+  const appBefore = readFileSync(path.join(fx.repo, 'app.js'), 'utf8');
+  const r = runBatch(['run', '--slug', '..', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /\.\./, 'stderr 点名被拒 slug');
+  assert.match(r.stderr, /a-zA-Z0-9/, 'stderr 说明合法格式');
+  for (const f of ['00-master.md', 'init.sh', 'repo-notes.md', 'run.json', 'feature_list.json', 'feature_list.orig.json']) {
+    assert.equal(existsSync(path.join(fx.repo, f)), false, `repo 根未被 --from 内容污染: ${f}`);
+  }
+  assert.equal(existsSync(path.join(fx.repo, '.socai')), false, '.socai/ 未建');
+  assert.equal(readFileSync(path.join(fx.repo, 'app.js'), 'utf8'), appBefore, '既有文件未动');
+  assert.equal(existsSync(path.join(fx.logRoot, 'current')), false, '未 start run');
+});
+
+test('run: 恶意 slug `a/b` → exit 2 且零写盘（不留半成品目录）', (t) => {
+  const fx = mkRunFixture(t);
+  const r = runBatch(['run', '--slug', 'a/b', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /a\/b/, 'stderr 点名被拒 slug');
+  assert.match(r.stderr, /a-zA-Z0-9/, 'stderr 说明合法格式');
+  assert.equal(existsSync(path.join(fx.repo, '.socai')), false, '无半成品 .socai/a 目录');
+  assert.equal(existsSync(path.join(fx.logRoot, 'current')), false, '未 start run');
+  assert.equal(git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim() === 'socai/a', false, '未建分支');
+});
+
+test('run: current 指针不可读（目录占位）→ exit 1 受控报错不裸崩', async (t) => {
+  const fx = mkRunFixture(t);
+  // 手工摆 .socai/s/（五件套齐，doctor 绿）
+  const dir = path.join(fx.repo, '.socai', 's');
+  mkdirSync(dir, { recursive: true });
+  for (const f of ['00-master.md', 'feature_list.json', 'init.sh', 'repo-notes.md', 'run.json']) {
+    writeFileSync(path.join(dir, f), f === 'feature_list.json' ? JSON.stringify(RUN_LIST, null, 2) : f === 'run.json' ? JSON.stringify(RUN_JSON, null, 2) : `${f}\n`);
+  }
+  chmodSync(path.join(dir, 'init.sh'), 0o755);
+  writeFileSync(path.join(dir, 'feature_list.orig.json'), JSON.stringify(RUN_LIST, null, 2));
+  mkdirSync(path.join(fx.logRoot, 'current'), { recursive: true });
+  mkdirSync(path.join(fx.logRoot, 'current', 's')); // 指针位置是目录 → readFileSync EISDIR
+  const chunks = [];
+  const code = await runRun(
+    { slug: 's', cwd: fx.repo, goal: 'demo goal' },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => chunks.push(s) },
+      err: { write: (s) => chunks.push(s) },
+    },
+  );
+  assert.equal(code, 1, `chunks: ${chunks.join('')}`);
+  assert.match(chunks.join(''), /current\/s/, '受控报错点名指针');
+});
+
 test('run: run-log start——current/s 指针 + 首条 run_start 含 goal/mode/baseline/merge；已有指针不重复 start', (t) => {
   const fx = mkRunFixture(t);
   let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });

@@ -2057,6 +2057,9 @@ function slugDirOf(cwd, slug) {
   return path.join(cwd, '.socai', slug);
 }
 
+/** slug 合法格式——与 run-log.sh slug_ok 同款正则（runRun 写盘前校验用它，防两处漂移）。 */
+const SLUG_OK = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/;
+
 /** 从 00-master.md 抽指定小节（目标/非目标/Invariants）正文，cap maxLines；缺文件/缺节 → null。 */
 function masterSection(dir, headingRe, maxLines = 4) {
   try {
@@ -2339,6 +2342,12 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     err.write(`${USAGE}\nrun: 缺 --slug\n`);
     return 2;
   }
+  // slug 在进 path.join/mkdir/copy/分支名 之前校验（run-log.sh slug_ok 同款）——
+  // `..`/`a/b` 这类不合规 slug 会把 --from 内容写散到目录树外或留半成品，写盘在前、校验在后等于没校验。
+  if (!SLUG_OK.test(opts.slug)) {
+    err.write(`${USAGE}\nrun: 非法 --slug '${opts.slug}'——须匹配 ${SLUG_OK.source}（字母/数字开头，仅字母数字._-，≤81 字符）\n`);
+    return 2;
+  }
   const cwd = path.resolve(opts.cwd || process.cwd());
   const dir = slugDirOf(cwd, opts.slug);
   const dryRun = opts['dry-run'] === true || opts.dryRun === true;
@@ -2396,7 +2405,15 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     return 2;
   }
   const currentPtr = path.join(logRoot(env), 'current', opts.slug);
-  let runId = existsSync(currentPtr) ? readFileSync(currentPtr, 'utf-8').trim() : '';
+  let runId = '';
+  if (existsSync(currentPtr)) {
+    try {
+      runId = readFileSync(currentPtr, 'utf-8').trim();
+    } catch (e) {
+      err.write(`run: 读 current/${opts.slug} 指针失败（${e.code || e.message}）——手动清理后重试\n`);
+      return 1;
+    }
+  }
   if (!runId) {
     const runLog = resolveRuntime('run-log.sh', cwd, env);
     if (!runLog) {
