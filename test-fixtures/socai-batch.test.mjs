@@ -3679,12 +3679,28 @@ const CONFLICT_LIST = [
  * calls 记录 {id, t0, t1, ...}——t0=runAgent 进入、t1=干活完成（真并发判重叠的直接证据；
  * throw 路径无 t1）
  */
-function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null } = {}) {
+function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null, reviewer = null } = {}) {
   const calls = [];
+  let reviewNth = 0;
   return {
     calls,
     runAgent: async (_backend, prompt, opts = {}) => {
       const t0 = Date.now();
+      // reviewer prompt 判别（run-loop-review-fixer）：diff-review prompt 末尾要求 socai-verdict 围栏，
+      // executor/fixer prompt 无此要求。verdict 序列按调用次序消费（超出末项复用末项）；'throw' 模拟 reviewer 挂。
+      if (prompt.includes('socai-verdict')) {
+        const nth = reviewNth;
+        reviewNth += 1;
+        calls.push({ reviewer: true, nth, t0, prompt });
+        const spec = reviewer && reviewer.length > 0 ? reviewer[Math.min(nth, reviewer.length - 1)] : null;
+        if (spec === 'throw') {
+          const e = new Error('ETIMEDOUT');
+          e.code = 'ETIMEDOUT';
+          throw e;
+        }
+        if (!spec) throw new Error('BLOCKER harness: reviewer prompt 到了但 hooks 未配 reviewer verdict 序列');
+        return { content: verdictFence(spec), usage: {} };
+      }
       const m = /^# (?:feature|fixer) (\S+)/m.exec(prompt);
       const id = m ? m[1] : '?';
       if (throwAll) {
@@ -3720,10 +3736,17 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
       const cwd = opts.cwd;
       const entry = list.find((e) => e.id === id);
       const file = entry.whitelist[0];
+      mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); // 白名单含子目录（auth/a.ts）时先建目录
       writeFileSync(path.join(cwd, file), drift && id === drift.entry ? drift.worktreeContent : `${id}\n`);
       const gitIn = (args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
       if (gitIn(['add', file]).status !== 0) throw new Error(`mock git add ${file} 失败`);
-      if (gitIn(['commit', '--allow-empty', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a']).status !== 0) {
+      // 铁律 3「一 feature 最终一 commit」：fixer 轮在 executor commit 上 amend（否则翻的是空 diff 的
+      // 叠层 commit——cherry-pick 报「now empty, possibly due to conflict resolution」→ merge 段误判）。
+      const isFixer = /^# fixer /m.test(prompt);
+      const commitArgs = isFixer
+        ? ['commit', '--amend', '--no-edit']
+        : ['commit', '--allow-empty', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a'];
+      if (gitIn(commitArgs).status !== 0) {
         throw new Error(`mock git commit ${id} 失败`);
       }
       if (!noFlip) {
@@ -4191,4 +4214,129 @@ test('finish: B2 NOT_MERGED 兜底——passes:true 但 entry.commit patch 不�
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
   }
+});
+
+// ---------- run loop review（run-loop-review-fixer）：verify 判 review / entry.risk:high → reviewFeature → review-done → blocker fixer → delta 复审 ----------
+// run 只按条件调 reviewFeature 并把 verdict 交 review-done（blocker 才修、disposition、unavailable 重试都在 review-done）；
+// 低风险（is-high-risk exit 1 且 risk 非 high）不审直接 merge；THEATER_RISK 只打 stderr 不阻塞。
+
+const VERDICT_BLOCKER = { verdict: 'CONCERNS', blocker: [{ id: 'b1', severity: 'crash', file: 'a.mjs', line: 1, title: 'x', fix: 'y' }], concern: [], nit: [] };
+const VERDICT_APPROVE = { verdict: 'APPROVE', blocker: [], concern: [], nit: [] };
+const verdictFence = (v) => `diff 审核：发现一处 blocker\n\n\`\`\`socai-verdict\n${JSON.stringify(v)}\n\`\`\`\n`;
+
+// 高风险 fixture entry：risk:high + whitelist/spec_sync 齐；diff 落 auth/ 触 is-high-risk 路径规则 → verify next:review
+const REV_LIST = [
+  { id: 'rev-a', title: 'a', steps: ['rev-a step'], test_cmd: checkCmd('auth/a.ts', 'rev-a'), risk: 'high', whitelist: ['auth/a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['rev'], passes: false },
+];
+
+function lastRunId(fx) {
+  return readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+}
+
+test('run loop review: risk:high + auth/ → reviewer CONCERNS(b1) → fixer(blocker:b1) → delta 复审 APPROVE → merge；事件序 / verdict 落主仓 ledger / fixer prompt 带 blocker', async (t) => {
+  const fx = mkRunFixture(t, { list: REV_LIST });
+  const hooks = mkLoopHooks(fx, REV_LIST, { reviewer: [VERDICT_BLOCKER, VERDICT_APPROVE] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  // review CONCERNS + fixer 触发既有收口口径 distillRequired → 只落蒸馏 prompt 不收口（run 不替人蒸馏）
+  const lastLine = out.split('\n').filter(Boolean).pop();
+  assert.match(lastLine, /^distill required: .+（蒸馏由人会话 spawn）$/, `末行 = distill prompt 路径: ${lastLine}`);
+  const distillPrompt = /^distill required: (\S+?)（/.exec(lastLine)[1]; // 路径截到全角括号前（同 mkLoopHooks promptVal 口径）
+  assert.equal(existsSync(distillPrompt), true, 'distill prompt 落盘');
+
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  assert.deepEqual(
+    events.map((e) => (e.type === 'spawn' ? `spawn:${e.role}` : e.type)),
+    ['run_start', 'plan_snapshot', 'spawn:executor', 'gate', 'spawn:reviewer', 'review', 'fixer', 'spawn:executor', 'gate', 'spawn:reviewer', 'review', 'merge'],
+    'jsonl 事件序：executor→gate→reviewer→review→fixer→fixer spawn→gate→reviewer→review→merge',
+  );
+  const [g1] = events.filter((e) => e.type === 'gate');
+  const [r1, r2] = events.filter((e) => e.type === 'review');
+  assert.equal(g1.next, 'review', 'verify 判 review（is-high-risk 路径规则）');
+  assert.equal(r1.verdict, 'CONCERNS');
+  assert.equal(r1.next, 'fixer');
+  const fixer = events.find((e) => e.type === 'fixer');
+  assert.equal(fixer.reason, 'blocker:b1', 'fixer 事件 reason 含 blocker:b1');
+  assert.equal(fixer.attempts, 1);
+  assert.equal(r2.verdict, 'APPROVE');
+  assert.equal(r2.next, 'next');
+  assert.equal(r2.delta, 1, '第 2 轮 = delta 复审（上轮已审 1 次）');
+  const revCalls = hooks.calls.filter((c) => c.reviewer);
+  assert.equal(revCalls.length, 2, 'reviewer 恰 2 次');
+  assert.doesNotMatch(revCalls[0].prompt, /增量审查约束/, '首审全量');
+  assert.match(revCalls[1].prompt, /增量审查约束/, '复审带「只审增量」约束');
+  assert.equal(revCalls[1].prompt.includes(r1.head), true, '复审 diff 段起点 = 上轮 review head（verify 算的 delta_base）');
+  assert.equal(
+    JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'rev-a.json'), 'utf8')).verdict,
+    'APPROVE',
+    'verdict 落主仓 ledger（reviewFeature ledgerCwd=主仓 cwd，非 worktree）',
+  );
+  const fp = readFileSync(path.join(fx.repo, '.socai', 's', 'fixer-rev-a.prompt.md'), 'utf8');
+  assert.match(fp, /^- b1 \[crash\] a\.mjs:1 x → 修法: y$/m, 'fixer prompt 带 review blocker 行');
+  assert.match(fp, /attempt 1\/3/);
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: rev-a', 'base'], 'review 过 → cherry-pick 落主仓');
+});
+
+test('run loop review: reviewer 连续 blocker → review-done 第 4 次判 fixer_exhausted:review → STOP exit 1（封顶判在 review-done，run 不自带计数）', async (t) => {
+  const fx = mkRunFixture(t, { list: REV_LIST });
+  const hooks = mkLoopHooks(fx, REV_LIST, { reviewer: [VERDICT_BLOCKER] });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /fixer_exhausted:review/);
+  assert.deepEqual(JSON.parse(out.split('\n').filter(Boolean).pop()), { next: 'STOP', reason: 'fixer_exhausted:review', feature: 'rev-a' });
+  assert.equal(hooks.calls.filter((c) => !c.reviewer).length, 4, 'executor 1 + review fixer 3');
+  assert.equal(hooks.calls.filter((c) => c.reviewer).length, 4, 'reviewer 4 次（第 4 次 verdict 触封顶）');
+  const fixers = readEvents(fx.logRoot, lastRunId(fx)).filter((e) => e.type === 'fixer');
+  assert.deepEqual(fixers.map((e) => e.reason), ['blocker:b1', 'blocker:b1', 'blocker:b1']);
+  assert.deepEqual(fixers.map((e) => e.attempts), [1, 2, 3]);
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'rev-a')), true, 'STOP worktree 留证');
+});
+
+test('run loop review: reviewer 挂 ×2 → reviewFeature infra 仍交 review-done（I12）→ review_retry → 第 2 次 carry ⚠️ → run 照常 merge（finish 拒 ⚠️ carry 是既有 I4）', async (t) => {
+  const fx = mkRunFixture(t, { list: REV_LIST });
+  const hooks = mkLoopHooks(fx, REV_LIST, { reviewer: ['throw'] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.match(err, /review_unavailable/);
+  assert.doesNotMatch(err, /infra_fails/, 'review 不可用不计 infra_fails（I12），run 不加判断');
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  const reviews = events.filter((e) => e.type === 'review');
+  assert.equal(reviews.length, 2);
+  assert.equal(reviews[0].verdict, 'unavailable');
+  assert.equal(reviews[0].next, 'review_retry');
+  assert.equal(reviews[1].retry, 2);
+  assert.equal(reviews[1].next, 'next', '第 2 次仍挂 → carry ⚠️ 后 next（不 STOP）');
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, 'run 继续 → merge 照常');
+  assert.equal(readFileSync(path.join(fx.repo, '.socai', 's', 'carry.md'), 'utf8').includes('⚠️ review_unavailable rev-a'), true);
+  assert.equal(code, 1, 'finish done 被 ⚠️ carry 拒（既有 I4 前置，run 透传 exit 1）');
+  assert.match(err, /UNREVIEWED/);
+  assert.equal(events.some((e) => e.type === 'run_finish'), false, '拒 done 不收口不记 run_finish');
+});
+
+test('run loop review: 低风险（risk 缺省 + diff 不触规则）不审——零 review/reviewer 事件直接 merge', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list);
+  const { code, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}`);
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  assert.equal(events.find((e) => e.type === 'gate').next, 'next', 'verify 判 next（不审）');
+  assert.equal(events.some((e) => e.type === 'review'), false, '无 review 事件');
+  assert.equal(events.some((e) => e.type === 'spawn' && e.role === 'reviewer'), false, '无 reviewer spawn');
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, '低风险直接 merge');
+});
+
+test('run loop review: entry.risk:high 而 is-high-risk 低 → verify next:next 仍强制 review（OR 条件）；THEATER_RISK 同族只告警不阻塞', async (t) => {
+  const list = [{ id: 'force-a', title: 'a', steps: ['s'], test_cmd: checkCmd('a.ts', 'force-a'), risk: 'high', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['rev'], passes: false }];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  const g = events.find((e) => e.type === 'gate');
+  assert.equal(g.next, 'next', 'is-high-risk 判低 → verify next:next');
+  assert.equal(g.risk.high, false);
+  const reviews = events.filter((e) => e.type === 'review');
+  assert.equal(reviews.length, 1, 'entry.risk:high → 仍 review');
+  assert.equal(reviews[0].verdict, 'APPROVE');
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1);
 });

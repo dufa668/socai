@@ -198,7 +198,7 @@ Given 五件套齐且 goal 可得（--goal 或 run.json），编排者要脚本�
 When `socai-batch.mjs run --slug <slug> --parallel 1`（非 dry-run）
 Then 初始化（--from 拷五件套 / doctor / run-log start / 分支）后进波循环：启动清「已无分支」的残留 worktree；每波重读 feature_list.json 取 ready-set，波头记 batch_base 并向 progress.md 追加 wave 行；逐 entry worktree → spawn → verify（账本面主仓 cwd，git/gate 面 worktree）→ fixer ≤3 轮换 prompt 重验（attempt 真源 = jsonl fixer 事件）→ cherry-pick + merge 事件 + teardown → entry.artifact 走 check-artifact
 And 四停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1 且 worktree 留证：spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（主仓 cherry-pick --abort 回滚）/ artifact_failed；波末 --max-waves 到 → 状态卡 exit 0 不收口
-And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点，不解读 executor 摘要、不调 plan-revise；机械口径以 test-fixtures/socai-batch.test.mjs 为准
+And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点；机械口径以 test-fixtures/socai-batch.test.mjs 为准
 ```
 
 ```GWT
@@ -215,6 +215,15 @@ Then commit 前真跑 test_cmd（全绿）与 e2e_cmd（若有），commit messa
 And 然后把 feature_list.json 该 entry 改 `passes:true, commit:<sha>`——只改 passes 与 commit 两个字段（I12：其余键改动 = FEATURE_LIST_TAMPERED）
 And 收工向 repo-notes.md 追加 ≤10 行（新发现 / 坑 / 测试命令）；>150 行时压缩最旧条目再追加
 And 返回 ≤6 行摘要 + 一行 `E2E: pass <cmd>` | `E2E: n/a`
+```
+
+## 脚本编排者 run
+
+```GWT
+Given 五件套 + run.json
+When socai-batch run
+Then doctor 非 0 exit 2；每波 ready-set ≤ parallel；每 entry worktree + cherry-pick，冲突 STOP；四停点 exit 1；next:none 调 finish；不调 plan-revise、不解读摘要
+And risk:high/risk.high → review→review-done：blocker→fixer→delta 复审；低风险直接 merge
 ```
 
 ## review verdict 协议（I6，mechanical-loop B1）

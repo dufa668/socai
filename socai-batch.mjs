@@ -2788,7 +2788,41 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
         continue; // 回 f4：fixer 产物再过一轮 verify（prompt 已换）
       }
-      break; // f6：next=next / next=review（本 entry 占位——review 接入在 run-loop-review-fixer）→ 可合并
+      // f6 review 轮（run-loop-review-fixer）：verify 判 review（is-high-risk / diff>300 行）或 entry.risk==='high'
+      // → reviewFeature（跨模型 diff-review，git 面=worktree、verdict 账本=主仓 cwd）→ runReviewDone 消费
+      // （blocker→fixer / unavailable→review_retry / 无 blocker→next）。run 不加判断：决策全部读 review-done
+      // stdout 的 next；reviewFeature ok:false（模型挂 / 围栏坏）也照交 review-done——unavailable 由它判（I12：
+      // 不计 infra_fails 不 STOP）。THEATER_RISK 只在 reviewFeature 内打 stderr，不阻塞。
+      if (v.next === 'review' || entry.risk === 'high') {
+        // verify 已算上轮 review head（delta 复审）；无上轮时 verify 回落 delta_base=base——
+        // base 原样当 deltaBase 会让首审吃「接续审」假约束（reviewFeature 对 deltaBase 真值即加增量节），
+        // 故 ===batchBase 归一为全量（与 verify「无 delta 回落批基线全量审」同口径）。
+        let deltaBase = v.delta_base && v.delta_base !== batchBase ? v.delta_base : undefined;
+        let rv = null;
+        let rd = null;
+        for (;;) {
+          const head = git(['rev-parse', 'HEAD'], wt, env).stdout.trim();
+          rv = await reviewFeature({ slug: opts.slug, entry, base: batchBase, head, deltaBase, repo: wt, ledgerCwd: cwd, env, hooks });
+          const rdOut = [];
+          const rdCode = runReviewDone({ slug: opts.slug, feature: entry.id, cwd, repo: wt }, { env, out: { write: (s) => rdOut.push(s) }, err });
+          if (rdCode !== 0) return stop(`review_done_exit:${rdCode}`); // 兜底（validate/用法红）——防 review-done 裸崩出循环
+          rd = JSON.parse(rdOut.join(''));
+          if (rd.next !== 'review_retry') break;
+          deltaBase = undefined; // reviewer 挂：不重 spawn executor，按 review-done 口径全量 base..HEAD 重审
+        }
+        if (rd.next === 'STOP') return stop(rd.reason || 'fixer_exhausted:review');
+        if (rd.next === 'fixer') {
+          // blocker → fixer prompt（attempt 真源 = blocker 类 fixer 事件，post-log 无 +1——review-done
+          // 已先落本轮事件，其 reviewAttempts = 事件数恰为本轮轮号；封顶判在 review-done，run 不重复计数）
+          // → 回 f3：spawn fixer → f4 verify →（gate 红走 f5 双通道 / 过了再进本段 delta 复审——
+          // verify 已按上轮 review head 算 delta_base）。
+          const attempt = countFixerEvents(env, opts.slug, entry.id, 'review');
+          promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
+          writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, { reason: rd.reason, gates: [], review: rv.verdict }, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
+          continue;
+        }
+      }
+      break; // 低风险不审（直接 merge）/ review 过（next）→ 可合并
     }
     return { ok: true };
   };
