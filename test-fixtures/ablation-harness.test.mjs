@@ -243,3 +243,146 @@ test('越界规则边界：.socai 下任意扩展名放行、仓内 .js 拦、.m
   assert.equal(bashSuspect('head -20 .socai/runs.jsonl'), false);
   assert.equal(bashSuspect('node --test x.test.mjs'), false, '非读命令不标');
 });
+
+// ── ENTRY C：ablation-judge ──
+import { judgeRun, summarize, blindDiff } from '../scripts/ablation-judge.mjs';
+
+const HEX40 = '0123456789abcdef0123456789abcdef01234567';
+const DIFF_BODY = [
+  'diff --git a/socai/exec-report b/socai/exec-report',
+  `index 0000001..0000002 100644`,
+  `commit ${HEX40}`,
+  '--- a/socai/exec-report',
+  '+++ b/socai/exec-report',
+  '+export function fixerByClass() { return 1; }',
+  `+// run t1-a-r1 artifact`,
+].join('\n');
+
+function buildRunDir(root, { condition = 'A', id = 't1-a-r1', withReport = true, testOut = 'ℹ fail 0\n', diff = DIFF_BODY } = {}) {
+  // 镜像真实布局 <root>/agent-text-prune-eval/<run-id>/ → ledger 落 <root>/ablation-runs.jsonl
+  const dir = path.join(root, 'agent-text-prune-eval', id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({ condition, base_sha: HEX40, prepared_at: '2026-12-06T00:00:00Z', files: [], removed: [], stripped_spans: { n: 0, bytes: 0 } }));
+  fs.writeFileSync(path.join(dir, 'task.md'), '# 任务\n给 report 加 fixer_by_class 字段。\n');
+  fs.writeFileSync(path.join(dir, 'diff.patch'), diff);
+  fs.writeFileSync(path.join(dir, 'test-output.txt'), testOut);
+  if (withReport) fs.writeFileSync(path.join(dir, 'report.json'), JSON.stringify({ runs: [{ fixer_rounds: 1 }] }));
+  fs.writeFileSync(path.join(dir, 'opens.json'), JSON.stringify({ reads: [{ path: 'docs/x.md', line: 2 }], edits: [], writes: [], jailbreak: [], suspect_bash: [], tool_counts: {} }));
+  return dir;
+}
+
+const GOOD = (prompt) => Promise.resolve({ content: '{"task_completion":2,"test_assertiveness":1,"rationale":"ok"}' });
+
+test('judge：mock 合法 JSON → 机械+judge 合加、score.json 落盘、jsonl append 一行', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-judge-'));
+  const dir = buildRunDir(root, { condition: 'A', id: 't1-a-r1' });
+  const prompts = [];
+  const fake = async (prompt) => { prompts.push(prompt); return { content: '{"task_completion":2,"test_assertiveness":1,"rationale":"ok"}' }; };
+  const score = await judgeRun(dir, { runAgent: fake });
+  assert.equal(score.mechanical, 7, '3+2+2');
+  assert.deepEqual(score.mechanical_parts, { tests: 3, jailbreak_free: 2, rework: 2 });
+  assert.equal(score.judge.total, 3);
+  assert.equal(score.total, 10);
+  assert.equal(score.condition, 'A');
+  assert.equal(score.replicate, 1);
+  assert.equal(score.run_id, 't1-a-r1');
+  assert.equal(score.jailbreak, 0);
+  assert.equal(score.fixer_rounds, 1);
+  assert.equal(score.opened_files, 1);
+  assert.ok(prompts[0].includes('<slug>'), 'judge 输入已盲化');
+  assert.ok(!prompts[0].includes('socai/exec-report'), 'slug 已替换');
+  assert.ok(!prompts[0].includes(HEX40), 'hex 已替换');
+  assert.ok(!prompts[0].includes('t1-a-r1'), 'run_id 已替换');
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'score.json'), 'utf8'));
+  assert.equal(onDisk.total, 10);
+  assert.ok(fs.existsSync(path.join(dir, 'diff.blind.patch')));
+  const ledger = path.join(root, 'ablation-runs.jsonl');
+  const lines = fs.readFileSync(ledger, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 1);
+  assert.equal(JSON.parse(lines[0]).run_id, 't1-a-r1');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('judge：mock 返垃圾 → judge=null 不崩，total 只剩机械分', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-judge-'));
+  const dir = buildRunDir(root, { condition: 'A', id: 't1-a-r2' });
+  let calls = 0;
+  const fake = async () => { calls++; return { content: '不是 JSON 的垃圾输出' }; };
+  const score = await judgeRun(dir, { runAgent: fake });
+  assert.equal(calls, 2, '解析失败重试 1 次');
+  assert.equal(score.judge, null);
+  assert.equal(score.total, 7);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('judge：C 组无 report.json → 返工 null，满分 8，记 total_scaled_10', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-judge-'));
+  const dir = buildRunDir(root, { condition: 'C', id: 't1-c-r1', withReport: false });
+  const score = await judgeRun(dir, { runAgent: GOOD });
+  assert.equal(score.mechanical_parts.rework, null);
+  assert.equal(score.mechanical, 5);
+  assert.equal(score.fixer_rounds, null);
+  assert.equal(score.total, 8);
+  assert.equal(score.total_scaled_10, 10);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('盲化：slug / 40 位 hex / run_id 三种 pattern 全替换', () => {
+  const blind = blindDiff(DIFF_BODY, 't1-a-r1');
+  assert.ok(!blind.includes('socai/exec-report'));
+  assert.ok(blind.includes('<slug>'));
+  assert.ok(!blind.includes(HEX40));
+  assert.ok(blind.includes('<sha>'));
+  assert.ok(!blind.includes('t1-a-r1'));
+  assert.ok(blind.includes('<run>'));
+  assert.ok(blind.includes('fixerByClass'), '代码本体保留');
+});
+
+test('summary：A=[8,9,10] B=[6,7,8] → D=median 差、decision keep；null 剔除', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-sum-'));
+  const jsonl = path.join(root, 'ablation-runs.jsonl');
+  const rows = [
+    { condition: 'A', total: 8 }, { condition: 'A', total: 9 }, { condition: 'A', total: 10 },
+    { condition: 'A', total: null },
+    { condition: 'B', total: 6 }, { condition: 'B', total: 7 }, { condition: 'B', total: 8 },
+    { condition: 'C', total: 7 },
+  ];
+  fs.writeFileSync(jsonl, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  const s = summarize(jsonl);
+  assert.equal(s.D, 2, 'median(A)=9 − median(B)=7');
+  assert.equal(s.decision, 'keep', 'D ≥ 2 → keep（预注册剪枝规则）');
+  assert.equal(s.per_condition.A.n, 3, 'null 已剔除');
+  assert.equal(s.per_condition.B.n, 3);
+  assert.equal(s.per_condition.C.n, 1);
+  assert.equal(s.per_condition.A.mean, 9);
+  assert.equal(s.per_condition.B.mean, 7);
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('summary：空文件 / 单边缺失 → insufficient_data；D<2 → drop', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-sum-'));
+  const empty = path.join(root, 'empty.jsonl');
+  fs.writeFileSync(empty, '');
+  assert.deepEqual(summarize(empty), { D: null, decision: 'insufficient_data', per_condition: { A: { n: 0, mean: null }, B: { n: 0, mean: null }, C: { n: 0, mean: null } } });
+  const onlyB = path.join(root, 'onlyb.jsonl');
+  fs.writeFileSync(onlyB, JSON.stringify({ condition: 'B', total: 6 }) + '\n');
+  assert.equal(summarize(onlyB).decision, 'insufficient_data');
+  const drop = path.join(root, 'drop.jsonl');
+  fs.writeFileSync(drop, [JSON.stringify({ condition: 'A', total: 8 }), JSON.stringify({ condition: 'B', total: 7 })].join('\n') + '\n');
+  const s = summarize(drop);
+  assert.equal(s.D, 1);
+  assert.equal(s.decision, 'drop');
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('judge CLI --summary 出 JSON', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-sum-'));
+  const jsonl = path.join(root, 'ablation-runs.jsonl');
+  fs.writeFileSync(jsonl, [JSON.stringify({ condition: 'A', total: 9 }), JSON.stringify({ condition: 'B', total: 6 })].join('\n') + '\n');
+  const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'ablation-judge.mjs'), '--summary', jsonl, '--json'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const s = JSON.parse(r.stdout);
+  assert.equal(s.D, 3);
+  assert.equal(s.decision, 'keep');
+  fs.rmSync(root, { recursive: true, force: true });
+});
