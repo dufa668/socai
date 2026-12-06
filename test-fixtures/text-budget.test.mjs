@@ -3,7 +3,7 @@
 // fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 8 = 现状大面积超预算）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -164,6 +164,16 @@ test('真仓 smoke：check(仓库根) over.length ≥ 8；warn 模式 CLI exit 0
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
   assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 8);
+});
+
+test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
+  for (const [rel, budget] of [
+    ['.claude/agents/socai-executor.md', 3072],
+    ['.claude/agents/socai-reviewer.md', 6144],
+  ]) {
+    const bytes = Buffer.byteLength(readFileSync(path.join(repoRoot, rel), 'utf8'));
+    assert.ok(bytes <= budget, `${rel}=${bytes}B 超预算 ${budget}B`);
+  }
 });
 
 test('runCli(argv) 可直接调用：返回 exit code（真仓 cwd 下 --fail → 1）', () => {
