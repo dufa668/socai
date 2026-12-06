@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet } from '../socai-batch.mjs';
+import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet, spawnFeature } from '../socai-batch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -2945,4 +2945,78 @@ test('buildFixerPrompt: tail 截 ≤20 行；review blocker/concern 全字段；
   const p4 = buildFixerPrompt('s', entry, { reason: 'gate:test_cmd' });
   assert.ok(p4.includes('gate:test_cmd'), 'gates/review 全缺省也不崩，attempt 缺省 1/3');
   assert.ok(p4.includes('attempt 1/3'), 'attempt/cap 缺省 1/3');
+});
+
+// ---------- spawnFeature（spawn-adapter）----------
+// 无 hooks 的真调路径（hooks.runAgent 缺省 → socai-backends runAgent 起真 CLI）不在此覆盖：
+// 那需要真 backend 二进制 + 密钥，属集成范畴；本组用例已锁路由取值 / runner 调用形状 /
+// spawn / infra 事件，真调路径只差 runner 一层（runAgent 自身归 socai-backends 侧）。
+
+test('spawnFeature: hooks.runAgent 成功 → 返回 content；jsonl 多一条 spawn 事件（role/feature/backend/model 来自 routing）', async () => {
+  const logRoot = mkTmp('socai-batch-sf-log-');
+  const runId = startRun(logRoot, 'sf1');
+  const repo = mkTmp('socai-batch-sf-repo-');
+  const promptPath = path.join(repo, 'prompt.md');
+  writeFileSync(promptPath, '# spawn me\n');
+  const calls = [];
+  const content = await spawnFeature({
+    slug: 'sf1',
+    entry: { id: 'sf-entry', risk: 'low' },
+    promptPath,
+    worktree: repo,
+    // env 走 main dispatch 同款约定（hooks.env || process.env 的完整 env，非裸覆盖）——logEvent 子进程要 PATH。
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake', SOCAI_EXECUTOR_MODEL: 'fake-model' },
+    hooks: {
+      runAgent: async (backend, prompt, opts) => {
+        calls.push({ backend, prompt, opts });
+        return { content: 'ok', usage: { input_tokens: 10, output_tokens: 5 }, backendId: 'fake' };
+      },
+    },
+  });
+  assert.equal(content, 'ok', '返回 runner 的 content');
+  assert.equal(calls.length, 1, 'runner 恰被调一次');
+  assert.equal(calls[0].backend, 'fake', 'backend 取 executor 路由');
+  assert.equal(calls[0].prompt, '# spawn me\n', 'prompt = readFileSync(promptPath)');
+  assert.equal(calls[0].opts.model, 'fake-model', 'model 取 executor 路由');
+  assert.equal(calls[0].opts.cwd, repo, 'cwd = worktree');
+  assert.equal(calls[0].opts.timeout, 3600, 'timeout 3600');
+  assert.equal(calls[0].opts.fallback, null, 'fallback null');
+  const spawn = readEvents(logRoot, runId).filter((e) => e.type === 'spawn');
+  assert.equal(spawn.length, 1, 'jsonl 恰多一条 spawn');
+  assert.equal(spawn[0].role, 'executor', 'role:executor（spawnRole 执行者窗）');
+  assert.equal(spawn[0].feature, 'sf-entry', 'feature 归属');
+  assert.equal(spawn[0].backend, 'fake', 'backend 来自 routing');
+  assert.equal(spawn[0].model, 'fake-model', 'model 来自 routing');
+  assert.equal(spawn[0].schema, 2, 'schema:2');
+  assert.equal(spawn[0].origin, 'batch', 'origin:batch（机械写方）');
+  assert.deepEqual(spawn[0].usage, { input_tokens: 10, output_tokens: 5 }, 'usage 透传');
+  assert.equal(typeof spawn[0].duration_ms, 'number', 'duration_ms 数值');
+});
+
+test('spawnFeature: runner throw ETIMEDOUT → err.code=INFRA + jsonl 多一条 infra 事件（where:spawn）', async () => {
+  const logRoot = mkTmp('socai-batch-sf-log2-');
+  const runId = startRun(logRoot, 'sf2');
+  const repo = mkTmp('socai-batch-sf-repo2-');
+  const promptPath = path.join(repo, 'prompt.md');
+  writeFileSync(promptPath, '# spawn me\n');
+  await assert.rejects(
+    spawnFeature({
+      slug: 'sf2',
+      entry: { id: 'sf-entry2', risk: 'low' },
+      promptPath,
+      worktree: repo,
+      env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake' },
+      hooks: { runAgent: async () => { throw Object.assign(new Error('t'), { code: 'ETIMEDOUT' }); } },
+    }),
+    (err) => err.code === 'INFRA',
+    'rethrow 带 code INFRA',
+  );
+  const evs = readEvents(logRoot, runId).filter((e) => e.type === 'infra' || e.type === 'spawn');
+  assert.equal(evs.length, 1, '只记一条事件');
+  assert.equal(evs[0].type, 'infra', 'type:infra');
+  assert.equal(evs[0].where, 'spawn', 'where:spawn');
+  assert.equal(evs[0].feature, 'sf-entry2', 'feature 归属');
+  assert.equal(evs[0].origin, 'batch', 'origin:batch');
+  assert.equal(evs[0].schema, 2, 'schema:2');
+  assert.equal(evs[0].error, 't', 'error = 原始 message');
 });

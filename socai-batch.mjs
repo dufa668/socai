@@ -97,6 +97,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
+import { resolveRouting, runAgent } from './socai-backends.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -372,6 +373,44 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
     '',
   ];
   return lines.join('\n');
+}
+
+/**
+ * spawnFeature（spawn-adapter，run-loop I8 前置）：编排者 spawn executor 的机械一段——
+ * resolveRouting 取 executor 路由 → runAgent(executor) → spawn / infra 事件。**只 spawn 不判读**：
+ * 不解析 executor 摘要、不判成败（那是 verify 的事，循环里不放判断）。
+ * - 路由：`resolveRouting({ env, flags: {}, risk: entry.risk })` 返回 `{ <role>: { backend, model, fallback } }`
+ *   （socai-backends.mjs；backend 优先级 flag > SOCAI_BACKEND > SOCAI_<ROLE>_BACKEND > 配置层，model 同序），
+ *   本处取 `routing.executor.backend / .model`。
+ * - runner：`hooks.runAgent || socai-backends runAgent`（hooks 供测试/编排注入，真调路径= runAgent）；
+ *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeout: 3600, fallback: null })`。
+ * - 成功 → run-log spawn 事件（schema:2，origin:"batch"，role:"executor"，feature/backend/model/usage/duration_ms）；
+ *   形状对齐 report 的 spawnRole（role:executor 归执行段窗口）。
+ * - throw → 一律判 infra（ETIMEDOUT / 空 stderr / HARNESS_AUTH / 任何 spawn 失败）→ infra 事件
+ *   （where:"spawn"，error=message）后 rethrow，`err.code = 'INFRA'`（原 code 保留在 message 之外不丢）。
+ */
+export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}, hooks = {} } = {}) {
+  const e = entry || {};
+  const routing = resolveRouting({ env, flags: {}, risk: e.risk });
+  const { backend, model } = routing.executor;
+  const runner = hooks.runAgent || runAgent;
+  const prompt = readFileSync(promptPath, 'utf8');
+  const started = Date.now();
+  let r;
+  try {
+    r = await runner(backend, prompt, { model, cwd: worktree, timeout: 3600, fallback: null });
+  } catch (err) {
+    const fail = err instanceof Error ? err : new Error(String(err));
+    fail.code = 'INFRA';
+    logEvent('infra', { schema: 2, origin: 'batch', feature: e.id, where: 'spawn', error: fail.message },
+      { slug, cwd: worktree, env, err: process.stderr });
+    throw fail;
+  }
+  logEvent('spawn', {
+    schema: 2, origin: 'batch', role: 'executor', feature: e.id, backend, model,
+    usage: r && r.usage, duration_ms: Date.now() - started,
+  }, { slug, cwd: worktree, env, err: process.stderr });
+  return r && r.content;
 }
 
 function runPlanNext(opts, { env, out, err }) {
