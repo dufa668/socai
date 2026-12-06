@@ -8,7 +8,7 @@ description: >-
 disable-model-invocation: true
 ---
 
-# 规划者：直接产 00-master.md + feature_list.json
+# 规划者：直接产五件套 + run.json
 
 只在显式 `/socai-plan` 用。规划者＝想清楚怎么拆、拆法不养 hack。批次沿**架构边界**切
 并带架构意图（invariant/否决/根因），否则每批修一个症状＝打地鼠。
@@ -18,14 +18,22 @@ disable-model-invocation: true
 1. 读现状：路由入口/共享契约/基础设施/`AGENTS.md`。
 2. 画现状→目标拓扑，标差异点。
 3. 根因分析：是否同一根因？能一批修就合并；不能就写明为何不修。
+4. 开工召回（Bash 只 redirect）：`bash $SOCAI_HOME/runtime/bug-memory.sh recall <slug> <目标> > .socai/<slug>/bug-memory.md`（仓内副本 `BUGMEM=.claude/skills/socai/_runtime/bug-memory.sh` 回退）；见 `⚠️ 降级` 标 → `00-master.md` 记一行。
 
-## 两层产物（plans/ 是脚手架，用完人工删）
+## 五件套 + run.json（产出目录默认 `.socai/<slug>/`；`plans/<phase>/` 仍可用，`socai-batch run --from` 搬运）
 
-1. **`plans/<phase>/00-master.md` 只留 WHY**：目标 / 现状→目标拓扑 / Invariants（可机器
+1. **`00-master.md` 只留 WHY**：目标 / 现状→目标拓扑 / Invariants（可机器
    验证）/ 根因 / 否决方案 ≥1 / 非目标 / 架构债预算。**不含批次清单表**（doctor
    `DOCTOR_MASTER_HAS_BATCH_TABLE` 拒）；批次清单唯一家是 feature_list.json。
-2. **`plans/<phase>/feature_list.json` 按 B1 schema 直接写**，契约即
+2. **`feature_list.json` 按 B1 schema 直接写**，契约即
    `.claude/skills/socai/_runtime/feature-list.mjs` 顶部注释；表形状内容挂 entry.spec_path 的 md 附件。
+3. **`init.sh` 幂等冒烟**：起依赖 → 跑一个基础 e2e，exit code 反映健康；产出后 `chmod +x`，
+   在仓里实跑一次（exit 0 才算产出；executor 开工仪式第一步）。
+4. **`repo-notes.md` ≤60 行**：目录地图 / 怎么跑测 / 已知坑 / 不变量——executor 开工必读。
+5. **`run.json`**：`goal` / `mode` / `baseline` 三选一（`clean-cut` 缺省 / `reuse-head` /
+   `wip-anchor-then-branch`）/ `merge` 三选一（`main` / `integration:<branch>` / `keep-branch`）/
+   `executor{backend,model}` / `reviewer{backend,model}` / `parallel` / `wave_cmd` / `review_waves`——
+   schema 以 `socai-batch.mjs` `mergeRunConfig` 读取代码为准，全部可选。
 
 ### entry 粒度
 
@@ -35,6 +43,12 @@ disable-model-invocation: true
 - depends_on 编码依赖，数组序即拓扑序；**无依赖省略 depends_on**（空数组被拒）。
 - spec_sync 二选一：`{specs:[…]}`（specs/ 前缀）或 `{exempt:token}`。
 - UI 选择类产物填 artifact；能真环境验证的加 e2e_cmd。
+
+### wave 分配
+
+- 每 entry 填 `wave`：依赖在更小 wave；同 wave 白名单两两无交集；一个 wave = 一个可独立验收的增量。
+- 目标宽度 = 想要的并行数；写完用 `--table` 看分组，宽度不够（关键链全挤在同一文件）时先拆文件再拆 entry。
+- 全部 entry 都有 wave 才跑三校验（wave 连续 / depends_on 引用更小 wave / 同波白名单不相交）；部分无 wave 全跳过。
 
 ## 拆分维度
 
@@ -68,6 +82,11 @@ disable-model-invocation: true
 
 ## 自审
 
+### 五件套
+
+- [ ] init.sh 实跑 exit 0？
+- [ ] feature_list validator ok（errors=0）？
+
 ### 战术
 
 - [ ] 验收点可观测（curl/页面/log）？
@@ -94,8 +113,8 @@ disable-model-invocation: true
 
 ## 退出条件
 
-00-master.md + feature_list.json 落 `plans/<phase>/`，自审 + 计划期门 validator ok 后
-交给 `/socai` 开工。
+五件套 + run.json 落 `.socai/<slug>/`（或 `plans/<phase>/`，`socai-batch run --from` 搬运），自审 +
+计划期门 validator ok 后交给 `/socai` 开工（脚本化编排走 `socai-batch run`）。
 
 ## 不做的事
 

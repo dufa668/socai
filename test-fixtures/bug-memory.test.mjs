@@ -297,10 +297,13 @@ test('bug-memory: doctor 有 search.ts + db（无 tsx）→ exit 0 且不报「�
   }
 });
 
-// keep: 降级复述纪律，无机器等价物
-test('bug-memory: SKILL step 0.3 mentions ⚠️ 降级 → progress.md 复述', () => {
-  const skill = readFileSync(path.join(root, '.claude/skills/socai/SKILL.md'), 'utf8');
-  assert.match(skill, /⚠️.*降级.*progress\.md/);
+// keep: 降级复述纪律 + 开工召回锚——recall 已从 /socai 挪到 /socai-plan（降级复述落 00-master，无机器等价物）
+test('bug-memory: socai-plan SKILL 开工召回——bug-memory.sh recall + ⚠️ 降级 → 00-master 记一行', () => {
+  const skill = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
+  assert.match(skill, /bug-memory\.sh recall/, 'plan 缺开工召回 bug-memory.sh recall');
+  assert.match(skill, /runtime\/bug-memory\.sh/, 'plan 缺 SOCAI_HOME/runtime bug-memory 回退');
+  assert.match(skill, /BUGMEM=/, 'plan 缺 BUGMEM= 赋值（仓内副本回退），禁止只写空 $BUGMEM');
+  assert.match(skill, /⚠️.*降级.*00-master/, 'plan 缺 ⚠️ 降级 → 00-master 复述纪律');
 });
 
 // ---------------------------------------------------------------------------

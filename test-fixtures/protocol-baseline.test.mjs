@@ -305,6 +305,24 @@ test('plan skill: JSON-first——直接产 feature_list.json + 计划期门 --t
   assert.ok(plan.includes('--table'), 'plan 缺计划期门 --table 人读检查锚点');
 });
 
+// keep: 五件套 + run.json 是脚本化编排（socai-batch run）的输入面，规划会话直接产；文字锚点即契约
+test('plan skill: 五件套 + run.json——init.sh / repo-notes / run.json 字段 + wave 分配规则', () => {
+  const plan = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
+  assert.ok(plan.includes('五件套 + run.json'), 'plan 缺「五件套 + run.json」产物节');
+  assert.ok(plan.includes('init.sh'), 'plan 缺 init.sh 产物锚点');
+  assert.ok(plan.includes('repo-notes.md'), 'plan 缺 repo-notes.md 产物锚点');
+  assert.ok(plan.includes('run.json'), 'plan 缺 run.json 产物锚点');
+  for (const f of ['goal', 'baseline', 'merge', 'executor', 'reviewer', 'parallel', 'wave_cmd', 'review_waves']) {
+    assert.ok(plan.includes(f), `plan 缺 run.json 字段锚点 ${f}`);
+  }
+  assert.ok(plan.includes('.socai/<slug>/'), 'plan 缺产出目录默认 .socai/<slug>/');
+  assert.ok(plan.includes('--from'), 'plan 缺 socai-batch run --from 搬运锚点');
+  assert.match(plan, /每 entry 填 `?wave/, 'plan 缺 wave 分配规则');
+  assert.ok(plan.includes('同 wave 白名单两两无交集'), 'plan 缺同波白名单不相交规则');
+  assert.ok(plan.includes('先拆文件再拆 entry'), 'plan 缺宽度不够时先拆文件的拆法');
+  assert.ok(plan.includes('init.sh 实跑 exit 0'), 'plan 缺自审项「init.sh 实跑 exit 0」');
+});
+
 // --- direction-first-slim B3: 证伪前后取舍（/socai-spike + Scout） ---
 const SPIKE_PATH = path.join(root, '.claude/skills/socai-spike/SKILL.md');
 const README_PATH = path.join(root, 'README.md');
