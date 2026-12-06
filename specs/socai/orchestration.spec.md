@@ -173,6 +173,7 @@ And plan-next --ready-set 按依赖 + 白名单互斥选并行候选（全 entry
 Given 编排者（或 spawn 的方案 subagent，均不碰源码）开工且目标非 trivial
 When initializer 产五件套到 .socai/<slug>/
 Then ① feature_list.json（一 entry = 一个可独立验证的行为，≤300 行 / ≤8 文件，test_cmd 定向，数组序即 depends_on，risk:high 的 whitelist 与 spec_sync 必填）② feature_list.orig.json（产出即快照；plan 修订 / 加 sweep / 改 entry → 重新快照）③ init.sh（幂等：起依赖 + 跑冒烟，exit code 反映健康）④ repo-notes.md（≤60 行种子：目录地图 / 怎么跑测 / 已知坑 / 不变量）⑤ 00-master.md 只留意图，不含批次清单
+And plan 修订走 `socai-batch.mjs plan-revise` 一条命令（落盘 + orig 重快照 + 事件一体），每 feature ≤2 次，超限 exit 1 拒改
 ```
 
 ```GWT

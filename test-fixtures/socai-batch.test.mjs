@@ -2632,6 +2632,79 @@ test('plan-revise: 未知 feature / 无变更参数 → exit 2 不落盘', () =>
   }
 });
 
+// ---------- plan-revise 封顶（每 feature ≤2 次，超限 exit 1 PLAN_REVISE_EXHAUSTED） ----------
+
+test('plan-revise: 同 feature 已 2 次 plan_revise → exit 1 PLAN_REVISE_EXHAUSTED，不落盘不记事件', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'prc1', { orig: [ENTRY] });
+  writeScaffold(path.join(dir, '.socai', 'prc1'));
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'prc1');
+  try {
+    for (let i = 0; i < 2; i++) {
+      addEvent(logRoot, 'prc1', 'plan_revise', { schema: 2, origin: 'batch', feature: 'fix-answer', revised: {} }, 1);
+    }
+    const beforeEvents = readEvents(logRoot, runId).length;
+    const flBefore = readFileSync(path.join(dir, '.socai', 'prc1', 'feature_list.json'), 'utf8');
+    const origBefore = readFileSync(path.join(dir, '.socai', 'prc1', 'feature_list.orig.json'), 'utf8');
+    const r = runBatch(
+      ['plan-revise', '--slug', 'prc1', '--feature', 'fix-answer', '--whitelist', 'a.mjs'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 1, `expect exit 1, got ${r.status}; stderr=${r.stderr}`);
+    assert.ok(r.stderr.includes('PLAN_REVISE_EXHAUSTED:fix-answer'), `stderr 缺耗尽码: ${r.stderr}`);
+    assert.equal(readEvents(logRoot, runId).length, beforeEvents, '封顶拒绝不得写 jsonl');
+    assert.equal(readFileSync(path.join(dir, '.socai', 'prc1', 'feature_list.json'), 'utf8'), flBefore, '封顶拒绝不得落盘 feature_list');
+    assert.equal(readFileSync(path.join(dir, '.socai', 'prc1', 'feature_list.orig.json'), 'utf8'), origBefore, '封顶拒绝不得落盘 orig');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('plan-revise: 已 1 次时放行（封顶=2）；事件 payload 带 change {whitelist,spec_sync} from→to', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'prc2', { orig: [ENTRY] });
+  writeScaffold(path.join(dir, '.socai', 'prc2'));
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'prc2');
+  try {
+    addEvent(logRoot, 'prc2', 'plan_revise', { schema: 2, origin: 'batch', feature: 'fix-answer', revised: {} }, 1);
+    const r = runBatch(
+      ['plan-revise', '--slug', 'prc2', '--feature', 'fix-answer', '--whitelist', 'tests/new.test.js'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const ev = readEvents(logRoot, runId).filter((e) => e.type === 'plan_revise');
+    assert.equal(ev.length, 2, '第 2 次在封顶内，放行并记事件');
+    assert.deepEqual(ev[1].change.whitelist, { from: ['app/feature.js'], to: ['app/feature.js', 'tests/new.test.js'] }, 'whitelist from=改前 to=改后');
+    assert.deepEqual(ev[1].change.spec_sync, { from: { exempt: 'tooling' }, to: { exempt: 'tooling' } }, '未动的字段 from===to');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('plan-revise: 封顶按 feature 分桶——别的 feature 烧满 2 次不占本 feature 预算', () => {
+  const { dir } = mkRedGreenRepo();
+  writeFeatureList(dir, 'prc3', { orig: [ENTRY] });
+  writeScaffold(path.join(dir, '.socai', 'prc3'));
+  const logRoot = mkTmp('socai-batch-log-');
+  const runId = startRun(logRoot, 'prc3');
+  try {
+    for (let i = 0; i < 2; i++) {
+      addEvent(logRoot, 'prc3', 'plan_revise', { schema: 2, origin: 'batch', feature: 'other', revised: {} }, 1);
+    }
+    const r = runBatch(
+      ['plan-revise', '--slug', 'prc3', '--feature', 'fix-answer', '--whitelist', 'a.mjs'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const mine = readEvents(logRoot, runId).filter((e) => e.type === 'plan_revise' && e.feature === 'fix-answer');
+    assert.equal(mine.length, 1, '本 feature 第 1 次放行');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
 // ---------- resume / anchor（烂尾恢复 + 目标锚定，100x 路线 P3） ----------
 
 test('resume: 从 jsonl+feature_list+progress+carry 重建状态卡（44% 烂尾 run 的恢复入口）', () => {

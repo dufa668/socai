@@ -657,6 +657,27 @@ export function countFixerEvents(env, slug, feature = null, klass = null) {
   }
 }
 
+/**
+ * plan-revise 封顶计数（读法照 countFixerEvents）：当前 run 同 feature 的 plan_revise 事件数。
+ * 读不到指针 / jsonl → 0（开环环境不拦，封顶只在有 run 账本时生效）。
+ */
+export function countPlanReviseEvents(env, slug, feature) {
+  const runId = readRunId(env, slug);
+  if (!runId) return 0;
+  try {
+    const lines = readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8').split('\n');
+    return lines.filter((l) => {
+      if (!l.trim()) return false;
+      try {
+        const e = JSON.parse(l);
+        return e.type === 'plan_revise' && e.feature === feature;
+      } catch { return false; }
+    }).length;
+  } catch {
+    return 0;
+  }
+}
+
 function logEvent(type, payload, { slug, batch, cwd, env, err }) {
   const runLog = resolveRuntime('run-log.sh', cwd, env);
   if (!runLog) {
@@ -1849,11 +1870,14 @@ export function runFinish(opts, { env, out, err }) {
 
 // ---------- plan-revise / resume / anchor：修订封装 + 烂尾恢复 + 目标锚定 ----------
 
+/** plan-revise 每 feature 封顶（whitelist 红的合法出路不能是无限循环入口——超限 exit 1 拒改）。 */
+const PLAN_REVISE_CAP = 2;
+
 /**
  * plan-revise（复盘 P1-9）：一条命令完成 plan 修订——此前 14 次「jq 改两份 JSON + 重派生 orig +
  * validator + 事件」全手拼，whitelist/spec_sync 预估不足返工占 gate 失败 9/24。
- * 安全序：读 → 改 → validateFeatureList(initial:false) → 全绿才落盘（list + orig 同步重快照，I8）
- * → plan_revise 事件。校验失败 exit 1 不写（不留半改状态）。
+ * 安全序：读 → 封顶校验 → 改 → validateFeatureList(initial:false) → 全绿才落盘
+ * （list + orig 同步重快照，I8）→ plan_revise 事件。校验失败 exit 1 不写（不留半改状态）。
  * stdout：单行 JSON {ok, feature, whitelist, spec_sync, orig_resnapshotted, revised}。
  */
 export function runPlanRevise(opts, { env, out, err }) {
@@ -1890,6 +1914,17 @@ export function runPlanRevise(opts, { env, out, err }) {
     return 2;
   }
 
+  // 封顶（读真源 = jsonl，照 countFixerEvents）：超限先于一切落盘/事件，不给无限修订循环留合法入口
+  const prior = countPlanReviseEvents(env, opts.slug, opts.feature);
+  if (prior >= PLAN_REVISE_CAP) {
+    err.write(`plan-revise: PLAN_REVISE_EXHAUSTED:${opts.feature}（本 run 已 ${prior} 次，每 feature ≤${PLAN_REVISE_CAP} 次）\n`);
+    return 1;
+  }
+
+  // change from→to：改前快照（脱引用），落事件用
+  const whitelistFrom = Array.isArray(entry.whitelist) ? [...entry.whitelist] : null;
+  const specSyncFrom = entry.spec_sync ? structuredClone(entry.spec_sync) : null;
+
   const revised = {};
   if (whitelistAdds.length > 0) {
     const cur = Array.isArray(entry.whitelist) ? entry.whitelist : [];
@@ -1922,6 +1957,10 @@ export function runPlanRevise(opts, { env, out, err }) {
   }
   logEvent('plan_revise', {
     schema: 2, origin: 'batch', feature: opts.feature, revised,
+    change: {
+      whitelist: { from: whitelistFrom, to: Array.isArray(entry.whitelist) ? [...entry.whitelist] : null },
+      spec_sync: { from: specSyncFrom, to: entry.spec_sync ? structuredClone(entry.spec_sync) : null },
+    },
   }, { slug: opts.slug, batch: opts.batch, cwd, env, err });
   mirrorProgress(dir, `plan-revise ${opts.feature} ${JSON.stringify(revised)}`, err);
   writeJson(out, {
