@@ -2979,7 +2979,8 @@ test('spawnFeature: hooks.runAgent 成功 → 返回 content；jsonl 多一条 s
   assert.equal(calls[0].prompt, '# spawn me\n', 'prompt = readFileSync(promptPath)');
   assert.equal(calls[0].opts.model, 'fake-model', 'model 取 executor 路由');
   assert.equal(calls[0].opts.cwd, repo, 'cwd = worktree');
-  assert.equal(calls[0].opts.timeout, 3600, 'timeout 3600');
+  assert.equal(calls[0].opts.timeoutMs, 3_600_000, 'timeoutMs 3_600_000（runAgent 只读 timeoutMs，缺省 600s 会杀长 executor）');
+  assert.equal(calls[0].opts.timeout, undefined, '死键 timeout 已删（runAgent 全链路不消费）');
   assert.equal(calls[0].opts.fallback, null, 'fallback null');
   const spawn = readEvents(logRoot, runId).filter((e) => e.type === 'spawn');
   assert.equal(spawn.length, 1, 'jsonl 恰多一条 spawn');

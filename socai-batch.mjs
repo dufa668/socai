@@ -383,7 +383,8 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
  *   （socai-backends.mjs；backend 优先级 flag > SOCAI_BACKEND > SOCAI_<ROLE>_BACKEND > 配置层，model 同序），
  *   本处取 `routing.executor.backend / .model`。
  * - runner：`hooks.runAgent || socai-backends runAgent`（hooks 供测试/编排注入，真调路径= runAgent）；
- *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeout: 3600, fallback: null })`。
+ *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null })`
+ *   （键必须是 timeoutMs——runAgent 只读 opts.timeoutMs，`timeout` 是死键；1h 防 600s 缺省杀长 executor）。
  * - 成功 → run-log spawn 事件（schema:2，origin:"batch"，role:"executor"，feature/backend/model/usage/duration_ms）；
  *   形状对齐 report 的 spawnRole（role:executor 归执行段窗口）。
  * - throw → 一律判 infra（ETIMEDOUT / 空 stderr / HARNESS_AUTH / 任何 spawn 失败）→ infra 事件
@@ -398,7 +399,7 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}
   const started = Date.now();
   let r;
   try {
-    r = await runner(backend, prompt, { model, cwd: worktree, timeout: 3600, fallback: null });
+    r = await runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null });
   } catch (err) {
     const fail = err instanceof Error ? err : new Error(String(err));
     fail.code = 'INFRA';
