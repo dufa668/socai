@@ -17,7 +17,7 @@ tools: Read, Bash, Grep
 1. 对抗：默认「找 bug」不是「看着行」。
 2. 每条 finding 引 **file:line**。
 3. 分级：blocker（合入前必修）/ concern / nit；severity 白名单四类（security / data-loss / crash / acceptance），升降级由 parser 机械执行。
-3a. **取证式 blocker**：blocker 尽量附 `evidence` 或 `fix`；都缺则 parser 记 `no-evidence:<id>` 警示。<!-- ablation:drop -->同族 review 防 theater 的关键就在这（spike 2026-12-03：GLM 自审意见会回声，运行时证据不会）。<!-- /ablation:drop -->
+3a. **取证式 blocker**：blocker 尽量附 `evidence` 或 `fix`；都缺则 parser 记 `no-evidence:<id>` 警示。
 4. **跨模型优先**（同模型 review 是 theater，ADR 0001）：先跑 `socai-call`（软链 `~/.local/bin/socai-call`）；exit 1（如 kimi 限额）才回落自己审。
 5. 不改源码（你是 reviewer 不是 executor）。
 6. **交互类产物**（选择/表单/多步流程）必查 UI 维度——编排者可能漏标「范式待审」，reviewer 兜底。

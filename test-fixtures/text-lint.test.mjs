@@ -20,6 +20,9 @@
 // L7 lint：docs 手抄测试计数禁令（/\d+ (测试绿|pass|tests)/）——计数随提交即过期，读者无从核对。
 // L8 lint：protocol-baseline 锚点三分类收口——保留的判断铁律锚必须带 // keep: 理由；
 //   行为已覆盖的 gate 名不得再作 SKILL 散文锚（socai-batch.test.mjs 有机械行为测试兜底）。
+// L9 lint：ablation 标记段禁回潮——`<!-- ablation:drop -->` 是消融实验的临时标记，标记段已按
+//   人工审查裁决处置（ablation 未跑，0/9 run）；.claude/skills/** 与 .claude/agents/** 里出现
+//   该字样就是未收口的实验残留（要么删干净要么去掉标记保留内容），一律抓。
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -368,6 +371,60 @@ export const L8_GATE_ANCHORS = [
   'NO_GATE_EVENT',
   'review_retry',
 ];
+
+/** L9 禁词：消融实验临时标记（裁决处置后不允许再出现在 agent-facing 文本里） */
+export const L9_ABLATION_MARK = 'ablation:drop';
+
+/**
+ * L9 lint：逐行扫 ablation:drop 标记，返回命中 [{ file, line, text }]。
+ */
+export function lintAblationMarkers(text, { file = '<inline>' } = {}) {
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    if (line.includes(L9_ABLATION_MARK)) hits.push({ file, line: i + 1, text: line.trim() });
+  });
+  return hits;
+}
+
+/** L9 扫描集：.claude/skills/** 与 .claude/agents/** 全部文件（递归） */
+export function l9ScanTargets() {
+  const targets = [];
+  for (const dir of ['.claude/skills', '.claude/agents']) {
+    const walk = (d) => {
+      for (const e of readdirSync(d, { withFileTypes: true })) {
+        const p = path.join(d, e.name);
+        if (e.isDirectory()) walk(p);
+        else targets.push(p);
+      }
+    };
+    walk(path.join(root, dir));
+  }
+  return targets;
+}
+
+test('L9 lint 函数：内联 fixture 抓 ablation:drop 开/闭标记', () => {
+  const hits = lintAblationMarkers('铁律正文。<!-- ablation:drop -->历史理由。<!-- /ablation:drop -->\n');
+  assert.equal(hits.length, 1, '同一行成对标记按行记 1 处');
+  assert.equal(hits[0].line, 1);
+  assert.deepEqual(lintAblationMarkers('普通条文，无任何实验标记。\n'), [], '无标记放行');
+});
+
+test('L9 lint 函数：标记拆两行也各记一处', () => {
+  const hits = lintAblationMarkers('正文。\n<!-- ablation:drop -->\n理由段。\n<!-- /ablation:drop -->\n尾声。\n');
+  assert.deepEqual(hits.map((h) => h.line), [2, 4], '开/闭标记各占一行各记一处');
+});
+
+test('L9 真文件扫描：.claude/skills/** 与 .claude/agents/** 无 ablation:drop 残留', () => {
+  const targets = l9ScanTargets();
+  assert.ok(targets.length > 0, '扫描集不应为空');
+  const violations = targets.flatMap((abs) => lintAblationMarkers(readFileSync(abs, 'utf8'), { file: abs }));
+  const detail = violations.map((v) => `${v.file}:${v.line} ${v.text}`).join('\n  ');
+  assert.deepEqual(
+    violations,
+    [],
+    `ablation 标记段未收口（按审查裁决：删段或去标记留内容，ablation 未跑不重开）：\n  ${detail}`,
+  );
+});
 
 test('L8 真文件扫描：protocol-baseline keep 注释 ≥15 且 gate 名不再作 SKILL 散文锚', () => {
   const src = readFileSync(path.join(root, 'test-fixtures/protocol-baseline.test.mjs'), 'utf8');
