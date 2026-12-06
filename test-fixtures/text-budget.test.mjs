@@ -1,0 +1,172 @@
+// text-budget.test.mjs — bud-text-budget-script：字节预算 check() + warn/fail CLI 行为契约
+// 跑法：node --test test-fixtures/text-budget.test.mjs
+// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 8 = 现状大面积超预算）。
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.join(here, '..');
+const MODULE = path.join(repoRoot, 'scripts/text-budget.mjs');
+
+const { BUDGETS, check, runCli } = await import(MODULE);
+
+const tmps = [];
+function makeFixture(rels) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'socai-tb-'));
+  tmps.push(dir);
+  for (const [rel, content] of Object.entries(rels)) {
+    const p = path.join(dir, rel);
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, content);
+  }
+  return dir;
+}
+test.after(() => {
+  for (const d of tmps) rmSync(d, { recursive: true, force: true });
+});
+
+function runCliIn(args, cwd) {
+  return spawnSync(process.execPath, [MODULE, ...args], { cwd, encoding: 'utf8' });
+}
+
+/** ASCII 前缀补 'a' 到恰好 n 字节（utf8 下 bytes===length，断言不糊）。 */
+function padTo(prefix, n) {
+  assert.ok(Buffer.byteLength(prefix, 'utf8') <= n, `prefix 超过目标字节 ${n}`);
+  return prefix + 'a'.repeat(n - Buffer.byteLength(prefix, 'utf8'));
+}
+const SKILL_9000 = padTo('---\ndescription: socai orchestration skill\n---\n\n# socai\n\n', 9000);
+
+test('BUDGETS 常量表：10 条预算键齐全，mode 全 warn（供后续翻 fail）', () => {
+  assert.equal(BUDGETS.length, 10);
+  for (const b of BUDGETS) {
+    assert.equal(typeof b.key, 'string');
+    assert.equal(typeof b.budget, 'number');
+    assert.equal(b.mode, 'warn');
+  }
+  assert.deepEqual(
+    BUDGETS.map((b) => b.key),
+    [
+      'path:.claude/skills/socai/SKILL.md',
+      'path:docs/socai-guide.md',
+      'path:.claude/agents/socai-executor.md',
+      'path:.claude/agents/socai-reviewer.md',
+      'path:AGENTS.md',
+      'desc:max',
+      'tier:0',
+      'tier:2',
+      'sum:specs',
+      'path:.claude/skills/socai-run/references/gates/README.md',
+    ],
+  );
+});
+
+test('fixture SKILL.md 9000B → 恰一行 WARN（exit 0）；--fail → FAIL 前缀（exit 1）', () => {
+  assert.equal(Buffer.byteLength(SKILL_9000, 'utf8'), 9000);
+  const dir = makeFixture({ '.claude/skills/socai/SKILL.md': SKILL_9000 });
+
+  const warn = runCliIn([], dir);
+  assert.equal(warn.status, 0, `warn exit 0, stderr=${warn.stderr}`);
+  assert.equal(
+    warn.stdout,
+    'TEXT_BUDGET_WARN:path:.claude/skills/socai/SKILL.md bytes=9000 budget=8192\n',
+  );
+
+  const fail = runCliIn(['--fail'], dir);
+  assert.equal(fail.status, 1);
+  assert.equal(
+    fail.stdout,
+    'TEXT_BUDGET_FAIL:path:.claude/skills/socai/SKILL.md bytes=9000 budget=8192\n',
+  );
+});
+
+test('fixture 全达标 → 无输出 exit 0', () => {
+  const dir = makeFixture({
+    'AGENTS.md': padTo('', 100),
+    'docs/socai-guide.md': padTo('', 100),
+    '.claude/agents/socai-executor.md': '---\ndescription: exec\n---\n\nbody\n',
+    '.claude/agents/socai-reviewer.md': '---\ndescription: rev\n---\n\nbody\n',
+    '.claude/skills/socai/SKILL.md': '---\ndescription: socai\n---\n\nbody\n',
+    '.claude/skills/socai-run/references/gates/README.md': padTo('', 100),
+    'specs/x.spec.md': padTo('', 100),
+  });
+  const r = runCliIn([], dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+});
+
+test('description 500B 的 agent md → desc:max warn（tier:0 仍达标）', () => {
+  const desc = 'x'.repeat(500);
+  const dir = makeFixture({ '.claude/agents/big-desc.md': `---\ndescription: ${desc}\n---\n\nbody\n` });
+  const r = runCliIn([], dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, 'TEXT_BUDGET_WARN:desc:max bytes=500 budget=400\n');
+
+  const result = check(dir, BUDGETS);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.over, [{ key: 'desc:max', bytes: 500, budget: 400 }]);
+});
+
+test('check() 任意 root：休眠 skill（disable）正文+references 计入 tier:2，其 description 不计 tier:0', () => {
+  const skill = '---\ndescription: dormant\ndisable-model-invocation: true\n---\n\nbody\n';
+  const ref = padTo('', 200);
+  const dir = makeFixture({
+    '.claude/skills/old/SKILL.md': skill,
+    '.claude/skills/old/references/a.md': ref,
+  });
+  const expectTier2 = Buffer.byteLength(skill, 'utf8') + Buffer.byteLength(ref, 'utf8');
+
+  const over2 = check(dir, [{ key: 'tier:2', budget: 10, mode: 'warn' }]);
+  assert.deepEqual(over2, { ok: false, over: [{ key: 'tier:2', bytes: expectTier2, budget: 10 }] });
+
+  const zero0 = check(dir, [{ key: 'tier:0', budget: 0, mode: 'warn' }]);
+  assert.deepEqual(zero0, { ok: true, over: [] });
+});
+
+test('--json：stdout 单行 {ok, over:[{key,bytes,budget}]}', () => {
+  const dir = makeFixture({ '.claude/skills/socai/SKILL.md': SKILL_9000 });
+  const r = runCliIn(['--json'], dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout.trimEnd().split('\n').length, 1);
+  assert.deepEqual(JSON.parse(r.stdout), {
+    ok: false,
+    over: [{ key: 'path:.claude/skills/socai/SKILL.md', bytes: 9000, budget: 8192 }],
+  });
+});
+
+test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () => {
+  const empty = makeFixture({});
+  const rEmpty = runCliIn([], empty);
+  assert.equal(rEmpty.status, 2);
+  assert.ok(rEmpty.stderr.includes('用法') || rEmpty.stderr.toLowerCase().includes('usage'));
+  assert.equal(rEmpty.stdout, '');
+
+  const rMissing = runCliIn([path.join(tmpdir(), 'socai-tb-does-not-exist')], tmpdir());
+  assert.equal(rMissing.status, 2);
+  assert.notEqual(rMissing.stderr, '');
+  assert.equal(rMissing.stdout, '');
+});
+
+test('真仓 smoke：check(仓库根) over.length ≥ 8；warn 模式 CLI exit 0', () => {
+  const result = check(repoRoot, BUDGETS);
+  assert.equal(result.ok, false);
+  assert.ok(result.over.length >= 8, `over=${result.over.length}`);
+  for (const o of result.over) {
+    assert.equal(typeof o.key, 'string');
+    assert.equal(typeof o.bytes, 'number');
+    assert.equal(typeof o.budget, 'number');
+    assert.ok(o.bytes > o.budget);
+  }
+  const cli = runCliIn([], repoRoot);
+  assert.equal(cli.status, 0);
+  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 8);
+});
+
+test('runCli(argv) 可直接调用：返回 exit code（真仓 cwd 下 --fail → 1）', () => {
+  const code = runCli(['--fail']);
+  assert.equal(code, 1);
+});
