@@ -1169,6 +1169,84 @@ test('verify B7: entry.artifact → isChoiceApp 观测 risk.paradigm（choice / 
   }
 });
 
+test('verify/review-done --repo: git 在 worktree 跑，.socai/<slug>/ 仍从主仓解析（worktree-isolate 配套）', () => {
+  // 主仓只当账本（.socai/<slug>/ 全在主仓），executor 的 git 落在 per-entry worktree——
+  // verify --repo 把 rev-parse/status/log/diff 与 gate 子进程全指向 worktree；.socai 读写、
+  // synthesizeSpec 落盘、run-log 事件、resolveGate vendored 回退都留主仓。
+  const mainDir = mkTmp('socai-batch-rp-');
+  const wtDir = `${mainDir}-wt`;
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkTmp('socai-batch-home-');
+  cpSync(REAL_GATES, path.join(home, 'gates'), { recursive: true });
+  try {
+    git(mainDir, ['init', '-q']);
+    writeFileSync(path.join(mainDir, '.gitignore'), '.socai/\n');
+    // FAIL_TO_PASS 载体：check.js 断言 a.mjs 存在（base 无 a.mjs；worktree commit a.mjs → 绿，
+    // gate 把 a.mjs revert 掉后 check.js 红——'true' 这类无依赖命令会被 FAIL_TO_PASS 判假先行）
+    writeFileSync(
+      path.join(mainDir, 'check.js'),
+      "const { existsSync } = require('node:fs');\n"
+        + "if (!existsSync('a.mjs')) { console.error('a.mjs missing'); process.exit(1); }\n"
+        + "console.log('a.mjs ok');\n",
+    );
+    git(mainDir, ['add', '-A']);
+    git(mainDir, ['commit', '-q', '-m', 'base']);
+    const base = git(mainDir, ['rev-parse', 'HEAD']).stdout.trim();
+
+    const entry = { ...ENTRY, id: 'repo-flag', whitelist: ['a.mjs'], test_cmd: 'node check.js' };
+    git(mainDir, ['worktree', 'add', '-b', 'socai/rp-repo-flag', wtDir, base]);
+    writeFileSync(path.join(wtDir, 'a.mjs'), 'export const a = 1;\n');
+    git(wtDir, ['add', '-A']);
+    git(wtDir, ['commit', '-q', '-m', 'feat: a.mjs', '-m', 'Test-Cmd: node check.js', '-m', 'E2E: n/a']);
+    const wtSha = git(wtDir, ['rev-parse', 'HEAD']).stdout.trim();
+    assert.notEqual(wtSha, base, 'fixture 前提：worktree 有新 commit');
+    assert.equal(git(mainDir, ['rev-parse', 'HEAD']).stdout.trim(), base, 'fixture 前提：主仓停在 base');
+
+    // 主仓账本：entry 翻 passes + commit=<worktree sha>（executor 收工形态；orig 留底供 tamper 对比）
+    writeFeatureList(mainDir, 'rp1', {
+      entries: [entry],
+      orig: [entry],
+      mutate: (es) => { es[0].passes = true; es[0].commit = wtSha; },
+    });
+    const runId = startRun(logRoot, 'rp1');
+    const r = runBatch(
+      ['verify', '--slug', 'rp1', '--base', base, '--feature', 'repo-flag',
+        '--cwd', mainDir, '--repo', wtDir, '--gate-timeout', '60'],
+      { cwd: mainDir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'next', r.stderr);
+    assert.equal(j.head, wtSha, 'rev-parse 在 worktree 跑（主仓 HEAD 还在 base）');
+    assert.equal(j.tamper, 'ok', 'feature_list/orig 从主仓 .socai 解析（tamper 对比成立）');
+    const wl = j.gates.find((g) => g.name === 'file_whitelist');
+    assert.equal(wl.exit, 0, JSON.stringify(wl));
+    assert.match(wl.tail.join('\n'), /1 个改动文件/, 'whitelist gate 的 git diff 在 worktree 跑（主仓 diff 为空只会说「无改动」）');
+    assert.ok(
+      existsSync(path.join(mainDir, '.socai', 'rp1', '.verify', 'repo-flag.spec.md')),
+      'synthesizeSpec 落主仓 .socai/<slug>/.verify/',
+    );
+    assert.ok(!existsSync(path.join(wtDir, '.socai')), 'worktree 不落 .socai');
+    const gate = readEvents(logRoot, runId).filter((e) => e.type === 'gate').pop();
+    assert.equal(gate.feature, 'repo-flag', 'gate 事件照记（run-log 走主仓）');
+    assert.equal(gate.head, wtSha, 'gate 事件 head = worktree sha');
+
+    // review-done --repo：reviewedHead 同取 worktree HEAD（verify 的 delta 复审据此算增量）
+    const approve = JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [], topics: ['repo'] });
+    const rd = runBatch(
+      ['review-done', '--slug', 'rp1', '--feature', 'repo-flag', '--verdict-json', approve,
+        '--cwd', mainDir, '--repo', wtDir],
+      { cwd: mainDir, env: { SOCAI_LOG_ROOT: logRoot } },
+    );
+    assert.equal(rd.status, 0, rd.stderr);
+    assert.equal(JSON.parse(rd.stdout).next, 'next');
+    const review = readEvents(logRoot, runId).filter((e) => e.type === 'review').pop();
+    assert.equal(review.head, wtSha, 'review-done 的 git rev-parse（reviewedHead）也在 worktree 跑');
+  } finally {
+    cleanup(mainDir, wtDir, logRoot, home);
+  }
+});
+
 // ---------- 协议锚点 ----------
 
 // keep: 编排者必须跑的命令引用（verify / plan-next 动词；裸 PATH 形态——装到目标仓也能用，B1）

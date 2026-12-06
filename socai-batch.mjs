@@ -108,8 +108,10 @@ const USAGE = [
   '                                      [--spec-sync-exempt <token>] [--cwd P]',
   '      node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]',
   '                                 [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]',
+  '                                 [--repo P]（git/gate 子进程在 P=worktree 跑；.socai/<slug>/ 仍从主仓解析）',
   '      node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]',
   '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
+  '                                       [--repo P]（git rev-parse 在 P=worktree 跑；.socai/<slug>/ 仍从主仓解析）',
   '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
   '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
   '  verify 内置 gate（任一红 → next:"fixer"，gate 类封顶 3）：tree_clean / test_gate(FAIL_TO_PASS) /',
@@ -157,6 +159,7 @@ function writeJson(out, obj) {
 
 const FLAG_KEYS = new Set([
   'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
+  'repo', // verify/review-done：git 跑在 worktree，.socai/<slug>/ 仍从 --cwd 主仓解析
   'ready-set', 'max', // plan-next --ready-set [--max N]（并行候选集）
   'whitelist', 'spec-sync-exempt', // plan-revise（whitelist 逗号分隔多文件）
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
@@ -788,6 +791,9 @@ export function runReviewDone(opts, { env, out, err }) {
     }
   }
   const cwd = path.resolve(opts.cwd || process.cwd());
+  // --repo：git rev-parse 在 worktree 跑（reviewedHead 锚进事件，verify delta 复审据此算增量）；
+  // 账本面（feature_list / verdict / carry / progress / run-log）仍走主仓 cwd。
+  const repo = opts.repo ? path.resolve(opts.repo) : cwd;
   const slugDir = path.join(cwd, '.socai', opts.slug);
   const flPath = path.join(slugDir, 'feature_list.json');
 
@@ -839,7 +845,7 @@ export function runReviewDone(opts, { env, out, err }) {
   const reviewer = opts.reviewer || null;
   // 本轮 review 的 head 锚（verify 的 delta 复审据此算「上轮审到哪」——机械闭环，见 runVerify）
   const reviewedHead = (() => {
-    try { return git(['rev-parse', 'HEAD'], cwd, env).stdout.trim() || null; } catch { return null; }
+    try { return git(['rev-parse', 'HEAD'], repo, env).stdout.trim() || null; } catch { return null; }
   })();
   const carryPath = path.join(slugDir, 'carry.md');
   const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
@@ -1022,6 +1028,9 @@ export async function runVerify(opts, { env, out, err }) {
     return 2;
   }
   const cwd = path.resolve(opts.cwd || process.cwd());
+  // --repo（worktree-isolate 配套）：git（rev-parse/status/log/diff）与 gate 子进程在 worktree 跑，
+  // 否则 diff 为空 → gate 假绿；账本面（.socai/<slug>/、synthesizeSpec、run-log、vendored 回退）留主仓。
+  const repo = opts.repo ? path.resolve(opts.repo) : cwd;
   const slugDir = path.join(cwd, '.socai', opts.slug);
   const flPath = path.join(slugDir, 'feature_list.json');
   const origPath = path.join(slugDir, 'feature_list.orig.json');
@@ -1043,7 +1052,7 @@ export async function runVerify(opts, { env, out, err }) {
     }
   }
 
-  const headR = git(['rev-parse', 'HEAD'], cwd);
+  const headR = git(['rev-parse', 'HEAD'], repo);
   if (headR.status !== 0 || !headR.stdout.trim()) {
     err.write(`verify: 非 git 仓或取 HEAD 失败: ${(headR.stderr || '').trim()}\n`);
     return 2;
@@ -1063,7 +1072,7 @@ export async function runVerify(opts, { env, out, err }) {
   };
 
   // --- 前置即 gate：tree_clean / wip_head（修订②：WIP/脏树不是 exit 2 死路） ---
-  const dirty = dirtyLines(cwd);
+  const dirty = dirtyLines(repo);
   if (dirty === null) {
     err.write(`verify: git status 失败（非 git 仓？）\n`);
     return 2;
@@ -1072,7 +1081,7 @@ export async function runVerify(opts, { env, out, err }) {
   if (dirty.length > 0) fail = 'tree_clean';
 
   if (!fail) {
-    commits = commitsSince(cwd, opts.base);
+    commits = commitsSince(repo, opts.base);
     if (commits === null) {
       err.write(`verify: git log ${opts.base}..HEAD 失败（base 无效？）\n`);
       return 2;
@@ -1138,7 +1147,7 @@ export async function runVerify(opts, { env, out, err }) {
     writeFileSync(synthSpecPath, synthesizeSpec(opts.feature, entry, testCmd));
 
     const runScriptGate = (name, scriptName, gateArgs) => {
-      const res = resolveGate(scriptName, cwd, env);
+      const res = resolveGate(scriptName, cwd, env); // vendored 回退仍查主仓（worktree 指向同一 checkout 代）
       if (res.skipped) {
         err.write(`⚠️ gate_skipped:${name} — ${res.skipped}\n`);
         record({ name: `gate_skipped:${name}`, exit: 0, result: 'skipped', tail: [res.skipped] });
@@ -1146,7 +1155,7 @@ export async function runVerify(opts, { env, out, err }) {
       }
       const t0 = Date.now();
       const r = spawnSync('bash', [res.path, ...gateArgs], {
-        cwd, encoding: 'utf8', timeout: gateTimeout * 1000,
+        cwd: repo, encoding: 'utf8', timeout: gateTimeout * 1000, // gate 的 git diff 要看 worktree
         env: { ...env, LT_DIFF_BASE: opts.base },
       });
       const g = {
@@ -1170,7 +1179,7 @@ export async function runVerify(opts, { env, out, err }) {
       const sc = resolveRuntime('check-source-contract.sh', cwd, env);
       if (sc) {
         const t0 = Date.now();
-        const r = spawnSync('bash', [sc, synthSpecPath, cwd], { cwd, encoding: 'utf8', timeout: gateTimeout * 1000 });
+        const r = spawnSync('bash', [sc, synthSpecPath, repo], { cwd: repo, encoding: 'utf8', timeout: gateTimeout * 1000 });
         record({
           name: 'source_contract',
           exit: r.status === null ? 1 : r.status,
@@ -1189,7 +1198,7 @@ export async function runVerify(opts, { env, out, err }) {
 
     // 4. spec-sync（specs/ 存在才跑；exempt 记 exempt）
     if (!fail) {
-      if (!existsSync(path.join(cwd, 'specs'))) {
+      if (!existsSync(path.join(repo, 'specs'))) {
         record({ name: 'spec_sync', exit: 0, result: 'n/a', tail: ['目标仓无 specs/ 目录'] });
       } else {
         runScriptGate('spec_sync', 'check-spec-sync.sh', [synthSpecPath]);
@@ -1211,7 +1220,7 @@ export async function runVerify(opts, { env, out, err }) {
     // 6. contract-change（CONTRACT_DIR 存在才跑——B2 删 contract 泛词的前提）
     if (!fail) {
       const contractDir = env.CONTRACT_DIR || 'packages/shared/contracts';
-      if (existsSync(path.join(cwd, contractDir))) {
+      if (existsSync(path.join(repo, contractDir))) {
         runScriptGate('contract_change', 'check-contract-change.sh', [synthSpecPath]);
       } else {
         record({ name: 'contract_change', exit: 0, result: 'n/a', tail: [`无 ${contractDir}`] });
@@ -1220,7 +1229,7 @@ export async function runVerify(opts, { env, out, err }) {
   }
 
   // --- diff cap（只观测） ---
-  const numstat = git(['diff', '--numstat', `${opts.base}..HEAD`], cwd);
+  const numstat = git(['diff', '--numstat', `${opts.base}..HEAD`], repo);
   const rows = (numstat.stdout || '').split('\n').filter((l) => l.trim());
   const lines = rows.reduce((sum, row) => {
     const [a, d] = row.split('\t');
@@ -1234,7 +1243,7 @@ export async function runVerify(opts, { env, out, err }) {
 
   // --- tree 复查（test-gate 的 cp 恢复无校验） ---
   if (!fail) {
-    const dirty2 = dirtyLines(cwd) || [];
+    const dirty2 = dirtyLines(repo) || [];
     if (dirty2.length > 0) {
       failGate('TREE_NOT_RESTORED', 1, dirty2);
     }
@@ -1247,7 +1256,7 @@ export async function runVerify(opts, { env, out, err }) {
     if (!ihr) {
       err.write('⚠️ is-high-risk.sh 不可用，风险判定降级为低风险\n');
     } else {
-      const r = spawnSync('bash', [ihr, opts.base, 'HEAD', '--explain'], { cwd, encoding: 'utf8', timeout: 60_000 });
+      const r = spawnSync('bash', [ihr, opts.base, 'HEAD', '--explain'], { cwd: repo, encoding: 'utf8', timeout: 60_000 });
       if (r.status === 0) {
         risk.high = true;
         const m = /(^|\n)rule=(\S+)/.exec(r.stdout || '');
@@ -1266,7 +1275,7 @@ export async function runVerify(opts, { env, out, err }) {
   if (!fail && entry) {
     const featureShas = (commits || []).filter((c) => !c.governance).map((c) => c.sha);
     const blob = featureShas
-      .map((sha) => (git(['log', '-1', '--format=%B', sha], cwd).stdout || ''))
+      .map((sha) => (git(['log', '-1', '--format=%B', sha], repo).stdout || ''))
       .join('\n');
     const scope = `${opts.base.slice(0, 8)}..HEAD 非 governance commit ×${featureShas.length}`;
     if (!/^Test-Cmd:/m.test(blob)) {
@@ -1288,7 +1297,7 @@ export async function runVerify(opts, { env, out, err }) {
 
   // --- 范式观测（B7，review #16③）：entry.artifact 产物 html 跑 isChoiceApp——只记信号不 fail ---
   if (!fail && entry && entry.artifact) {
-    const artifactPath = path.isAbsolute(entry.artifact) ? entry.artifact : path.join(cwd, entry.artifact);
+    const artifactPath = path.isAbsolute(entry.artifact) ? entry.artifact : path.join(repo, entry.artifact);
     let html = null;
     try {
       html = readFileSync(artifactPath, 'utf8');
