@@ -44,7 +44,6 @@ git clone <repo> socai && cd socai && ./install.sh
 限制：
 - 装完必须新开会话。
 - 跨模型 review 取决于宿主能否换 reviewer 模型；换不了则只剩机械 gate（progress 记 `THEATER_RISK=1`）。
-- `lexi-*` 三个 skill 是 Lexi registry 工具，跟编排无关，可忽略。
 
 ## 路径
 
@@ -59,7 +58,7 @@ git clone <repo> socai && cd socai && ./install.sh
 |------|------|
 | `.claude/skills/socai/` | `/socai` 编排 skill |
 | `.claude/skills/socai-plan/` | 计划 skill：拆维度 + 自审清单 |
-| `.claude/skills/socai-attack/` | 计划 review skill：两层 5 维 + 对抗收口参考 |
+| `.claude/skills/socai-attack/` | 计划 review skill：两层 5 维 |
 | `.claude/skills/socai-spike/` | `/socai-spike` 证伪前置快速试错（方向未证专用；确定性任务不强制走 spike，直接 `/socai`） |
 | `.claude/agents/socai-executor.md` | 批次执行 subagent |
 | `.claude/agents/socai-reviewer.md` | 对抗 review subagent |

@@ -190,9 +190,6 @@ export const SKILLS_ALLOWLIST = [
   'socai-plan',
   'socai-attack',
   'socai-run',
-  'lexi-find-skills',
-  'lexi-reskill-usage',
-  'lexi-skill-creator',
 ];
 
 /**
