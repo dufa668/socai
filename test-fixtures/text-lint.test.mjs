@@ -8,6 +8,9 @@
 // 边界：只禁 slash 引用形态（以 /socai- 开头的 skill 命令引用，注释和 stderr 都算）。
 //   裸词「socai-run commit 前写」、目录路径「.socai/**」、「socai commit」不带 slash，不算 skill 命令引用，放行。
 // 扫描集 = 六个运行时 gate 脚本；install-pre-commit.sh 是安装引导脚本非运行时 gate，不在扫描集。
+//
+// L4 lint：install.sh 的 v1/v2 残留禁令（ma-call 软链 / .config/ma 迁移 / lt-* 退役 skill 名）。
+// v1/v2 入口已删，installer 再产出它们就是复活死链——装了打不开，用户照文案敲必失败。
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -95,6 +98,47 @@ test('L1 真文件扫描：gate 脚本 stderr/注释无退役 slash-command 引�
   });
   const detail = violations.map((v) => `${v.file}:${v.line} ${v.tokens.join(',')}`).join('\n  ');
   assert.deepEqual(violations, [], `退役流程 slash 引用（改 v3 动词：socai-batch plan-revise / reviewer）：\n  ${detail}`);
+});
+
+/** L4 禁词：v1/v2 残留入口/路径/退役 skill 名（install.sh 不许再产出） */
+export const L4_FORBIDDEN = ['ma-call', '.config/ma', 'lt-plan', 'lt-execute', 'lt-review'];
+
+/**
+ * L4 lint：逐行扫 v1/v2 残留 token，返回命中 [{ file, line, tokens }]。
+ */
+export function lintLegacyResidue(text, { file = '<inline>' } = {}) {
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    const tokens = L4_FORBIDDEN.filter((t) => line.includes(t));
+    if (tokens.length) hits.push({ file, line: i + 1, tokens });
+  });
+  return hits;
+}
+
+test('L4 lint 函数：内联 fixture 抓 ma-call 软链 / lt-* 退役名 / .config/ma 迁移', () => {
+  assert.equal(
+    lintLegacyResidue('place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"').length, 1, '应抓到 ma-call',
+  );
+  assert.deepEqual(
+    lintLegacyResidue('RETIRED_SKILLS="lt-plan lt-execute lt-review"')[0].tokens,
+    ['lt-plan', 'lt-execute', 'lt-review'],
+    '一行三个退役名全抓',
+  );
+  assert.equal(lintLegacyResidue('cp "$HOME/.config/ma/config.json" "$CFG_DIR/"').length, 1, '应抓到 .config/ma');
+});
+
+test('L4 lint 函数：边界——MA_DEEPSEEK_KEY / MA_LIFE_DIR 等大写 env 放行', () => {
+  assert.deepEqual(
+    lintLegacyResidue('echo "  ⚠ deepseek key 未在 env" # MA_DEEPSEEK_KEY 仍兼容'),
+    [],
+    '大写 MA_ env 是向后兼容别名，不是 v1 入口',
+  );
+});
+
+test('L4 真文件扫描：install.sh 无 v1/v2 残留', () => {
+  const violations = lintLegacyResidue(readFileSync(path.join(root, 'install.sh'), 'utf8'), { file: 'install.sh' });
+  const detail = violations.map((v) => `install.sh:${v.line} ${v.tokens.join(',')}`).join('\n  ');
+  assert.deepEqual(violations, [], `install.sh v1/v2 残留（ma-call/.config/ma/lt-*）：\n  ${detail}`);
 });
 
 test('lint 函数：内联 fixture 抓「见 B05」', () => {

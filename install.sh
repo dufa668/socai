@@ -8,7 +8,6 @@ REPO=$(cd -- "$(dirname -- "$0")" && pwd)
 SOCAI_HOME="${SOCAI_HOME:-$HOME/.local/share/socai}"
 BIN_DIR="${SOCAI_BIN_DIR:-$HOME/.local/bin}"
 CFG_DIR="$HOME/.config/socai"
-LEGACY_CFG_DIR="$HOME/.config/ma"
 HOSTS="all"
 
 SKILLS="socai socai-plan socai-run socai-attack socai-spike"
@@ -96,16 +95,8 @@ install_runtime() {
   place_file "$REPO/socai-call.mjs" "$BIN_DIR/socai-call"
   chmod +x "$REPO/socai-call.mjs" 2>/dev/null || true
   rm -f "$BIN_DIR/socai" "$BIN_DIR/ma"
-  place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"
   place_file "$REPO/socai-batch.mjs" "$BIN_DIR/socai-batch"
   chmod +x "$REPO/socai-batch.mjs" 2>/dev/null || true
-
-  if [ -f "$LEGACY_CFG_DIR/config.json" ] && [ ! -f "$CFG_DIR/config.json" ]; then
-    mkdir -p "$CFG_DIR"
-    cp "$LEGACY_CFG_DIR/config.json" "$CFG_DIR/config.json"
-    chmod 600 "$CFG_DIR/config.json" 2>/dev/null || true
-    printf "  migrated %s -> %s\n" "$LEGACY_CFG_DIR/config.json" "$CFG_DIR/config.json"
-  fi
 
   if command -v npm >/dev/null 2>&1 && [ -f "$REPO/.claude/skills/socai/_runtime/package.json" ]; then
     (cd "$REPO/.claude/skills/socai/_runtime" && npm install --omit=dev --no-fund --no-audit >/dev/null 2>&1) \
@@ -114,17 +105,9 @@ install_runtime() {
   fi
 }
 
-# 已改名的 skill：旧名 symlink 会悬空，每次安装顺手清掉（只清指向本仓的）
-RETIRED_SKILLS="lt-plan lt-execute lt-review"
-
 install_skills_into() {
   dest_root=$1
   mkdir -p "$dest_root"
-  for old in $RETIRED_SKILLS; do
-    if [ -L "$dest_root/$old" ] && readlink "$dest_root/$old" | grep -q "$REPO/"; then
-      rm -f "$dest_root/$old"
-    fi
-  done
   for s in $SKILLS; do
     place "$REPO/.claude/skills/$s" "$dest_root/$s"
   done
