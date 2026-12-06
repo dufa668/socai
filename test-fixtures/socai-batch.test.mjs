@@ -3438,8 +3438,8 @@ const RUN_JSON = {
   executor: { backend: 'fake', model: 'm1' },
   reviewer: { backend: 'rv', model: 'm2' },
   parallel: 1,
-  wave_cmd: 'node --test socai.test.mjs test-fixtures/*.test.mjs',
-  review_waves: [2],
+  // wave_cmd / review_waves（run-wave-gate-checkpoint）不进缺省——缺省 fixture 走「无波末 checkpoint」
+  // 旧路径；要测 checkpoint 的用例显式 { ...RUN_JSON, wave_cmd, review_waves } 给。
 };
 
 /** script-run fixture：干净 git 仓（repo 级 identity 供 runRun 内部 git commit 用）+ --from 源目录（五件套）+ tmp LOG_ROOT。 */
@@ -3657,7 +3657,9 @@ test('run: --dry-run 输出 ready-set 计划（--parallel 取前 N）且零 hook
 });
 
 test('run: 非 dry-run 初始化完成 → stdout 首行 init JSON（branch/run_id/next/remaining + wave_cmd/review_waves 读入）', (t) => {
-  const fx = mkRunFixture(t);
+  const fx = mkRunFixture(t, {
+    runJson: { ...RUN_JSON, wave_cmd: 'node --test socai.test.mjs test-fixtures/*.test.mjs', review_waves: [2] },
+  });
   const r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo, '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
   assert.equal(r.status, 1, `stderr: ${r.stderr}`); // init JSON 之后进波循环：fake INFRA×2 → STOP exit 1
   const lines = r.stdout.split('\n').filter(Boolean);
@@ -4429,3 +4431,119 @@ test('run loop review B2 逃逸: 低 risk 大 diff 进审 → blocker fixer 缩 
   assert.deepEqual(events.filter((e) => e.type === 'fixer').map((e) => e.attempts), [1]);
   assert.equal(events.filter((e) => e.type === 'merge').length, 1, '复审 APPROVE → 才许 merge');
 });
+
+// ---------- run wave gate + review checkpoint（run-wave-gate-checkpoint）：波末 wave_cmd 全量门 + review_waves 阶段检查点 ----------
+// 逐 entry 的 verify 看不到跨 entry 的洞（真仓实测：attack description 超预算不在任何 entry 白名单）——
+// 波末（cherry-pick 全部完成后、下一波前）跑 run.json.wave_cmd 全量门 + review_waves 阶段 review。
+// wave_cmd 非 0 → STOP WAVE_GATE_FAILED:<n>（stderr 附尾部 ≤20 行，cherry-pick 不回滚）；检查点 blocker →
+// STOP REVIEW_CHECKPOINT:<n>；reviewFeature ok:false/infra → warn + infra 事件继续（检查点不是门）。
+
+test('run loop wave gate: wave_cmd exit 1 → 波末 STOP WAVE_GATE_FAILED:1，stderr 只附尾部 ≤20 行；cherry-pick 不回滚、wt 已清', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, {
+    list,
+    runJson: { ...RUN_JSON, wave_cmd: 'for i in $(seq 0 29); do echo gate-line-$i; done; exit 1' },
+  });
+  const hooks = mkLoopHooks(fx, list);
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /WAVE_GATE_FAILED:1/);
+  assert.match(err, /gate-line-29/, 'stderr 附命令输出尾部');
+  assert.equal(err.includes('gate-line-0'), false, '只附尾部 20 行（30 行输出的第 0 行被截掉）');
+  assert.deepEqual(JSON.parse(out.split('\n').filter(Boolean).pop()), { next: 'STOP', reason: 'WAVE_GATE_FAILED:1', feature: 'wave-1' });
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: loop-a', 'base'], 'cherry-pick 不回滚（人看）');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt')) ? readdirSync(path.join(fx.repo, '.socai', 's', 'wt')).length : 0, 0,
+    'merge teardown 已清 wt（STOP 是波末，worktree 不留）');
+});
+
+test('run loop wave gate: wave_cmd 绿 → 不 STOP 下一波照常；每波末恰跑一次（2 波 = 2 次）', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST, runJson: { ...RUN_JSON, wave_cmd: 'echo ran >> .wavegate' } });
+  const hooks = mkLoopHooks(fx, LOOP_LIST);
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const fin = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(fin.status, 'done');
+  assert.equal(fin.waves, 2);
+  assert.equal(err.includes('WAVE_GATE_FAILED'), false, '绿门不 STOP');
+  assert.equal(readFileSync(path.join(fx.repo, '.wavegate'), 'utf8').trim().split('\n').length, 2,
+    'wave_cmd 每波末恰跑一次（2 波 2 次，含最后一波）');
+});
+
+test('run loop review checkpoint: review_waves [1] + reviewer blocker → 波末全量 diff 审 → .review/wave-1.json → STOP REVIEW_CHECKPOINT:1，stderr 列 id/severity/file:line/title', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
+  const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_BLOCKER] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /REVIEW_CHECKPOINT:1/);
+  assert.match(err, /b1 \[crash\] a\.mjs:1/, 'stderr 列 blocker id / severity / file:line');
+  assert.deepEqual(JSON.parse(out.split('\n').filter(Boolean).pop()), { next: 'STOP', reason: 'REVIEW_CHECKPOINT:1', feature: 'wave-1' });
+  const verdict = JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'wave-1.json'), 'utf8'));
+  assert.equal(verdict.verdict, 'CONCERNS', 'verdict 落主仓 ledger .review/wave-<n>.json');
+  assert.equal(verdict.blocker[0].id, 'b1');
+  const revCall = hooks.calls.filter((c) => c.reviewer)[0];
+  const baseSha = git(fx.repo, ['rev-parse', 'HEAD~1']).stdout.trim(); // 波 1 batch_base = base commit
+  const headSha = git(fx.repo, ['rev-parse', 'HEAD']).stdout.trim(); // 波末（cherry-pick 后）HEAD
+  assert.equal(revCall.prompt.includes(`${baseSha}..${headSha}`), true, 'review 范围 = 本波 batch_base..HEAD（diff 接线）');
+  assert.equal(revCall.prompt.includes('loop-a'), true, 'diff 内容在本波范围里');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: loop-a', 'base'], 'cherry-pick 不回滚（人看）');
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  assert.equal(events.some((e) => e.type === 'review'), false, 'blocker 停给人——不记 review 事件（无 blocker 才记）');
+  assert.equal(events.some((e) => e.type === 'spawn' && e.role === 'reviewer'), true, 'reviewer spawn 事件在');
+});
+
+test('run loop review checkpoint: reviewer APPROVE → 记 review 事件（feature=wave-1）→ 继续 finish done', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
+  const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  assert.equal(JSON.parse(out.split('\n').filter(Boolean).pop()).status, 'done');
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  assert.deepEqual(
+    events.map((e) => (e.type === 'spawn' ? `spawn:${e.role}` : e.type)).filter((t2, i, a) => t2 !== a[i - 1]),
+    ['run_start', 'plan_snapshot', 'spawn:executor', 'gate', 'merge', 'spawn:reviewer', 'review', 'run_finish'],
+    '事件序：merge 之后才波末 review（检查点在 cherry-pick 全部完成后）',
+  );
+  const rev = events.find((e) => e.type === 'review');
+  assert.equal(rev.feature, 'wave-1', 'review 事件 feature=wave-<n>');
+  assert.equal(rev.verdict, 'APPROVE');
+  assert.equal(rev.next, 'next');
+  assert.equal(typeof rev.head, 'string', 'review 事件带 head（与 entry 级 review 事件同形状）');
+  assert.equal(
+    JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'wave-1.json'), 'utf8')).verdict,
+    'APPROVE',
+  );
+});
+
+test('run loop review checkpoint: reviewer 挂 → stderr warn + infra 事件，检查点不是门 → 继续 finish', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
+  const hooks = mkLoopHooks(fx, list, { reviewer: ['throw'] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  assert.match(err, /阶段 review 不可用/, 'stderr warn');
+  assert.equal(err.includes('REVIEW_CHECKPOINT'), false, '检查点不是门——infra 不停');
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  const infs = events.filter((e) => e.type === 'infra' && e.feature === 'wave-1');
+  assert.equal(infs.length >= 1, true, 'infra 事件（feature=wave-1）');
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, '继续 → merge 照常');
+  assert.equal(out.split('\n').filter(Boolean).pop().startsWith('distill required:'), true,
+    '跑到收口（检查点 infra 不 STOP）；finish 侧 infra→distill required 是既有语义，run 不改不改');
+  assert.equal(out.includes('STOP'), false, '无 STOP');
+});
+
+test('run loop checkpoint × --max-waves 1: 两道都过才出状态卡（attended 波末同门）', async (t) => {
+  const fx = mkRunFixture(t, {
+    list: LOOP_LIST,
+    runJson: { ...RUN_JSON, wave_cmd: 'echo ran >> .wavegate', review_waves: [1] },
+  });
+  const hooks = mkLoopHooks(fx, LOOP_LIST, { reviewer: [VERDICT_APPROVE] });
+  const { code, out, err } = await runLoop(fx, hooks, { 'max-waves': '1', json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const card = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.deepEqual(card, { next: ['loop-b'], passes: '1/2', waves: 1, infra_fails: 0 }, '状态卡在两道 checkpoint 之后');
+  assert.equal(hooks.calls.filter((c) => c.reviewer).length, 1, '波 1 末阶段 review 恰 1 次');
+  assert.equal(readFileSync(path.join(fx.repo, '.wavegate'), 'utf8').trim().split('\n').length, 1, 'wave gate 在 max-waves 收口前已跑');
+});
+

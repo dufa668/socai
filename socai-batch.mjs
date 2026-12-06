@@ -2550,6 +2550,10 @@ function pruneOrphanWorktrees(repo, slug, env) {
  *     f7 cherry-pick（patch 已在 HEAD → skip pick 走验收；冲突 → rewindEntry 翻回 passes:false +
  *     MERGE_CONFLICT STOP，worktree 留证）+ merge 事件 + teardown → f8 entry.artifact → check-artifact
  *     （红 → rewindEntry + artifact_failed STOP）。B2：STOP 翻回保重试，finish NOT_MERGED 兜底假 done。
+ *     波末 checkpoint 两道（cherry-pick 全部完成后、下一波 / 状态卡前）：wave_cmd 全量门（bash -c 于主仓，
+ *     非 0 → STOP WAVE_GATE_FAILED:<n> + stderr 尾部 ≤20 行，cherry-pick 不回滚）→ review_waves 含 n →
+ *     reviewFeature（占位 entry wave-<n>，verdict 落 .review/wave-<n>.json；blocker → STOP
+ *     REVIEW_CHECKPOINT:<n>，无 blocker → review 事件继续，ok:false/infra → warn+infra 事件继续——不是门）。
  *   L 停点：波末 --max-waves 到 → stdout 状态卡 exit 0；readySet 空 → runFinish done（distill 要求则
  *     打印 distill required 后 exit 0；finish 拒绝透传 exit 1）；其余 STOP 一律 stdout 单行
  *     {next:"STOP",reason,feature} + exit 1，worktree 不清。
@@ -2947,6 +2951,46 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     }
     if (!stopInfo && infraFails >= 2) stopInfo = { reason: `infra_fails:${infraFails}`, feature: lastInfra };
     if (stopInfo) return stopExit(stopInfo.reason, stopInfo.feature);
+    // ---------- 波末 checkpoint 两道（run-wave-gate-checkpoint）：cherry-pick 全部完成后、下一波（及
+    // --max-waves 状态卡）前。逐 entry 的 verify 看不到跨 entry 的洞（真仓实证：attack description 超预算
+    // 不在任何 entry 白名单里）——全量门与阶段 review 都过了才许进下一波 / 出状态卡（attended 同门）。
+    // 道 1 wave_cmd 全量门：bash -c 于主仓 cwd，非 0 → STOP WAVE_GATE_FAILED:<n>，stderr 附输出尾部
+    // ≤TAIL_MAX 行；worktree 已被 f7 teardown、cherry-pick 不回滚（人看），处置后重跑 run 续。
+    if (cfg.waveCmd) {
+      const g = spawnSync('bash', ['-c', cfg.waveCmd], { cwd, encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 });
+      if (g.status !== 0) {
+        err.write(`wave_cmd exit ${g.status}（主仓 cwd）输出尾部:\n`);
+        const lines = `${g.stdout || ''}${g.stderr || ''}`.split('\n').filter((l) => l.trim() !== '');
+        for (const l of lines.slice(-TAIL_MAX)) err.write(`  ${l}\n`);
+        return stopExit(`WAVE_GATE_FAILED:${waves}`, `wave-${waves}`);
+      }
+    }
+    // 道 2 review_waves 阶段检查点：reviewFeature（占位 entry id=wave-<n>，risk:high，verdict 落主仓
+    // ledger 的 .socai/<slug>/.review/wave-<n>.json），diff 区间 = 本波 batch_base..HEAD。blocker 非空 →
+    // STOP REVIEW_CHECKPOINT:<n>（stderr 列 id / severity / file:line / title），无 blocker → 记 review
+    // 事件继续；ok:false / infra → stderr warn + infra 事件继续——检查点不是门（reviewer 挂不阻塞流程），
+    // 与 entry 级 I12 口径一致。封顶/fixer 不在这里：blocker 停给人处置（修 / plan-revise / 接受）。
+    if (Array.isArray(cfg.reviewWaves) && cfg.reviewWaves.includes(waves)) {
+      const cpEntry = { id: `wave-${waves}`, title: `wave ${waves} 阶段审查`, risk: 'high' };
+      const cpHead = git(['rev-parse', 'HEAD'], cwd, env).stdout.trim();
+      const rv = await reviewFeature({ slug: opts.slug, entry: cpEntry, base: batchBase, head: cpHead, repo: cwd, env, hooks, err });
+      if (rv && rv.ok) {
+        const blockers = Array.isArray(rv.verdict && rv.verdict.blocker) ? rv.verdict.blocker : [];
+        if (blockers.length > 0) {
+          err.write(`REVIEW_CHECKPOINT:${waves} — ${blockers.length} 个 blocker:\n`);
+          for (const b of blockers) err.write(`  ${b && b.id} [${b && b.severity}] ${b && b.file}:${b && b.line} ${b && b.title}\n`);
+          return stopExit(`REVIEW_CHECKPOINT:${waves}`, cpEntry.id);
+        }
+        logEvent('review', {
+          schema: 2, origin: 'batch', feature: cpEntry.id, verdict: rv.verdict.verdict,
+          blocker: [], concern: [], nit: [], topics: [], delta: 0, next: 'next', head: cpHead,
+        }, { slug: opts.slug, cwd, env, err });
+      } else {
+        err.write(`⚠️ run: wave-${waves} 阶段 review 不可用（${(rv && rv.reason) || 'reviewer 失败'}）——检查点不是门，继续\n`);
+        logEvent('infra', { schema: 2, origin: 'batch', feature: cpEntry.id, where: 'review', error: (rv && rv.reason) || 'review_unavailable' },
+          { slug: opts.slug, cwd, env, err });
+      }
+    }
     if (cfg.maxWaves > 0 && waves >= cfg.maxWaves) {
       const after = readList();
       const nxt = selectReadySet(after, { max: cfg.parallel }).map((e) => e.id);
