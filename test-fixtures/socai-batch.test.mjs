@@ -245,7 +245,7 @@ test('plan-next: 全部完成 → {next:"none", remaining:0}', () => {
   }
 });
 
-test('plan-next: 无 JSON 而 progress.md 有批次表 → Markdown 退路 + stderr warn', () => {
+test('plan-next: 无 feature_list.json（只有 progress.md 批次表）→ 退路已删，exit 2 + stderr 指路', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's4'), { recursive: true });
   writeFileSync(path.join(dir, '.socai', 's4', 'progress.md'), [
@@ -259,12 +259,9 @@ test('plan-next: 无 JSON 而 progress.md 有批次表 → Markdown 退路 + std
   ].join('\n'));
   try {
     const r = runBatch(['plan-next', '--slug', 's4', '--cwd', dir]);
-    assert.equal(r.status, 0, r.stderr);
-    const j = JSON.parse(r.stdout);
-    assert.equal(j.source, 'markdown');
-    assert.equal(j.next, 'B2');
-    assert.equal(j.remaining, 1);
-    assert.match(r.stderr, /退回|markdown/, '债 #1 退路须 stderr warn');
+    assert.equal(r.status, 2, 'Markdown 批次表退路已删：无 feature_list.json 一律 exit 2');
+    assert.match(r.stderr, /feature_list\.json/, 'stderr 须指向 initializer 五件套');
+    assert.equal(r.stdout.trim(), '', 'stdout 无 JSON 决策');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1340,6 +1337,32 @@ test('finish: NO_GATE_EVENT（passes:true 无 gate 事件）/ HEAD_MISMATCH（he
     assert.match(rc.stderr, /GATE_RED:f1/);
   } finally {
     cleanup(a.dir, a.logRoot, b.dir, b.logRoot, c.dir, c.logRoot);
+  }
+});
+
+test('finish: NO_FEATURE_LIST — 无 feature_list.json 只有 progress.md 批次表 → done exit 1；blocked/aborted 仍清指针', () => {
+  const dir = mkTmp('socai-batch-fin-');
+  const logRoot = mkTmp('socai-batch-log-');
+  mkdirSync(path.join(dir, '.socai', 'fnx'), { recursive: true });
+  writeFileSync(path.join(dir, '.socai', 'fnx', 'progress.md'), [
+    '# progress', '',
+    '| 批次 | 主题 | 状态 |',
+    '|------|------|------|',
+    '| B1 | alpha | ✅ |',
+    '',
+  ].join('\n'));
+  const runId = startRun(logRoot, 'fnx');
+  try {
+    const r = runBatch(['finish', '--slug', 'fnx', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 1, 'Markdown 退路已删：无 feature_list.json 的 done 必拒');
+    assert.match(r.stderr, /NO_FEATURE_LIST/);
+    assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'run_finish'), false, '拒收口不记 run_finish');
+
+    const r2 = runBatch(['finish', '--slug', 'fnx', '--status', 'aborted', '--reason', 'initializer 未产五件套'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r2.status, 0, r2.stderr, '中断路径仍须能 finish 清 current/ 指针（spec I4）');
+    assert.equal(readEvents(logRoot, runId).at(-1).status, 'aborted');
+  } finally {
+    cleanup(dir, logRoot);
   }
 });
 

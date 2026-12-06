@@ -9,7 +9,7 @@
  * 用法：
  *   node socai-batch.mjs plan-next --slug S [--cwd P]
  *     读 `.socai/S/feature_list.json`（B1 validator，initial:false）选第一条 passes:false 且
- *     depends_on 全 passes:true 的 entry；无 JSON 而 progress.md 有批次表 → Markdown 退路（债 #1，只读）。
+ *     depends_on 全 passes:true 的 entry；无 feature_list.json → exit 2（先由 initializer 产五件套）。
  *     B7 起有唯一写行为：json 命中时写 `.socai/S/feature-<id>.prompt.md`（首行 `risk:` / 次行 `tags:`，
  *     外部模式 extractRiskField 只认 ^risk: 行），含 entry 全文 + repo-notes/init.sh 路径 + 验收命令 +
  *     paradigm_review（bug-memory 范式命中时）——spawn 直接引用，编排者不再拼 prompt。
@@ -17,7 +17,7 @@
  *     给 reviewer 消费；executor prompt 不再带占位。
  *     **仍不 spawn 任何 agent**。stdout 单行 JSON：
  *       {next:"<id>", source:"json", feature:{…}, remaining:N, spawn_prompt_path, paradigm_review?}
- *       / {next:"none", remaining:N} / {next:"<id>", source:"markdown", …}（退路不写 prompt）
+ *       / {next:"none", remaining:N}
  *
  *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
  *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
@@ -206,20 +206,6 @@ export function selectNextEntry(entries) {
   return null;
 }
 
-/** progress.md 批次表（债 #1 Markdown 退路）：`| B1 | 主题 | … |` 行，✅/✓/done 判 done。 */
-export function parseBatchTable(text) {
-  const rows = [];
-  for (const rawLine of String(text || '').split('\n')) {
-    const line = rawLine.trim();
-    if (!line.startsWith('|') || !line.endsWith('|')) continue;
-    const cells = line.slice(1, -1).split('|').map((c) => c.trim());
-    if (!/^(B?\d+)$/i.test(cells[0] || '')) continue; // 表头 / 分隔行 / 非批次行
-    const done = cells.slice(1).some((c) => /✅|✓|☑|\bdone\b/i.test(c));
-    rows.push({ id: cells[0], title: cells[1] || '', done });
-  }
-  return rows;
-}
-
 /**
  * bug-memory.md 范式强检（机械信号，B7）：`## 范式保底检索` 段存在且含实质命中行
  * （非标题、非「（…无命中）」「（…跳过）」占位）→ true。文件缺失 / 无该段 → false。
@@ -312,7 +298,7 @@ function runPlanNext(opts, { env, out, err }) {
       writeJson(out, { next: 'none', source: 'json', remaining });
       return 0;
     }
-    // B7 唯一写行为：spawn prompt 落盘（markdown 退路不写——没有 entry 全文可给）
+    // B7 唯一写行为：spawn prompt 落盘
     const paradigmReview = paradigmHit(path.join(dir, 'bug-memory.md'));
     const promptPath = path.join(dir, `feature-${next.id}.prompt.md`);
     try {
@@ -333,30 +319,8 @@ function runPlanNext(opts, { env, out, err }) {
     return 0;
   }
 
-  // 债 #1：B6 前旧 run / socai-plan 产物的 Markdown 批次表退路
-  const progressPath = path.join(dir, 'progress.md');
-  if (!existsSync(progressPath)) {
-    err.write(`plan-next: 无 ${flPath} 且无 ${progressPath}（先跑 initializer / socai-plan）\n`);
-    return 2;
-  }
-  const rows = parseBatchTable(readFileSync(progressPath, 'utf8'));
-  if (rows.length === 0) {
-    err.write(`plan-next: 无 feature_list.json 且 progress.md 无批次表\n`);
-    return 2;
-  }
-  const pending = rows.filter((r) => !r.done);
-  if (pending.length === 0) {
-    writeJson(out, { next: 'none', source: 'markdown', remaining: 0 });
-    return 0;
-  }
-  err.write(`⚠️ plan-next: feature_list.json 缺失，退回 progress.md 批次表（债 #1 TODO(socai-debt)，B6 后应消失）\n`);
-  writeJson(out, {
-    next: pending[0].id,
-    source: 'markdown',
-    feature: { id: pending[0].id, title: pending[0].title },
-    remaining: pending.length,
-  });
-  return 0;
+  err.write(`plan-next: 无 ${flPath}（先由 initializer 产五件套；计划可直接按 B1 schema 写 JSON）\n`);
+  return 2;
 }
 
 // ---------- verify：路径解析 ----------
@@ -419,7 +383,7 @@ export function tamperDiff(current, orig) {
 export function synthesizeSpec(feature, entry, testCmd) {
   const e = entry || {};
   const head = [
-    `# ${feature} — ${e.title || '（无 entry：Markdown/降级模式）'}`,
+    `# ${feature} — ${e.title || '（无 entry）'}`,
     '',
     `risk: ${e.risk || 'low'}`,
     `tags: ${(Array.isArray(e.tags) ? e.tags : []).join(', ')}`,
@@ -1289,18 +1253,6 @@ export async function runVerify(opts, { env, out, err }) {
 
 // ---------- finish：I4 前置 / distill 三段式 / lesson 断言（B4b） ----------
 
-/** 红 gate 且其后同批无 pass 的 gate 事件（run-log finish 守卫的同口径，markdown 退路用）。 */
-function unresolvedRedGates(events) {
-  const gates = events.filter((e) => e.type === 'gate' && Number.isFinite(e.exit));
-  const reds = [];
-  gates.forEach((g, i) => {
-    if (g.exit === 0) return;
-    const cleared = gates.slice(i + 1).some((x) => x.exit === 0 && x.batch === g.batch);
-    if (!cleared) reds.push(g);
-  });
-  return reds;
-}
-
 /** distill 机械触发（04b）：jsonl 含 gate 红 / fixer / review CONCERNS / infra 任一 → required。 */
 export function distillRequired(events) {
   return events.some((e) =>
@@ -1311,13 +1263,12 @@ export function distillRequired(events) {
 }
 
 /** I4 done 四前置（04b）。返回违规清单（空 = 可收口）。 */
-export function donePreconditions({ features, markdownRows, events, carry, acceptUnreviewed }) {
+export function donePreconditions({ features, events, carry, acceptUnreviewed }) {
   const v = [];
-  // ① 全 passes（Markdown 退路：progress 全批 done）
+  // ① 全 passes + ② 每 feature gate 终绿且 head==entry.commit（只按 feature_list.json 判）
   if (features) {
     const notPassed = features.filter((e) => e.passes !== true).map((e) => e.id);
     if (notPassed.length > 0) v.push(`PASSES_FALSE: ${notPassed.join(', ')}`);
-    // ② 每 feature ≥1 gate 事件且最后一条 pass 且 head==entry.commit
     for (const e of features) {
       const gates = events.filter((ev) => ev.type === 'gate' && ev.feature === e.id);
       if (gates.length === 0) {
@@ -1330,16 +1281,8 @@ export function donePreconditions({ features, markdownRows, events, carry, accep
         v.push(`HEAD_MISMATCH:${e.id}（最后 gate head=${String(last.head || '').slice(0, 8) || '∅'} ≠ entry.commit=${String(e.commit || '').slice(0, 8) || '∅'}）`);
       }
     }
-  } else if (markdownRows) {
-    const pending = markdownRows.filter((r) => !r.done).map((r) => r.id);
-    if (pending.length > 0) v.push(`PASSES_FALSE (markdown): ${pending.join(', ')}`);
-    if (!events.some((e) => e.type === 'gate')) v.push('NO_GATE_EVENT (markdown): jsonl 无 gate 事件');
-    else {
-      const reds = unresolvedRedGates(events);
-      if (reds.length > 0) v.push(`GATE_RED (markdown): ${reds.length} 条红 gate 其后同批无 pass`);
-    }
   } else {
-    v.push('NO_FEATURE_SOURCE: 无 feature_list.json 且 progress.md 无批次表');
+    v.push('NO_FEATURE_LIST: 无 feature_list.json（先由 initializer 产五件套；Markdown 批次表退路已删）');
   }
   // ③ carry：`- [ ]` 未清拒（`[~]` defer 合法）；`⚠️ review_unavailable` 需显式 --accept-unreviewed
   if (carry.open.length > 0) {
@@ -1563,10 +1506,10 @@ export function runFinish(opts, { env, out, err }) {
   }
   const events = readEvents(env, opts.slug) || [];
 
-  // feature 源：feature_list.json > progress.md 批次表（Markdown 退路）
+  // feature 源：feature_list.json（initializer 五件套）。无 JSON 不退 progress.md（Markdown 批次表退路已删）：
+  // done 前置必拒（NO_FEATURE_LIST）；blocked/aborted 照常收口（中断路径必须 finish 清 current/ 指针）
   const flPath = path.join(slugDir, 'feature_list.json');
   let features = null;
-  let markdownRows = null;
   if (existsSync(flPath)) {
     let data;
     try {
@@ -1582,9 +1525,6 @@ export function runFinish(opts, { env, out, err }) {
       return 2;
     }
     features = data;
-  } else {
-    const progressPath = path.join(slugDir, 'progress.md');
-    if (existsSync(progressPath)) markdownRows = parseBatchTable(readFileSync(progressPath, 'utf8'));
   }
 
   const carry = carryStats(path.join(slugDir, 'carry.md'));
@@ -1599,15 +1539,13 @@ export function runFinish(opts, { env, out, err }) {
     if (drift.count > drift.items.length) err.write(`  …共 ${drift.count} 条\n`);
   }
   const attemptsTotal = events.filter((e) => e.type === 'fixer').length;
-  const featuresTotal = features ? features.length : (markdownRows ? markdownRows.length : 0);
-  const featuresPassed = features
-    ? features.filter((e) => e.passes === true).length
-    : (markdownRows ? markdownRows.filter((r) => r.done).length : 0);
+  const featuresTotal = features ? features.length : 0;
+  const featuresPassed = features ? features.filter((e) => e.passes === true).length : 0;
 
   // I4 四前置（只有 done 检查；blocked/aborted 无前置）
   if (status === 'done') {
     const violations = donePreconditions({
-      features, markdownRows, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
+      features, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
     });
     if (violations.length > 0) {
       err.write(`finish: refuse --status done（I4 前置未满足，done 即真 done）:\n`);
@@ -1859,7 +1797,7 @@ export function runResume(opts, { env, out, err }) {
       lines.push(`features: feature_list.json 解析失败（${e.message}）`);
     }
   } else {
-    lines.push('features: 无 feature_list.json（markdown 退路 run——查 progress.md 批次表）');
+    lines.push('features: 无 feature_list.json');
   }
   const carry = carryStats(path.join(dir, 'carry.md'));
   if (carry.exists && (carry.open.length || carry.deferred || carry.unreviewed.length)) {
@@ -2043,7 +1981,7 @@ export function gateState(e) {
 
 /**
  * final_gate_green（I4 口径泛化到 schema:1）：组 = feature（归一后 schema:1 为 batch:N），组内红 gate
- * 其后同组无 pass → false（unresolvedRedGates 同款）；无 gate 事件 → null（n/a）。
+ * 其后同组无 pass → false（I4 同款口径）；无 gate 事件 → null（n/a）。
  */
 export function finalGateGreen(events) {
   const gates = events.filter((e) => e.type === 'gate');

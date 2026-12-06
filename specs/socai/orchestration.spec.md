@@ -162,6 +162,7 @@ And check-test-gate.sh 的参数是测试命令字符串，不是 spec.md 路径
 Given feature_list.json 已过 validator 门、executor 已 commit 本批
 When 编排者跑 `socai-batch.mjs plan-next` 选下一批，或跑 `verify --base <batch_base>` 验批
 Then 编排者只读 stdout 单行 JSON 的 `next` 决策，不自己翻 JSON / 读 progress 记账；validator 非 0 不得进 executor
+And 无 .socai/<slug>/feature_list.json → plan-next exit 2（stderr 指向 initializer 五件套）；Markdown 批次表退路已删，不再 source:markdown
 And 选批 / 前置 gate / tamper / 事件字段等机械口径以 test-fixtures/socai-batch.test.mjs 为准
 ```
 
@@ -230,7 +231,7 @@ And carry 行格式与事件字段以 test-fixtures/socai-batch.test.mjs 为准
 Given 编排者要收尾
 When `node socai-batch.mjs finish --slug S --status done|blocked|aborted`
 Then done 即真 done：四前置（全 passes / 每 feature gate 终绿且 head 匹配 / carry 无开口 / 最后一条 fixer 之后有 gate pass）任一不满足 → exit 1 列出哪条，不收口不记 run_finish
-And blocked|aborted 无前置但 --reason 必填；任何中断路径必须 finish 清 current/ 指针
+And 无 feature_list.json → done 前置必拒（NO_FEATURE_LIST；Markdown 退路已删）；blocked|aborted 无前置但 --reason 必填，仍须能 finish 清 current/ 指针
 And 四前置逐条判定与拒绝码以 test-fixtures/socai-batch.test.mjs 为准
 ```
 
