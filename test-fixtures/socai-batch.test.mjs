@@ -2297,6 +2297,62 @@ test('report 价值面跨 run summary: gate_effectiveness 有拦 catch_rate>0 / 
   }
 });
 
+test('report 并行面: max_concurrency 无 duration_ms 回退 exec 窗近似（端点定不了的 spawn 不计）；缺 run_finish → wall 取最后事件 ts', () => {
+  // 三个 executor spawn 全无 duration_ms：A[0,gate@10] 与 B[5,gate@10] 重叠 → 2；C@12 其后无 gate/review → 端点定不了不计
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'w', type: 'run_start', schema: 2 }),
+    V_EV(0, { type: 'spawn', role: 'executor' }),
+    V_EV(5, { type: 'spawn', role: 'executor' }),
+    V_EV(10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }),
+    V_EV(12, { type: 'spawn', role: 'executor' }),
+    V_EV(16, { slug: 'w', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.wall_min, 16, 'wall 用 run_finish − run_start');
+  assert.equal(m.max_concurrency, 2, 'A[0,10] + B[5,10]（无 duration → 下一条 gate 收口）重叠 2；C 不计');
+  assert.equal(m.exec_min, 15, 'exec_min 既有口径不变：10 + 5 +（C 无收口不计）');
+  assert.equal(m.parallel_speedup, 0.94, `加速比 = 15/16 = 0.9375 保留 2 位 = 0.94，实际 ${m.parallel_speedup}`);
+  assertNoBadNumbers(m);
+
+  // 缺 run_finish → wall 沿用 unfinished 口径取最后事件 ts
+  const m2 = computeRunMetrics([
+    V_EV(0, { slug: 'w2', type: 'run_start', schema: 2 }),
+    V_EV(0, { type: 'spawn', role: 'executor', duration_ms: 5 * 60_000 }),
+    V_EV(15, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }),
+  ]);
+  assert.equal(m2.unfinished, true, '无 run_finish → unfinished（既有语义）');
+  assert.equal(m2.wall_min, 15, 'wall = 最后事件(review@15) − run_start');
+  assert.equal(m2.parallel_speedup, 1, 'exec 窗 spawn→review@15 = 15min → 15/15 = 1');
+  assertNoBadNumbers(m2);
+});
+
+test('report 并行面除零: 全事件同 ts → wall 0 → 加速比 null（不产 NaN/Infinity），并发照算', () => {
+  const m = computeRunMetrics([
+    V_EV(0, { slug: 'w3', type: 'run_start', schema: 2 }),
+    V_EV(0, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }),
+    V_EV(0, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }),
+    V_EV(0, { slug: 'w3', type: 'run_finish', status: 'done', distill: 'skipped_clean' }),
+  ]);
+  assert.equal(m.wall_min, 0);
+  assert.equal(m.parallel_speedup, null, 'wall≤0 → null（除零不产 NaN/Infinity）');
+  assert.equal(m.max_concurrency, 2, '同起点 duration 区间仍计最大并发');
+  assertNoBadNumbers(m);
+});
+
+test('report 并行面 summary: avg_parallel_speedup 只对 max_concurrency≥2 且加速比为数字的 run 求均值；无合格 run → null', () => {
+  const s = computeSummary([
+    { parallel_speedup: 1.5, max_concurrency: 2 },
+    { parallel_speedup: 2.5, max_concurrency: 4 },
+    { parallel_speedup: 9, max_concurrency: 1 }, // 并发 <2 → 不进分母
+    { parallel_speedup: null, max_concurrency: 3 }, // 加速比缺 → 不进分母
+    {}, // 全缺（旧 run 形状）→ 不进分母
+  ]);
+  assert.equal(s.delivery.avg_parallel_speedup, 2, '(1.5 + 2.5)/2 = 2');
+  assert.equal(computeSummary([]).delivery.avg_parallel_speedup, null, '无 run → null');
+  assert.equal(computeSummary([{ parallel_speedup: 5, max_concurrency: 1 }]).delivery.avg_parallel_speedup, null,
+    '全部并发 <2 → null');
+  assertNoBadNumbers(s);
+});
+
 test('report 价值面容错: spikes.jsonl 坏行跳过 / 缺失归零 / 无 type 但 outcome 合法也计；schema:1 极简 run 无 NaN', () => {
   // ① 坏行 + 1 条合法 pivot；schema:1 极简 run（run_start + run_finish 同 ts → total_min=0）
   const root = mkTmp('socai-report-spk-');

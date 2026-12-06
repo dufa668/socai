@@ -2405,6 +2405,41 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
   const declared = start ? start.schema : undefined;
   const hasSchema2 = rawEvents.some((e) => e.origin !== undefined || (e.type !== 'run_start' && e.feature !== undefined));
 
+  // ---- 并行面（wall / 加速比 / 最大并发）：只在 run 真 spawn 过 executor 时才计 ----
+  // （无 spawn → 三者全 null：schema:1 fallback 口径的 exec 是降级近似，掺进加速比/均值会系统性虚高；
+  //   三元组保持原子，一条 run 要么三个都有要么三个都 null）
+  const execSpawns = spawns.filter((s) => spawnRole(s) === 'executor'); // reviewer spawn 的窗口归 review，不进并行面
+  const wallEndTs = finish ? ts(finish) : (events.length > 0 ? ts(events[events.length - 1]) : NaN); // 缺 run_finish 沿用 unfinished 口径取最后事件 ts
+  const wallMin = execSpawns.length > 0 && start && Number.isFinite(ts(start)) && Number.isFinite(wallEndTs)
+    ? r1(wallEndTs - ts(start)) // r1 入参是毫秒（与 total_min 同口径），别预除 60000；同 ts → 0 是合法值（null 留给无 spawn）
+    : null;
+  const speedup = wallMin !== null && wallMin > 0 && Number.isFinite(execMs) && execMs > 0
+    ? round2(r1(execMs) / wallMin) // 加速比 = exec_min / wall_min（都用展示口径的舍入值，除零在上方拦死）
+    : null;
+  // 最大并发 = executor spawn 区间的最大重叠数：duration_ms 优先（生产 spawnFeature 落盘）；
+  // 无 duration 回退 exec 窗近似口径（spawn → 下一条 gate/review）；两头都定不了端点的 spawn 不进重叠计算
+  const concPoints = [];
+  for (const s of execSpawns) {
+    const st = ts(s);
+    let en = Number.isFinite(s.duration_ms) && s.duration_ms > 0 ? st + s.duration_ms : NaN;
+    if (!Number.isFinite(en)) {
+      const nx = nextGateOrReview(s);
+      if (nx) en = ts(nx);
+    }
+    if (!Number.isFinite(st) || !Number.isFinite(en) || en <= st) continue;
+    concPoints.push([st, 1], [en, -1]);
+  }
+  let maxConc = null;
+  if (concPoints.length > 0) {
+    concPoints.sort((a, b) => a[0] - b[0] || a[1] - b[1]); // 同刻 -1 先于 +1：区间相接不算重叠
+    let cur = 0;
+    maxConc = 0;
+    for (const [, d] of concPoints) {
+      cur += d;
+      if (cur > maxConc) maxConc = cur;
+    }
+  }
+
   // ---- 价值面（direction-first-slim B4）----
   // features：gate 事件按 feature 分组（归一后 schema:1 为 batch:N）
   // features_total = 含至少一条 pass/red gate 的分组数；**全 neutral 组（只读/研究 run，无真跑 gate）不计**
@@ -2505,6 +2540,9 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
     gap_min: r1(gapMs),
     exec_min: r1(execMs),
     exec_fallback: spawns.length === 0,
+    wall_min: wallMin,
+    parallel_speedup: speedup,
+    max_concurrency: maxConc,
     review_min: reviewMin,
     review_rounds: reviewRounds,
     review_unavailable: reviewUnavailable,
@@ -2782,6 +2820,12 @@ export function computeSummary(runs, { root, fullSpikes } = {}) {
   const list = Array.isArray(runs) ? runs : [];
   const finished = list.filter((r) => r && r.unfinished === false);
   const reworkNums = finished.map((r) => r.rework_ratio).filter((v) => Number.isFinite(v));
+  // avg_parallel_speedup：只对 max_concurrency≥2 且加速比为数字的 run 求均值（串行/无 spawn run 不稀释并行收益）
+  const parallelNums = list
+    .map((r) => (r && Number.isFinite(r.max_concurrency) && r.max_concurrency >= 2 && Number.isFinite(r.parallel_speedup)
+      ? r.parallel_speedup
+      : null))
+    .filter((v) => v !== null);
 
   return {
     gate_effectiveness: gateEffectiveness,
@@ -2803,12 +2847,13 @@ export function computeSummary(runs, { root, fullSpikes } = {}) {
       features_passed: sum((r) => r.features_passed),
       diff_lines: sum((r) => r.diff_lines),
       avg_rework_ratio: reworkNums.length > 0 ? round2(reworkNums.reduce((s, v) => s + v, 0) / reworkNums.length) : null,
+      avg_parallel_speedup: parallelNums.length > 0 ? round2(parallelNums.reduce((s, v) => s + v, 0) / parallelNums.length) : null,
     },
   };
 }
 
 const COLS = [
-  ['run_id', 44], ['schema', 5], ['total', 7], ['gap', 7], ['exec', 7],
+  ['run_id', 44], ['schema', 5], ['total', 7], ['gap', 7], ['exec', 7], ['wall', 6], ['加速比', 6],
   ['review', 7], ['轮/un', 6], ['fixer', 7], ['轮', 3], ['stop', 4], ['gate', 4], ['trig', 5],
   ['feat', 5], ['diff', 8], ['g拦', 3], ['blk', 3], ['首通', 5], ['返工比', 6],
 ];
@@ -2893,6 +2938,8 @@ function reportRows(runs) {
     fmtMin(r.total_min),
     fmtMin(r.gap_min),
     fmtMin(r.exec_min),
+    r.wall_min == null ? 'n/a' : fmtMin(r.wall_min),
+    Number.isFinite(r.parallel_speedup) ? String(r.parallel_speedup) : 'n/a',
     fmtMin(r.review_min),
     `${r.review_rounds}/${r.review_unavailable}`,
     fmtMin(r.fixer_min),
@@ -2944,6 +2991,7 @@ function reportMarkdown(runs, meta) {
     '',
     '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
     '- exec_min：Σ（executor spawn → 下一条 gate/review）；**run 无 spawn 事件 → 回退 batch_start → 下一条 gate/review**（`exec_fallback:true`，schema:1 旧 run 因此低估）；reviewer spawn 的窗口归 review',
+    '- wall_min/parallel_speedup/max_concurrency（并行面，三字段原子：**run 无 executor spawn → 三者全 null**）：wall = run_finish−run_start（缺 finish 取最后事件 ts）；加速比 = exec_min/wall_min 保留 2 位（wall≤0 或无 exec 窗 → null）；最大并发 = executor spawn 区间（`duration_ms` 优先，无则回退 spawn→下一条 gate/review 近似窗；端点定不了的 spawn 不计）的最大重叠数，同刻相接不算重叠',
     '- review_min：Σ（gate/fixer/reviewer-spawn → 连续 review 类事件，**含 review 类 infra**（infra where 命中 review），止于最后一条 review 类事件）；review_rounds = 有 verdict 的 review 事件（`started`/`unavailable` 不计）；`review_unavailable` 单列',
     '- fixer_min：Σ（fixer → 下一条 gate；无后续 gate = 未收敛不计）；fixer_rounds = fixer 事件数',
     '- human_stops：run_finish `blocked|aborted`=1、`done`=0、无 run_finish=1；stop_reason 见下',
@@ -2996,7 +3044,8 @@ function valueSummaryLines(summary) {
     + ` · avg_min ${sf.avg_min ?? 'n/a'}`);
   const d = summary.delivery;
   lines.push(`Delivery：completed_runs ${d.completed_runs} · unfinished_runs ${d.unfinished_runs} · features_passed ${d.features_passed}`
-    + ` · diff_lines ${d.diff_lines} · avg_rework_ratio ${d.avg_rework_ratio ?? 'n/a'}`);
+    + ` · diff_lines ${d.diff_lines} · avg_rework_ratio ${d.avg_rework_ratio ?? 'n/a'}`
+    + ` · avg_parallel_speedup ${d.avg_parallel_speedup ?? 'n/a'}`);
   return lines;
 }
 
@@ -3081,7 +3130,8 @@ export function runReport(opts, { env, out, err }) {
   err.write(`socai report — ${runs.length}/${files.length} run（jsonl 只读；*未完见 unfinished；口径详见 REPORT.md）\n`);
   for (const line of reportTableLines(runs)) err.write(`${line}\n`);
   err.write(`    gap_min = >2h 中断拆出不计工时；轮/un = review_rounds/review_unavailable；trig = review_trigger_rate；`
-    + `feat=f/p diff=总行 g拦=gate拦截 blk=blocker 首通=first_pass 返工比=(review+fixer)/total\n`);
+    + `feat=f/p diff=总行 g拦=gate拦截 blk=blocker 首通=first_pass 返工比=(review+fixer)/total；`
+    + `wall=挂钟加速比=exec/wall（无 spawn 三者 n/a）\n`);
   const sf = summary.spike_funnel;
   if (runs.length > 0 || sf.total > 0) {
     const gateTotal = runs.reduce((s, r) => s + (Number.isFinite(r.gate_catches) ? r.gate_catches : 0), 0);

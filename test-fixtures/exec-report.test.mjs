@@ -449,3 +449,77 @@ test('exec-report: schema:1 legacy（batch:N 归一）出执行段不崩 + REPOR
     rmSync(logRoot, { recursive: true, force: true });
   }
 });
+
+test('report 并行面: 双 executor 重叠 spawn → wall_min 16 / exec_min 25 / parallel_speedup 1.56 / max_concurrency 2；串行单 spawn = 1；无 spawn 三者 null；summary.avg_parallel_speedup 只对并发≥2 求均值', () => {
+  const logRoot = mkTmp('exec-report-par-');
+  // 并行 run（合成事件）：文件序即 exec 窗归属序——gate@10 归 spawnA 窗、review@20 归 spawnB 窗（合成流 ts 允许非单调）。
+  // duration_ms 是生产 spawnFeature 落盘形状：A=[t0,t0+10]、B=[t0+5,t0+15] → 重叠 [5,10]。
+  writeRun(logRoot, '20260609T000000Z-par', [
+    [0, { slug: 'par', type: 'run_start', schema: 2 }],
+    [0, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }],
+    [10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }],
+    [5, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }],
+    [16, { type: 'run_finish', status: 'done', reason: 'ok' }],
+    [20, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }],
+  ]);
+  // 串行单 spawn：执行段就是 spawn→gate 一段 → 加速比恰 1
+  writeRun(logRoot, '20260609T010000Z-ser', [
+    [0, { slug: 'ser', type: 'run_start', schema: 2 }],
+    [0, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }],
+    [10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }],
+    [10, { type: 'run_finish', status: 'done', reason: 'ok' }],
+  ]);
+  // 无 spawn（exec 走 batch_start fallback 口径）→ 三元组全 null
+  writeRun(logRoot, '20260609T020000Z-nos', [
+    [0, { slug: 'nos', type: 'run_start', schema: 2 }],
+    [1, { type: 'batch_start', batch: '1' }],
+    [10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }],
+    [12, { type: 'run_finish', status: 'done', reason: 'ok' }],
+  ]);
+  try {
+    const rp = runBatch(['--slug', 'par', '--json'], logRoot);
+    assert.equal(rp.status, 0, rp.stderr);
+    const mp = JSON.parse(rp.stdout).runs[0];
+    assert.equal(mp.wall_min, 16, `wall = run_finish(t0+16) − run_start(t0) = 16min，实际 ${mp.wall_min}`);
+    assert.equal(mp.exec_min, 25, `exec_min 沿用既有口径（A: t0→gate@10 = 10；B: t0+5→review@20 = 15）= 25，实际 ${mp.exec_min}`);
+    assert.equal(mp.parallel_speedup, 1.56, `加速比 = 25/16 保留 2 位 = 1.56，实际 ${mp.parallel_speedup}`);
+    assert.equal(mp.max_concurrency, 2, 'A[0,10] 与 B[5,15]（duration_ms 区间）最大重叠 = 2');
+    assertNoBadNumbers(mp, 'par');
+
+    const rs = runBatch(['--slug', 'ser', '--json'], logRoot);
+    assert.equal(rs.status, 0, rs.stderr);
+    const ms = JSON.parse(rs.stdout).runs[0];
+    assert.equal(ms.wall_min, 10);
+    assert.equal(ms.parallel_speedup, 1, '串行单 spawn（exec 窗 = wall）→ 加速比恰 1');
+    assert.equal(ms.max_concurrency, 1);
+    assertNoBadNumbers(ms, 'ser');
+
+    const rn = runBatch(['--slug', 'nos', '--json'], logRoot);
+    assert.equal(rn.status, 0, rn.stderr);
+    const mn = JSON.parse(rn.stdout).runs[0];
+    assert.equal(mn.exec_fallback, true, '无 spawn → exec 走 fallback（exec_fallback:true 既有语义不变）');
+    assert.ok(mn.exec_min > 0, 'fallback exec_min 非零（batch_start→gate = 9min），证明 null 不是 exec=0 的副产品');
+    assert.equal(mn.wall_min, null, '无 executor spawn → wall_min null');
+    assert.equal(mn.parallel_speedup, null, '无 executor spawn → 加速比 null');
+    assert.equal(mn.max_concurrency, null, '无 executor spawn → 最大并发 null');
+    assertNoBadNumbers(mn, 'nos');
+
+    // stderr 人读表加 wall / 加速比 两列
+    assert.match(rp.stderr, / wall /, 'stderr 人读表含 wall 列');
+    assert.match(rp.stderr, /加速比/, 'stderr 人读表含加速比列');
+    assert.match(rp.stderr, /16\.0\s+1\.56/, '并行 run 行渲染 wall 16.0 + 加速比 1.56');
+
+    // summary.delivery.avg_parallel_speedup：只对 max_concurrency≥2 的 run 求均值（ser=1、nos=null 都不进分母）
+    const ra = runBatch(['--all', '--json'], logRoot);
+    assert.equal(ra.status, 0, ra.stderr);
+    const ja = JSON.parse(ra.stdout);
+    assert.equal(ja.count, 3);
+    assert.equal(ja.summary.delivery.avg_parallel_speedup, 1.56,
+      `avg_parallel_speedup=${ja.summary.delivery.avg_parallel_speedup} 只对并发≥2 的 par(1.56) 求均值`);
+    assert.match(readFileSync(path.join(logRoot, 'REPORT.md'), 'utf8'), /avg_parallel_speedup 1\.56/,
+      'REPORT.md 价值节 Delivery 行同步 avg_parallel_speedup');
+    assertNoBadNumbers(ja, 'all');
+  } finally {
+    rmSync(logRoot, { recursive: true, force: true });
+  }
+});
