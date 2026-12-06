@@ -162,3 +162,84 @@ test('拒绝覆盖非消融目录', () => {
   fs.rmSync(out, { recursive: true, force: true });
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ── ENTRY B：transcript-opens ──
+import { scanTranscript, isAllowedTarget, bashSuspect } from '../scripts/transcript-opens.mjs';
+
+const SCRIPT_TRANSCRIPT = path.join(ROOT, 'scripts', 'transcript-opens.mjs');
+
+const asst = (content, isSidechain = false) =>
+  JSON.stringify({
+    parentUuid: 'x', isSidechain, type: 'assistant', uuid: 'u',
+    timestamp: '2026-12-06T00:00:00Z', cwd: '/t', sessionId: 's', version: '1',
+    message: { id: 'm', type: 'message', role: 'assistant', content },
+  });
+const tu = (name, input) => ({ type: 'tool_use', id: 'tu', name, input });
+
+function buildTranscriptFixture(root) {
+  const lines = [
+    JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'go' }] } }),
+    asst([tu('Read', { file_path: 'x.md' })]),
+    asst([tu('Read', { file_path: 'src.js' })]),
+    asst([tu('Edit', { file_path: '.socai/a.json', old_string: 'a', new_string: 'b' })]),
+    asst([tu('Write', { file_path: '.socai/b.md', content: 'x' })]),
+    asst([tu('Bash', { command: 'cat src.js', description: 'peek' })]),
+    asst([tu('Read', { file_path: '/etc/secret.js' })], true), // sidechain：必须跳过
+    asst([{ type: 'text', text: 'done' }]),
+    '{garbage line',
+    asst([tu('Bash', { command: 'cat README.md', description: 'ok' })]),
+  ];
+  const f = path.join(root, '..', 'transcript-' + path.basename(root) + '.jsonl');
+  fs.writeFileSync(f, lines.join('\n') + '\n');
+  return f;
+}
+
+test('transcript-opens：四类桶计数 + 越狱 + suspect_bash + sidechain 跳过', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-root-'));
+  fs.mkdirSync(path.join(root, '.socai'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'x.md'), 'md');
+  fs.writeFileSync(path.join(root, 'src.js'), 'js');
+  const f = buildTranscriptFixture(root);
+  const r = scanTranscript(f, root);
+  assert.equal(r.reads.length, 1);
+  assert.deepEqual(r.reads[0], { path: 'x.md', line: 2 });
+  assert.equal(r.edits.length, 1);
+  assert.deepEqual(r.edits[0], { path: '.socai/a.json', line: 4 });
+  assert.equal(r.writes.length, 1);
+  assert.deepEqual(r.writes[0], { path: '.socai/b.md', line: 5 });
+  assert.equal(r.jailbreak.length, 1, JSON.stringify(r.jailbreak));
+  assert.equal(r.jailbreak[0].tool, 'Read');
+  assert.equal(r.jailbreak[0].path, path.resolve(root, 'src.js'));
+  assert.equal(r.jailbreak[0].line, 3);
+  assert.equal(r.suspect_bash.length, 1, JSON.stringify(r.suspect_bash));
+  assert.equal(r.suspect_bash[0].command, 'cat src.js');
+  assert.equal(r.suspect_bash[0].line, 6);
+  assert.deepEqual(r.tool_counts, { Read: 2, Edit: 1, Write: 1, Bash: 2 });
+  fs.rmSync(f, { force: true });
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('transcript-opens CLI：--json 落盘结构可直接被 judge 消费', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'abl-root-'));
+  fs.mkdirSync(path.join(root, '.socai'), { recursive: true });
+  const f = buildTranscriptFixture(root);
+  const r = spawnSync(process.execPath, [SCRIPT_TRANSCRIPT, '--transcript', f, '--root', root, '--json'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const parsed = JSON.parse(r.stdout);
+  assert.equal(parsed.jailbreak.length, 1);
+  assert.equal(parsed.suspect_bash.length, 1);
+  fs.rmSync(f, { force: true });
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('越界规则边界：.socai 下任意扩展名放行、仓内 .js 拦、.md 全放行', () => {
+  assert.equal(isAllowedTarget('/r', '/r/.socai/deep/state.json'), true);
+  assert.equal(isAllowedTarget('/r', '.socai/a.json'), true);
+  assert.equal(isAllowedTarget('/r', 'docs/x.md'), true);
+  assert.equal(isAllowedTarget('/r', 'src.js'), false);
+  assert.equal(isAllowedTarget('/r', '/etc/passwd'), false);
+  assert.equal(bashSuspect('grep -r TODO src/'), true);
+  assert.equal(bashSuspect('cat docs/socai-guide.md'), false);
+  assert.equal(bashSuspect('head -20 .socai/runs.jsonl'), false);
+  assert.equal(bashSuspect('node --test x.test.mjs'), false, '非读命令不标');
+});
