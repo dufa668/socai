@@ -17,7 +17,7 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 - 分支：`socai/<slug>`（commit 到这条）+ 仓库工作目录
 - `repo-notes.md` 路径 + `init.sh` 路径（开工仪式用）
 
-## 开工仪式（按序执行，缺一不可；替代旧 `<restate>` 块）
+## 开工仪式（按序执行，缺一不可）
 1. `pwd` —— 确认在给定仓库工作目录。
 2. `git log --oneline -10` —— 看 HEAD 状态（有无 `wip(batch):` 残留、前一批落点）。
 3. 读 `repo-notes.md` —— 目录地图 / 怎么跑测 / 已知坑。**不是可选阅读**。

@@ -1008,24 +1008,12 @@ test('socai-call plan-review：异族 executor=cursor reviewer=claude-glm → �
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('Batch 06 executor restate：executor.md 含 <restate> 块要求 + ≤5 行格式', () => {
-  const content = readFileSync(path.join(here, '.claude/agents/socai-executor.md'), 'utf8');
-  assert.match(content, /<restate>/, 'executor.md 应含 <restate> 标签要求或示例');
-  assert.match(content, /≤5/, 'restate 应限制 ≤5 行');
-});
-
 test('Batch 06 无 CoT 反模式：executor.md / SKILL 无 step-by-step 类 prompt', () => {
   const cotPattern = /step by step|一步步思考|let'?s think/i;
   const executor = readFileSync(path.join(here, '.claude/agents/socai-executor.md'), 'utf8');
   const skill = readFileSync(path.join(here, '.claude/skills/socai/SKILL.md'), 'utf8');
   assert.doesNotMatch(executor, cotPattern, 'executor.md 不应含 CoT 反模式');
   assert.doesNotMatch(skill, cotPattern, 'SKILL.md 不应含 CoT 反模式');
-});
-
-test('Batch 06 外部模式 batch-N.prompt.md 模板含 restate 段', () => {
-  const skill = readFileSync(path.join(here, '.claude/skills/socai/SKILL.md'), 'utf8');
-  assert.match(skill, /batch-N\.prompt\.md/, 'SKILL 应描述 batch-N.prompt.md 组成');
-  assert.match(skill, /<restate>/, '外部模式 prompt 模板应含 <restate> 段');
 });
 
 test('cursor-host：SKILL 三选一含 Cursor 宿主 Task，禁止 host 路径走 socai-call exec', () => {
