@@ -23,11 +23,16 @@
  *   node feature-list.mjs <file>
  *     exit 0 = ok（warnings 仍列 stderr）；exit 1 = errors 非空或文件不是合法 JSON；
  *     exit 2 = 缺参数 / 读文件失败
+ *   node feature-list.mjs --table <file> [--wide]
+ *     渲染人读表（# | id | risk | passes | deps | files | test_cmd | title）；只读不改文件。
+ *     errors 非空 → stderr 逐条列 error、表照打（方便看哪条坏）、exit 1；ok → exit 0。
  */
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const ID_RE = /^[a-z0-9-]+$/;
+
+const TABLE_HEADER = '# | id | risk | passes | deps | files | test_cmd | title';
 
 /** 裸测试命令（无路径/过滤器）→ 只警告不拒：initializer 应消除它（B6）。 */
 const BROAD_TEST_CMDS = new Set(['npm test', 'pnpm test', 'cargo test', 'go test .']);
@@ -192,11 +197,43 @@ export function validateFeatureList(obj, { initial = true } = {}) {
   return { ok: errors.length === 0, errors, warnings };
 }
 
+const TITLE_MAX = 60; // --table 默认截断长度；--wide 不截
+
+/** test_cmd 去表内噪音前缀："node --test " 与 "test-fixtures/"（只在开头匹配一次）。 */
+function shortTestCmd(cmd) {
+  let s = cmd;
+  if (s.startsWith('node --test ')) s = s.slice('node --test '.length);
+  if (s.startsWith('test-fixtures/')) s = s.slice('test-fixtures/'.length);
+  return s;
+}
+
+/** --table 行渲染：只读展示，不假设 entry 合法（坏字段给空值，不抛）。 */
+function renderTable(data, { wide = false } = {}) {
+  if (!Array.isArray(data)) return '';
+  const lines = [TABLE_HEADER];
+  data.forEach((e, i) => {
+    const o = isPlainObject(e) ? e : {};
+    const deps = Array.isArray(o.depends_on) && o.depends_on.length > 0 ? o.depends_on.join(',') : '-';
+    const files = Array.isArray(o.whitelist) ? o.whitelist.length : 0;
+    const title = typeof o.title === 'string' ? o.title : '';
+    const shown = wide || title.length <= TITLE_MAX ? title : `${title.slice(0, TITLE_MAX)}…`;
+    lines.push(
+      `${i + 1} | ${typeof o.id === 'string' ? o.id : ''} | ${typeof o.risk === 'string' ? o.risk : ''}`
+      + ` | ${o.passes === true ? '[x]' : '[ ]'} | ${deps} | ${files}`
+      + ` | ${shortTestCmd(typeof o.test_cmd === 'string' ? o.test_cmd : '')} | ${shown}`,
+    );
+  });
+  return `${lines.join('\n')}\n`;
+}
+
 /** CLI 入口（可测）：返回退出码，不直接 process.exit。 */
 export function runCli(argv) {
-  const file = argv[0];
+  const table = argv[0] === '--table';
+  const rest = table ? argv.slice(1) : argv;
+  const wide = rest.includes('--wide');
+  const file = rest.find((a) => a !== '--wide');
   if (!file) {
-    process.stderr.write('usage: node feature-list.mjs <file>\n');
+    process.stderr.write(table ? 'usage: node feature-list.mjs --table <file> [--wide]\n' : 'usage: node feature-list.mjs <file>\n');
     return 2;
   }
   let raw;
@@ -212,6 +249,14 @@ export function runCli(argv) {
   } catch (e) {
     process.stderr.write(`feature-list: 不是合法 JSON: ${e.message}\n`);
     return 1;
+  }
+  if (table) {
+    // initial:false：中途列表（executor 已翻 passes）是 --table 的常态输入
+    const r = validateFeatureList(data, { initial: false });
+    for (const msg of r.errors) process.stderr.write(`error: ${msg}\n`);
+    for (const msg of r.warnings) process.stderr.write(`warning: ${msg}\n`);
+    process.stdout.write(renderTable(data, { wide }));
+    return r.ok ? 0 : 1;
   }
   const r = validateFeatureList(data);
   for (const msg of r.errors) process.stderr.write(`error: ${msg}\n`);

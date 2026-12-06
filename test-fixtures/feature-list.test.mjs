@@ -184,3 +184,77 @@ test('spec_sync 口径（复盘 2026-12-02 §4）：specs 只认 specs/ 前缀�
   const exempt = validateFeatureList([{ ...base, spec_sync: { exempt: 'plans-only-no-behavior-contract' } }]);
   assert.equal(exempt.ok, true, '计划文档用 exempt 是正路');
 });
+
+// ---- --table（inv-feature-list-table：feature_list.json 渲染成人读表，只读）----
+
+function runTable(args) {
+  return spawnSync(process.execPath, [MODULE, ...args], { encoding: 'utf8' });
+}
+
+const TABLE_HEADER = '# | id | risk | passes | deps | files | test_cmd | title';
+
+test('--table：3 entry（1 个 passes:true）→ 表头 + 3 行，passes/deps/files/test_cmd 列正确，exit 0，文件不被改', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'feature-list-table-'));
+  try {
+    const file = path.join(dir, 'list.json');
+    const list = [
+      { id: 't-one', title: '第一条 feature', steps: ['s'], test_cmd: 'node --test test-fixtures/a.test.mjs', risk: 'low', passes: false },
+      {
+        id: 't-two', title: '第二条 feature', steps: ['s'], test_cmd: 'node --test test-fixtures/b.test.mjs',
+        risk: 'high', passes: true, whitelist: ['src/a.mjs', 'src/b.mjs'], depends_on: ['t-one'],
+        spec_sync: { exempt: 'tok' },
+      },
+      { id: 't-three', title: '第三条 feature', steps: ['s'], test_cmd: 'node --test test-fixtures/c.test.mjs', risk: 'low', passes: false, depends_on: ['t-one', 't-two'] },
+    ];
+    writeFileSync(file, JSON.stringify(list, null, 2));
+    const before = readFileSync(file, 'utf8');
+
+    const r = runTable(['--table', file]);
+    assert.equal(r.status, 0, `exit 0\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = r.stdout.split('\n').filter((l) => l.trim());
+    assert.equal(lines.length, 4, `1 表头 + 3 数据行，实际:\n${r.stdout}`);
+    assert.equal(lines[0], TABLE_HEADER);
+    assert.equal(lines[1], '1 | t-one | low | [ ] | - | 0 | a.test.mjs | 第一条 feature');
+    assert.equal(lines[2], '2 | t-two | high | [x] | t-one | 2 | b.test.mjs | 第二条 feature');
+    assert.equal(lines[3], '3 | t-three | low | [ ] | t-one,t-two | 0 | c.test.mjs | 第三条 feature');
+
+    assert.equal(readFileSync(file, 'utf8'), before, '--table 只读，不许改 feature_list.json');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--table：重复 id → exit 1、stderr 含 error，表仍照打（方便看哪条坏）', () => {
+  const before = readFileSync(path.join(FIXTURE_DIR, 'duplicate-id.json'), 'utf8');
+  const r = runTable(['--table', path.join(FIXTURE_DIR, 'duplicate-id.json')]);
+  assert.equal(r.status, 1, `exit 1\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+  assert.match(r.stderr, /error/, `stderr 要逐条列 error:\n${r.stderr}`);
+  const lines = r.stdout.split('\n').filter((l) => l.trim());
+  assert.equal(lines[0], TABLE_HEADER, 'errors 非空时表照打');
+  assert.equal(lines.length, 3, '表头 + 2 entry 行');
+  assert.match(r.stderr, /重复 id/);
+  assert.equal(readFileSync(path.join(FIXTURE_DIR, 'duplicate-id.json'), 'utf8'), before, '--table 对坏文件同样只读');
+});
+
+test('--table：title >60 字符默认截断加省略号；--wide 不截', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'feature-list-table-wide-'));
+  try {
+    const file = path.join(dir, 'list.json');
+    const longTitle = 'x'.repeat(80);
+    const list = [{ id: 't-long', title: longTitle, steps: ['s'], test_cmd: 'node --test a.test.mjs', risk: 'low', passes: true }];
+    writeFileSync(file, JSON.stringify(list));
+
+    const narrow = runTable(['--table', file]);
+    assert.equal(narrow.status, 0, narrow.stderr);
+    const row = narrow.stdout.split('\n').filter((l) => l.includes('t-long'))[0];
+    const shown = row.split(' | ').pop();
+    assert.equal(shown, 'x'.repeat(60) + '…', '默认截 60 字符 + 省略号');
+
+    const wide = runTable(['--table', file, '--wide']);
+    assert.equal(wide.status, 0, wide.stderr);
+    const wideRow = wide.stdout.split('\n').filter((l) => l.includes('t-long'))[0];
+    assert.ok(wideRow.endsWith(longTitle), '--wide 不截 title');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
