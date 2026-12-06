@@ -305,6 +305,13 @@ test('plan skill: 自审切方向核对（去横跨教条与 40% 假定量）', 
   assert.ok(!plan.includes('横跨 3+ 层'), 'plan 仍含横跨 3+ 层教条');
 });
 
+// keep: plan skill 改 JSON-first 后必须直接产 feature_list.json（计划期门两命令）
+test('plan skill: JSON-first——直接产 feature_list.json + 计划期门 --table', () => {
+  const plan = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
+  assert.ok(plan.includes('feature_list.json'), 'plan 缺 feature_list.json 产物锚点');
+  assert.ok(plan.includes('--table'), 'plan 缺计划期门 --table 人读检查锚点');
+});
+
 // --- direction-first-slim B3: 证伪前后取舍（/socai-spike + Scout） ---
 const SPIKE_PATH = path.join(root, '.claude/skills/socai-spike/SKILL.md');
 const README_PATH = path.join(root, 'README.md');

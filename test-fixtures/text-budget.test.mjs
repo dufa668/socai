@@ -151,10 +151,11 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over.length ≥ 4；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over.length ≥ 3；warn 模式 CLI exit 0', () => {
   const result = check(repoRoot, BUDGETS);
   assert.equal(result.ok, false);
-  assert.ok(result.over.length >= 4, `over=${result.over.length}`);
+  // ≥4 → ≥3：socai-plan 改 JSON-first 后 tier:2 回预算内，快照少一条 over
+  assert.ok(result.over.length >= 3, `over=${result.over.length}`);
   for (const o of result.over) {
     assert.equal(typeof o.key, 'string');
     assert.equal(typeof o.bytes, 'number');
@@ -163,7 +164,7 @@ test('真仓 smoke：check(仓库根) over.length ≥ 4；warn 模式 CLI exit 0
   }
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 4);
+  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 3);
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
