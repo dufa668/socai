@@ -56,4 +56,19 @@ Then 返回 exit code（0/1/2），不在库内 process.exit（仅 isMain 直跑
 And import { check } 可对任意 root 传自定义 budgets（测试用小预算锁 tier 语义，不必造 20KB fixture）
 ```
 
-## doctor（五件套六检查）——由后续 entry 补 GWT
+## doctor（五件套六检查）
+
+```GWT
+Given 一个 `.socai/<slug>/` 目录（五件套：feature_list.json / feature_list.orig.json / init.sh / repo-notes.md / 00-master.md）
+When 跑 `socai-batch doctor --slug <slug>`
+Then stdout 恒单行 JSON `{ ok, issues:[{code,file,detail}] }`，issue code 六选一
+And 六检查：五件套逐个存在（DOCTOR_MISSING:<文件名>）→ list 过 validateFeatureList({initial:false})（DOCTOR_INVALID_LIST，detail 列 errors 前几条）→ orig vs 当前 list 过 tamperDiff（DOCTOR_TAMPERED；本就忽略 passes|commit，executor 中途翻 passes 不算篡改；orig 缺失已被检查 1 抓，此处跳过）→ init.sh 任一 x 位（DOCTOR_INIT_NOT_EXEC）→ repo-notes.md ≤60 行（DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>）→ 00-master.md 无 `/^\|\s*(批次|Batch)/` 行（DOCTOR_MASTER_HAS_BATCH_TABLE）
+```
+
+```GWT
+Given 任意 doctor 运行
+When 读 exit code 与副作用
+Then issues 为空 → exit 0；issues 非空 → exit 1（ok:false，issue 全收、顺序确定）
+And 缺 --slug 或 `.socai/<slug>/` 不存在 → exit 2（stderr 用法，stdout 空）
+And doctor 只读：不写任何文件、不记 run-log 事件、不 spawn 子进程
+```

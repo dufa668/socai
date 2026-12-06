@@ -110,6 +110,7 @@ const USAGE = [
   '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
   '      node socai-batch.mjs resume --slug S [--cwd P]   （烂尾恢复状态卡，≤40 行，只读）',
   '      node socai-batch.mjs anchor --slug S [--cwd P]   （每批 goal/非目标/invariants 锚定卡，≤20 行，只读）',
+  '      node socai-batch.mjs doctor --slug S [--cwd P]   （五件套六检查，只读，stdout 单行 JSON）',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
 ].join('\n');
 
@@ -1899,6 +1900,91 @@ export function runAnchor(opts, { env, out, err }) {
   return 0;
 }
 
+/**
+ * doctor（五件套六检查）：对 `.socai/<slug>/` 做只读体检，编排者开工/收口前跑一遍。
+ *   1 五件套存在（逐个查）→ DOCTOR_MISSING:<文件名>
+ *   2 feature_list.json 过 validateFeatureList({initial:false}) → DOCTOR_INVALID_LIST（detail 列 errors 前 3 条）
+ *   3 orig vs 当前 list 过 tamperDiff（本就忽略 passes|commit）非空 → DOCTOR_TAMPERED
+ *   4 init.sh 可执行（任一 x 位）→ DOCTOR_INIT_NOT_EXEC
+ *   5 repo-notes.md ≤60 行 → DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>
+ *   6 00-master.md 禁批次表（(/^\|\s*(批次|Batch)/ 命中）→ DOCTOR_MASTER_HAS_BATCH_TABLE
+ * stdout 恒单行 JSON { ok, issues:[{code,file,detail}] }；ok=false → exit 1。
+ * 只读：不写文件 / 不记 run-log / 不 spawn；缺 --slug 或目录不存在 → exit 2（stderr 用法）。
+ */
+export function runDoctor(opts, { env, out, err }) {
+  void env; // 只读体检，不读 run-log / SOCAI_HOME
+  if (!opts.slug) {
+    err.write(`${USAGE}\ndoctor: 缺 --slug\n`);
+    return 2;
+  }
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const dir = slugDirOf(cwd, opts.slug);
+  if (!existsSync(dir)) {
+    err.write(`${USAGE}\ndoctor: .socai/${opts.slug}/ 不存在\n`);
+    return 2;
+  }
+  const issues = [];
+  const FIVE = ['feature_list.json', 'feature_list.orig.json', 'init.sh', 'repo-notes.md', '00-master.md'];
+  const present = new Map(FIVE.map((f) => [f, existsSync(path.join(dir, f))]));
+  for (const f of FIVE) {
+    if (!present.get(f)) issues.push({ code: `DOCTOR_MISSING:${f}`, file: f, detail: '五件套缺文件' });
+  }
+
+  // 检查 2：当前 list 过契约门；orig 损坏同归此类（tamper 没基准，检查 3 跳过）
+  const readList = (name) => {
+    if (!present.get(name)) return undefined;
+    try {
+      return JSON.parse(readFileSync(path.join(dir, name), 'utf-8'));
+    } catch (e) {
+      issues.push({ code: 'DOCTOR_INVALID_LIST', file: name, detail: `不是合法 JSON: ${e.message}` });
+      return undefined;
+    }
+  };
+  const cur = readList('feature_list.json');
+  if (cur !== undefined) {
+    const v = validateFeatureList(cur, { initial: false });
+    if (v.errors.length) {
+      issues.push({ code: 'DOCTOR_INVALID_LIST', file: 'feature_list.json', detail: v.errors.slice(0, 3).join('; ') });
+    }
+  }
+  // 检查 3：tamper（orig 缺失已被检查 1 抓，此处跳过）
+  const orig = readList('feature_list.orig.json');
+  if (cur !== undefined && orig !== undefined) {
+    const diff = tamperDiff(cur, orig);
+    if (diff.length) {
+      issues.push({ code: 'DOCTOR_TAMPERED', file: 'feature_list.json', detail: diff.slice(0, 3).join('; ') });
+    }
+  }
+
+  // 检查 4：init.sh 任一 x 位
+  if (present.get('init.sh')) {
+    const mode = statSync(path.join(dir, 'init.sh')).mode;
+    if (!(mode & 0o111)) {
+      issues.push({ code: 'DOCTOR_INIT_NOT_EXEC', file: 'init.sh', detail: `mode ${(mode & 0o777).toString(8)} 无 x 位` });
+    }
+  }
+  // 检查 5：repo-notes.md ≤60 行（initializer 常识弹药库应保持精炼）
+  if (present.get('repo-notes.md')) {
+    const lines = readFileSync(path.join(dir, 'repo-notes.md'), 'utf-8').split('\n');
+    if (lines[lines.length - 1] === '') lines.pop();
+    if (lines.length > 60) {
+      issues.push({ code: `DOCTOR_REPO_NOTES_TOO_LONG:${lines.length}`, file: 'repo-notes.md', detail: `超 60 行上限（实际 ${lines.length}）` });
+    }
+  }
+  // 检查 6：00-master.md 是目标锚不是进度账——批次表只许进 progress.md
+  if (present.get('00-master.md')) {
+    const hit = readFileSync(path.join(dir, '00-master.md'), 'utf-8')
+      .split('\n')
+      .find((l) => /^\|\s*(批次|Batch)/.test(l));
+    if (hit) {
+      issues.push({ code: 'DOCTOR_MASTER_HAS_BATCH_TABLE', file: '00-master.md', detail: `批次表混入 master（进度账归 progress.md）: ${hit.trim().slice(0, 40)}` });
+    }
+  }
+
+  writeJson(out, { ok: issues.length === 0, issues });
+  return issues.length === 0 ? 0 : 1;
+}
+
 // ---------- report：9 指标从 jsonl 出表（B8，eval 基线对照；jsonl 只读） ----------
 
 const GAP_SPLIT_MIN = 120; // 事件 gap > 2h → 拆 gap_min 不计工时（run 2 的三天中断不算工作时长）
@@ -2833,7 +2919,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const err = hooks.stderr || process.stderr;
 
   const [cmd, ...rest] = argv;
-  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor') {
+  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor') {
     err.write(`${USAGE}\n`);
     return 2;
   }
@@ -2852,6 +2938,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   if (cmd === 'report') return runReport(opts, { env, out, err });
   if (cmd === 'resume') return runResume(opts, { env, out, err });
   if (cmd === 'anchor') return runAnchor(opts, { env, out, err });
+  if (cmd === 'doctor') return runDoctor(opts, { env, out, err });
   return runFinish(opts, { env, out, err });
 }
 
