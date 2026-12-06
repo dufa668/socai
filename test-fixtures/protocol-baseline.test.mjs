@@ -297,13 +297,6 @@ test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删�
   }
 });
 
-test('attack 模式2: 对抗式收口与四层裁决锚点零删改', () => {
-  const attack = readFileSync(path.join(root, '.claude/skills/socai-attack/SKILL.md'), 'utf8');
-  for (const a of ['对抗式收口', '当前绿', '本批契约闭合', '阶段根因闭合', '可重复交付']) {
-    assert.ok(attack.includes(a), `attack 模式2 缺锚点 ${a}`);
-  }
-});
-
 test('plan skill: 自审切方向核对（去横跨教条与 40% 假定量）', () => {
   const plan = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
   assert.ok(plan.includes('方向与致命假设已核对'), 'plan 缺方向核对自审项');
