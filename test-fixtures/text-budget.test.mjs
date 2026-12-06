@@ -1,6 +1,6 @@
 // text-budget.test.mjs — bud-text-budget-script：字节预算 check() + warn/fail CLI 行为契约
 // 跑法：node --test test-fixtures/text-budget.test.mjs
-// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 8 = 现状大面积超预算）。
+// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 7 = 现状大面积超预算）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -151,10 +151,10 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over.length ≥ 8；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over.length ≥ 7；warn 模式 CLI exit 0', () => {
   const result = check(repoRoot, BUDGETS);
   assert.equal(result.ok, false);
-  assert.ok(result.over.length >= 8, `over=${result.over.length}`);
+  assert.ok(result.over.length >= 7, `over=${result.over.length}`);
   for (const o of result.over) {
     assert.equal(typeof o.key, 'string');
     assert.equal(typeof o.bytes, 'number');
@@ -163,7 +163,7 @@ test('真仓 smoke：check(仓库根) over.length ≥ 8；warn 模式 CLI exit 0
   }
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 8);
+  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 7);
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
@@ -179,4 +179,11 @@ test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru
 test('runCli(argv) 可直接调用：返回 exit code（真仓 cwd 下 --fail → 1）', () => {
   const code = runCli(['--fail']);
   assert.equal(code, 1);
+});
+
+test('真仓 gates/README.md 字节预算：≤2048B（ret-socai-run 退役后仅存 gate 速查表）', () => {
+  const bytes = Buffer.byteLength(
+    readFileSync(path.join(repoRoot, '.claude/skills/socai-run/references/gates/README.md'), 'utf8'),
+  );
+  assert.ok(bytes <= 2048, `gates/README.md=${bytes}B 超预算 2048B`);
 });

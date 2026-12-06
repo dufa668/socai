@@ -10,7 +10,7 @@ BIN_DIR="${SOCAI_BIN_DIR:-$HOME/.local/bin}"
 CFG_DIR="$HOME/.config/socai"
 HOSTS="all"
 
-SKILLS="socai socai-plan socai-run socai-attack socai-spike"
+SKILLS="socai socai-plan socai-attack socai-spike"
 AGENTS="socai-executor socai-reviewer"
 
 usage() {

@@ -59,7 +59,6 @@ git clone <repo> socai && cd socai && ./install.sh
 |------|------|
 | `.claude/skills/socai/` | `/socai` 编排 skill |
 | `.claude/skills/socai-plan/` | 计划 skill：拆维度 + 自审清单 |
-| `.claude/skills/socai-run/` | 旧执行者 skill，仅剩 gates 脚本宿主 |
 | `.claude/skills/socai-attack/` | 计划 review skill：两层 5 维 + 对抗收口参考 |
 | `.claude/skills/socai-spike/` | `/socai-spike` 证伪前置快速试错（方向未证专用；确定性任务不强制走 spike，直接 `/socai`） |
 | `.claude/agents/socai-executor.md` | 批次执行 subagent |
