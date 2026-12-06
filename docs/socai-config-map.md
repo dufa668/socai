@@ -10,7 +10,7 @@
 
 | 层级 | 链接 | 说明 |
 |------|------|------|
-| **个人全局（改这里）** | [`~/.config/socai/config.json`](file:///Users/dufa/.config/socai/config.json) | `roles.planner` / `executor` / `reviewer`；可选 `executor_high_risk`；chmod 600，不入 repo |
+| **个人全局（改这里）** | `~/.config/socai/config.json` | `roles.planner` / `executor` / `reviewer`；可选 `executor_high_risk`；chmod 600，不入 repo |
 | 内置默认 | [`../socai-backends.mjs`](../socai-backends.mjs) → `DEFAULT_ROUTING` / `CN_ROUTING` | 未配全局时的家底 |
 | 合并与解析 | [`../socai-backends.mjs`](../socai-backends.mjs) → `resolveRouting` / `runAgent` | 四层合并入口；`risk: high` 时才吃 `executor_high_risk` |
 | 多模型薄壳 | [`../socai-call.mjs`](../socai-call.mjs) | `plan-review` / `diff-review` / `exec`（`exec` 可 `--risk=high`） |
@@ -30,20 +30,6 @@
 | `SOCAI_REVIEWER_BACKEND` / `SOCAI_REVIEWER_MODEL` | 审查者 |
 | `SOCAI_CONFIG_HOME` | 改全局配置目录（测试隔离用） |
 | `SOCAI_DEEPSEEK_KEY` / `SOCAI_GLM_KEY` | 外部 backend 密钥（放 `~/.zshenv`） |
-
-当前本机全局示例（以你机器为准，点开上面 `config.json`）：
-
-```json
-{
-  "roles": {
-    "planner":  { "backend": "claude", "model": "glm-5.4", "fallback": null },
-    "executor": { "backend": "claude", "model": "glm-5.3-flash", "fallback": null },
-    "reviewer": { "backend": "codex", "model": "gpt-5.5", "fallback": null }
-  }
-}
-```
-
-双模型栈（2026-12-03 定）：executor 走 claude OAuth→GLM 分层（floor=glm-5.3-flash，glm-5.2 退役），reviewer 走 codex→azure gpt-5.5（真跨模型，同 250 行 diff 195s vs GLM 路径 723s）。`fallback:null` 显式压掉 DEFAULT_ROUTING 的 reviewer→claude（same-id 自旋雷）与 executor→cursor（auth 死档）。kimi/dsh 无 key、claude-glm（bigmodel API）挂死不可用。
 
 `executor.backend=claude`：不在 EXTERNAL 列表 → **原生模式**（宿主 Task spawn socai-executor，模型按 config 透传）。
 
@@ -75,5 +61,5 @@ v3 里计划常由编排者写 [`.socai/<slug>/00-master.md`](../.socai/)（giti
 
 ## 一句话
 
-- 换模型 → [`config.json`](file:///Users/dufa/.config/socai/config.json)
+- 换模型 → `~/.config/socai/config.json`
 - 换纪律 / prompt → [agents](../.claude/agents/) / [skills](../.claude/skills/)

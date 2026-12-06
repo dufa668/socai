@@ -24,7 +24,7 @@
 Given 一个多批任务（≥3 批）
 When 编排者每批 spawn 一个 executor subagent（隔离 context），subagent commit 后只回摘要
 Then 主 context 增长 ≈ 恒定（每批只 + 摘要 + 文件指针），不随批数线性膨胀
-And 总 token 相比 v2（同任务）显著下降（实测数 TBD）
+And 总 token 相比 v2（同任务）显著下降（实证见 docs/decisions/0002）
 And 任一批的代码细节不在主 context（grep 主 transcript 不含该批源码）
 ```
 
@@ -285,10 +285,3 @@ And run-log.sh 不可用或写事件失败 → 仅 stderr warn，不把成功的
 - **机械 gate 抓机械不抓语义**：plan 对错 / scope 解读 / 幻觉代码抓不到 → 语义层靠异模型 reviewer 兜，且不保证全抓（实验里子 agent 幻觉就靠手动 verify）。
 - **auto-fix 会螺旋**（修 A 破 B）→ 靠 N 封顶 + 真兜底到人。
 - **跨模型 review 仍要 shell out**（原生 subagent 继承 glm）→ 包成 agent type 隐藏 flaky CLI（kimi extract 偶发抽空的坑见记忆）。
-
-## 待验证（prototype 先验，地基假设）
-
-- [ ] subagent 真打破 context 复利：主 context 恒定、总 token 降（vs v2 同任务）。
-- [ ] 跨窗口 resume 真能从断点续（强制中断实验）。
-- [ ] 机械 gate + auto-fix 在中等任务上放手跑不螺旋。
-- [ ] 降条件重跑 direct vs /ma（cap context ~200K + 强制中断 + 全程弱模型）→ expose spine 价值（luxury regime 比错了）。

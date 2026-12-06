@@ -149,9 +149,6 @@ node --input-type=module -e "import{isChoiceApp}from'${SOCAI_HOME:-$HOME/.local/
 ## 现状 / 边界（诚实）
 
 - ✅ **地基已验**（ADR 0002：subagent 隔离打破复利 + 零渗漏在真实 harness 成立）。
-- ✅ **MVP + 硬化建好**（executor / reviewer / 编排 skill / gate + diff-review + fixer 封顶），125 测试绿。
-- ⚠️ **kimi 当前到用量上限（403）**——跨模型 review（plan/diff）会降级到会话模型，直到额度刷新。代码无误，是账号限额。
+- ✅ **MVP + 硬化建好**（executor / reviewer / 编排 skill / gate + diff-review + fixer 封顶），测试见 `node --test`。
 - ⚠️ **机械 gate 抓机械不抓语义**（plan 对错 / scope 解读 / 幻觉代码抓不到）→ 语义层靠异模型 reviewer 兜，不保证全抓。
 - ⚠️ **auto-fix 可能修 A 破 B**（螺旋）→ 靠封顶 3 + 真兜底到人。
-- ⚠️ **跨窗口续命**（kill + resume）按性质成立，没单独验过。
-- 🔜 **还没在真任务上端到端跑过**——下一步就是新窗口拿真目标试。
