@@ -166,6 +166,9 @@ test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 
     assert.match(prompt, /repo-notes\.md/, 'prompt 含 repo-notes 路径');
     assert.match(prompt, /init\.sh/, 'prompt 含 init.sh 路径');
     assert.match(prompt, /socai\/s1/, 'prompt 含分支');
+    assert.equal((prompt.match(/- test_cmd:/g) || []).length, 1, 'prompt 只写一次 test_cmd，避免 executor prompt 重复膨胀');
+    assert.equal((prompt.match(/- e2e_cmd:/g) || []).length, 1, 'prompt 只写一次 e2e_cmd，避免 executor prompt 重复膨胀');
+    assert.ok(prompt.split('\n').filter(Boolean).length <= 18, 'prompt 应保持短目标+验收格式');
     assert.ok(!prompt.includes('<gate-summary>'), 'plan-next prompt 不再含 gate-summary 占位（真值由 verify 落盘 .review/）');
   } finally {
     rmSync(dir, { recursive: true, force: true });

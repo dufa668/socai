@@ -308,10 +308,10 @@ print(json.dumps(obj, ensure_ascii=False))
     [[ -n "$OUTCOME" ]] || die "spike needs --outcome"
     case "$OUTCOME" in
       go|pivot|kill) ;;
-      *) die "bad outcome: $OUTCOME（go|pivot|kill）" ;;
+      *) die "bad outcome: ${OUTCOME}（go|pivot|kill）" ;;
     esac
     [[ -n "$HYPOTHESIS" ]] || die "spike needs --hypothesis"
-    [[ -z "$DURATION" || "$DURATION" =~ ^[0-9]+$ ]] || die "bad --duration-min: $DURATION（非负整数）"
+    [[ -z "$DURATION" || "$DURATION" =~ ^[0-9]+$ ]] || die "bad --duration-min: ${DURATION}（非负整数）"
     if ! obj="$(python3 -c '
 import json, sys
 from datetime import datetime, timezone

@@ -244,18 +244,19 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
   const e = entry || {};
   const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
   const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
+  const e2eCmd = typeof e.e2e_cmd === 'string' ? e.e2e_cmd : '';
   const lines = [
     `risk: ${e.risk || 'low'}`,
     `tags: ${tags}`,
     '',
     `# feature ${e.id} — ${e.title || ''}`,
     '',
-    '## entry 全文（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
+    '## 目标与验收（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
     ...(Array.isArray(e.steps) && e.steps.length
       ? ['- steps:'].concat(e.steps.map((s) => `  - ${s}`))
       : ['- steps:（无）']),
-    `- test_cmd: \`${testCmd}\``,
-    ...(e.e2e_cmd ? [`- e2e_cmd: \`${e.e2e_cmd}\``] : ['- e2e_cmd: （无 → commit trailer 记 `E2E: n/a`）']),
+    `- test_cmd: \`${testCmd}\`（commit trailer: \`Test-Cmd: ${testCmd}\`）`,
+    ...(e2eCmd ? [`- e2e_cmd: \`${e2eCmd}\`（commit trailer: \`E2E: pass ${e2eCmd}\`）`] : ['- e2e_cmd: （无；commit trailer: `E2E: n/a`）']),
     ...(Array.isArray(e.paths) && e.paths.length ? [`- paths: ${e.paths.join(', ')}`] : []),
     ...(Array.isArray(e.whitelist) && e.whitelist.length ? [`- whitelist: ${e.whitelist.join(', ')}`] : []),
     ...(e.spec_sync ? [`- spec_sync: ${JSON.stringify(e.spec_sync)}`] : []),
@@ -264,17 +265,11 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false } = 
     ...(e.spec_path ? [`- spec_path: ${e.spec_path}`] : []),
     ...(paradigmReview ? ['- paradigm_review: true（bug-memory.md 范式保底检索命中 → 开工必读其教训段，防控件范式类复发）'] : []),
     '',
-    '## 环境输入（开工仪式见 .claude/agents/socai-executor.md）',
+    '## 环境（开工仪式见 .claude/agents/socai-executor.md）',
     `- 仓目录: ${cwd}`,
     `- 分支: socai/${slug}`,
     `- repo-notes: .socai/${slug}/repo-notes.md（开工必读；收工追加 ≤10 行）`,
     `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码）`,
-    '',
-    '## 验收命令（commit 前真跑，全绿才许 commit）',
-    `- test_cmd: \`${testCmd}\`（commit trailer \`Test-Cmd: ${testCmd}\`）`,
-    ...(e.e2e_cmd
-      ? [`- e2e_cmd: \`${e.e2e_cmd}\`（commit trailer \`E2E: pass ${e.e2e_cmd}\`）`]
-      : ['- e2e_cmd: 无（commit trailer 记 `E2E: n/a`）']),
     '',
   ];
   return lines.join('\n');
