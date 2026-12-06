@@ -3294,10 +3294,13 @@ test('reviewFeature: deltaBase → diff 只取增量 + prompt 含「只审增量
   assert.equal(calls[0].opts.timeoutMs, wantTimeoutMs, '超时按增量 diff 行数算');
 });
 
-test('reviewFeature: runner throw → 返回 {ok:false, infra:true}（不 throw）+ jsonl 多一条 infra 事件', async () => {
+test('reviewFeature: runner throw → 返回 {ok:false, infra:true}（不 throw）+ verdict 文件重写 {ok:false}（B1：stale APPROVE 不残留给 review-done 消费）+ jsonl 多一条 infra 事件', async () => {
   const { dir, base, head } = mkDiffRepo();
   const logRoot = mkTmp('socai-batch-rv-log4-');
   const runId = startRun(logRoot, 'rv4');
+  const verdictPath = path.join(dir, '.socai', 'rv4', '.review', 'rv-entry4.json');
+  mkdirSync(path.dirname(verdictPath), { recursive: true });
+  writeFileSync(verdictPath, JSON.stringify(VERDICT_APPROVE)); // 上轮遗留 APPROVE——本轮 reviewer 挂最危险
   const r = await reviewFeature({
     slug: 'rv4',
     entry: { id: 'rv-entry4', risk: 'low' },
@@ -3315,7 +3318,35 @@ test('reviewFeature: runner throw → 返回 {ok:false, infra:true}（不 throw�
   assert.equal(evs[0].feature, 'rv-entry4', 'feature 归属');
   assert.equal(evs[0].origin, 'batch', 'origin:batch');
   assert.equal(evs[0].error, 'boom', 'error = 原始 message');
-  assert.equal(existsSync(path.join(dir, '.socai', 'rv4', '.review', 'rv-entry4.json')), false, 'infra 不写 verdict 文件');
+  assert.deepEqual(JSON.parse(readFileSync(verdictPath, 'utf8')), { ok: false, reason: 'review_unavailable' },
+    'stale APPROVE 被替换（不重写则 review-done 无条件读到旧值）');
+  assert.equal(parseReviewVerdict(readFileSync(verdictPath, 'utf8')).ok, false,
+    '盘上内容 parseReviewVerdict 必败 → review-done 走 review_unavailable/review_retry 通道');
+});
+
+test('reviewFeature: git diff 失败（坏 ref）→ {ok:false, infra:true, reason} + verdict 文件同样重写 {ok:false}（B1 另一 infra 路径）', async () => {
+  const { dir, base } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log4c-');
+  const runId = startRun(logRoot, 'rv4c');
+  const verdictPath = path.join(dir, '.socai', 'rv4c', '.review', 'rv-entry4c.json');
+  mkdirSync(path.dirname(verdictPath), { recursive: true });
+  writeFileSync(verdictPath, JSON.stringify(VERDICT_APPROVE));
+  let runnerCalls = 0;
+  const r = await reviewFeature({
+    slug: 'rv4c',
+    entry: { id: 'rv-entry4c', risk: 'low' },
+    base,
+    head: 'deadbeef'.repeat(5), // 不存在的 sha → git diff 非零
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+    hooks: { runAgent: async () => { runnerCalls += 1; return { content: 'unreachable' }; } },
+  });
+  assert.deepEqual({ ok: r.ok, infra: r.infra }, { ok: false, infra: true });
+  assert.match(r.reason, /git diff .* 失败/);
+  assert.equal(runnerCalls, 0, 'diff 就失败，reviewer 不该被调');
+  assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'infra').length, 0, 'diff 失败不记 infra 事件（runner 没跑，既有口径）');
+  assert.deepEqual(JSON.parse(readFileSync(verdictPath, 'utf8')), { ok: false, reason: 'review_unavailable' },
+    'stale APPROVE 同样被替换（防坏 ref 时旧 verdict 被消费）');
 });
 
 test('reviewFeature: executor 与 reviewer 同模型族 → theaterRisk true + stderr 一行 THEATER_RISK=1（不阻塞，ok 仍 true）', async () => {
@@ -3676,10 +3707,12 @@ const CONFLICT_LIST = [
  *     另一个主仓写者，不是 executor 行为）
  *   - sleepMs {id: ms}：该 entry 的 mock 开跑先睡指定毫秒（run-loop-parallel：拉开 spawn 时长，
  *     让两条 spawn 区间可判重叠；串行实现下区间必然错开）
+ *   - content (id, isFixer) => string：自定义写进白名单文件的内容（缺省 `${id}\n`）——
+ *     B2 用例靠它造「executor 大 diff（>300 行进审）→ fixer 缩回阈值内」的复审逃逸场景
  * calls 记录 {id, t0, t1, ...}——t0=runAgent 进入、t1=干活完成（真并发判重叠的直接证据；
  * throw 路径无 t1）
  */
-function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null, reviewer = null } = {}) {
+function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null, reviewer = null, content = null } = {}) {
   const calls = [];
   let reviewNth = 0;
   return {
@@ -3736,13 +3769,13 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
       const cwd = opts.cwd;
       const entry = list.find((e) => e.id === id);
       const file = entry.whitelist[0];
+      const isFixer = /^# fixer /m.test(prompt);
       mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true }); // 白名单含子目录（auth/a.ts）时先建目录
-      writeFileSync(path.join(cwd, file), drift && id === drift.entry ? drift.worktreeContent : `${id}\n`);
+      writeFileSync(path.join(cwd, file), content ? content(id, isFixer) : drift && id === drift.entry ? drift.worktreeContent : `${id}\n`);
       const gitIn = (args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
       if (gitIn(['add', file]).status !== 0) throw new Error(`mock git add ${file} 失败`);
       // 铁律 3「一 feature 最终一 commit」：fixer 轮在 executor commit 上 amend（否则翻的是空 diff 的
       // 叠层 commit——cherry-pick 报「now empty, possibly due to conflict resolution」→ merge 段误判）。
-      const isFixer = /^# fixer /m.test(prompt);
       const commitArgs = isFixer
         ? ['commit', '--amend', '--no-edit']
         : ['commit', '--allow-empty', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a'];
@@ -4339,4 +4372,60 @@ test('run loop review: entry.risk:high 而 is-high-risk 低 → verify next:next
   assert.equal(reviews.length, 1, 'entry.risk:high → 仍 review');
   assert.equal(reviews[0].verdict, 'APPROVE');
   assert.equal(events.filter((e) => e.type === 'merge').length, 1);
+});
+
+test('run loop review B1 stale: round2 reviewer 挂 → verdict 文件被重写 {ok:false} → review-done 不吃 round1 CONCERNS（不吃 stale 白烧 fixer cap）', async (t) => {
+  const fx = mkRunFixture(t, { list: REV_LIST });
+  const hooks = mkLoopHooks(fx, REV_LIST, { reviewer: [VERDICT_BLOCKER, 'throw'] });
+  const { code, err } = await runLoop(fx, hooks, { json: true });
+  assert.match(err, /review_unavailable/, 'round2 走 unavailable 通道（stale CONCERNS 被消费则此处是 fixer_exhausted）');
+  assert.doesNotMatch(err, /fixer_exhausted/, '不吃 stale → 不白烧 fixer cap');
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  const reviews = events.filter((e) => e.type === 'review');
+  assert.deepEqual(
+    reviews.map((e) => `${e.verdict}:${e.next}`),
+    ['CONCERNS:fixer', 'unavailable:review_retry', 'unavailable:next'],
+    'round1 真审 CONCERNS → round2/3 挂 → unavailable×2（B1 旧行为 round2 读盘上旧 CONCERNS → fixer×N）',
+  );
+  assert.deepEqual(
+    events.filter((e) => e.type === 'fixer').map((e) => e.attempts),
+    [1],
+    '只烧 round1 那一轮 fixer',
+  );
+  assert.equal(
+    readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'rev-a.json'), 'utf8'),
+    JSON.stringify({ ok: false, reason: 'review_unavailable' }),
+    '盘上 verdict 终态 = unavailable 占位（stale 已被替换）',
+  );
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, 'I12 口径：unavailable×2 → carry ⚠️ → run 照常 merge');
+  assert.equal(code, 1, 'finish done 被 ⚠️ carry 拒（既有 I4，run 透传）');
+});
+
+test('run loop review B2 逃逸: 低 risk 大 diff 进审 → blocker fixer 缩 diff → verify next:next 仍必须 delta 复审（不许直接 merge）', async (t) => {
+  const list = [{ id: 'esc-a', title: 'a', steps: ['esc-a step'], test_cmd: checkCmd('esc.ts', 'esc-a'), risk: 'low', whitelist: ['esc.ts'], spec_sync: { exempt: 'tooling' }, tags: ['rev'], passes: false }];
+  const fx = mkRunFixture(t, { list });
+  const BIG = `esc-a\n${'filler\n'.repeat(320)}`; // 321 行 > 300 → verify risk.high 进审；首行含 needle 过 test_cmd
+  const hooks = mkLoopHooks(fx, list, {
+    reviewer: [VERDICT_BLOCKER, VERDICT_APPROVE],
+    content: (id, isFixer) => (isFixer ? `${id}\n` : BIG), // fixer 把 diff 缩回阈值内
+  });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  const gates = events.filter((e) => e.type === 'gate');
+  assert.equal(gates[0].risk.high, true, '首审由 diff>300 行触发（feature_list 无 risk:high）');
+  assert.equal(gates[0].next, 'review');
+  assert.equal(gates[1].next, 'next', 'fixer 缩 diff 后 verify 判 next——复入复审靠 run 记「上轮判 blocker」，非 verify 口径');
+  const reviews = events.filter((e) => e.type === 'review');
+  assert.equal(reviews.length, 2, 'fixer 后仍复审（B2 旧行为：verify next:next → break → 直接 merge，零复审）');
+  assert.equal(reviews[0].next, 'fixer');
+  assert.equal(reviews[0].verdict, 'CONCERNS');
+  assert.equal(reviews[1].verdict, 'APPROVE');
+  assert.equal(reviews[1].delta, 1, '复审是 delta（上轮 review head 为基准）');
+  const revCalls = hooks.calls.filter((c) => c.reviewer);
+  assert.equal(revCalls.length, 2);
+  assert.match(revCalls[1].prompt, /增量审查约束/, '复审带「只审增量」约束');
+  assert.equal(revCalls[1].prompt.includes(reviews[0].head), true, '复审 diff 起点 = 上轮 review 事件 head（verify 不出 delta_base 时 run 侧同口径自取）');
+  assert.deepEqual(events.filter((e) => e.type === 'fixer').map((e) => e.attempts), [1]);
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, '复审 APPROVE → 才许 merge');
 });

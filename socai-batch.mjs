@@ -563,6 +563,19 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}
 }
 
 /**
+ * infra 路径的 verdict 占位落盘（fixer 轮 B1 stale-verdict）：本轮没产出真 verdict 也必须**重写**
+ * .socai/<slug>/.review/<feature>.json——review-done 无条件读该文件，上轮遗留的 APPROVE/CONCERNS
+ * 不替换就会被本轮消费（旧 CONCERNS 白烧 fixer cap；旧 APPROVE 让新 diff 未审即 merge）。
+ * 写 {ok:false, reason:'review_unavailable'} 使 parseReviewVerdict 失败 → review-done 走既有
+ * I12 review_unavailable/review_retry 通道（不计 infra_fails 不 STOP）。
+ */
+function writeUnavailableVerdict(ledger, slug, feature) {
+  const dir = path.join(ledger, '.socai', slug, '.review');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${feature}.json`), JSON.stringify({ ok: false, reason: 'review_unavailable' }));
+}
+
+/**
  * reviewFeature（review-adapter）：executor 收工后对本 feature 的 diff 做跨模型 diff-review。
  * 构建逻辑复用 socai-call 的 diff-review（模板 / capDiff 截断 / adaptiveReviewTimeoutSec 自适应预算），
  * runner 约定同 spawnFeature（hooks.runAgent 优先，注入测不真调 backend）。
@@ -572,7 +585,8 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}
  *    不消费（消费决策在 review-done）；模型没按契约给围栏 → 文件写 {ok:false, reason}；
  *  - ledgerCwd：账本锚（缺省 = repo）。git 面可跑 worktree（repo=worktree），verdict 账本面仍走主仓
  *    cwd——与 review-done --cwd 口径一致（verify/review-done --repo 同款），否则机械闭环静默断；
- *  - 模型挂（runner throw）→ infra 事件（where:review）+ {ok:false, infra:true}，不 throw；
+ *  - 模型挂（runner throw）/ git diff 失败 → {ok:false, infra:true} 不 throw，且 verdict 文件重写
+ *    unavailable 占位（B1 stale：上轮 APPROVE/CONCERNS 不许留给本轮 review-done 消费）；
  *  - executor 与 reviewer 同模型族 → stderr 一行 THEATER_RISK=1（非阻塞告警，结果照常返回）。
  * @returns {{ok:true, verdict, theaterRisk}|{ok:false, reason, theaterRisk}|{ok:false, infra:true, reason?}}
  */
@@ -587,6 +601,7 @@ export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, 
   const g = spawnSync('git', ['-C', repo, 'diff', range], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   if (g.status !== 0) {
     const tail = (g.stderr || '').trim().split('\n').slice(-3).join(' ');
+    writeUnavailableVerdict(ledger, slug, e.id); // B1：diff 失败也重写——防坏 ref 时上轮 verdict 被消费
     return { ok: false, infra: true, reason: `git diff ${range} 失败 (exit ${g.status}): ${tail}` };
   }
   const diffText = capDiff(g.stdout);
@@ -616,6 +631,7 @@ export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, 
     const fail = e2 instanceof Error ? e2 : new Error(String(e2));
     logEvent('infra', { schema: 2, origin: 'batch', feature: e.id, where: 'review', error: fail.message },
       { slug, cwd: repo, env, err });
+    writeUnavailableVerdict(ledger, slug, e.id); // B1：模型挂也重写——同 run round2 挂不许吃 round1 旧 verdict
     return { ok: false, infra: true };
   }
   logEvent('spawn', {
@@ -2730,6 +2746,13 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
   // --parallel N 时波内全部 entry 的本段同时发起（Promise.all，各自 worktree/prompt/spawn）；
   // --parallel 1 单元素，与串行同一条代码路径。不改 runVerify/spawn 语义——并行只是编排面扇出。
   // 返回 {ok:true}（验证过、待 merge）| {infra:true}（spawn 失败一次，波内累计）| {stop:{reason,feature}}。
+  // verify delta_base 同口径（fixer 轮 B2）：jsonl 里本 feature 上轮 review 事件 head——verify 只在
+  // next:'review' 时算它（1671-1677），fixer 缩 diff 后 next:'next' 无输出，复审入口就在 run 侧自取。
+  // head 与当前相同则不用（delta diff 会为空，与 verify 回落批基线全量审同口径）。
+  const priorReviewHead = (id, head) => ((readEvents(env, opts.slug) || [])
+    .filter((e) => e.type === 'review' && e.feature === id
+      && typeof e.head === 'string' && e.head && e.head !== head)
+    .pop() || {}).head;
   const stopOf = (entry) => (reason) => ({ stop: { reason, feature: entry.id } });
   const runEntrySpawn = async (entry, batchBase) => {
     const stop = stopOf(entry);
@@ -2763,6 +2786,9 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       branch: worktreeBranch(opts.slug, entry.id),
       ledgerDir: slugDir,
     }));
+    // B2 复审记忆：上轮 review 判 blocker（next:fixer）→ 置位——fixer 缩 diff 后 verify next:'next'
+    // 也不许逃复审（spec：blocker→fixer→delta 复审）。review 过（next）即复位。
+    let reviewFixPending = false;
     for (;;) {
       // f3 spawn executor / fixer（throw 一律 INFRA——真假由计数与封顶兜，循环里不判读）
       try {
@@ -2788,16 +2814,21 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
         continue; // 回 f4：fixer 产物再过一轮 verify（prompt 已换）
       }
-      // f6 review 轮（run-loop-review-fixer）：verify 判 review（is-high-risk / diff>300 行）或 entry.risk==='high'
-      // → reviewFeature（跨模型 diff-review，git 面=worktree、verdict 账本=主仓 cwd）→ runReviewDone 消费
-      // （blocker→fixer / unavailable→review_retry / 无 blocker→next）。run 不加判断：决策全部读 review-done
-      // stdout 的 next；reviewFeature ok:false（模型挂 / 围栏坏）也照交 review-done——unavailable 由它判（I12：
-      // 不计 infra_fails 不 STOP）。THEATER_RISK 只在 reviewFeature 内打 stderr，不阻塞。
-      if (v.next === 'review' || entry.risk === 'high') {
-        // verify 已算上轮 review head（delta 复审）；无上轮时 verify 回落 delta_base=base——
+      // f6 review 轮（run-loop-review-fixer）：verify 判 review（is-high-risk / diff>300 行）或
+      // entry.risk==='high' 或上轮 review 判 blocker（reviewFixPending，B2：fixer 缩 diff 后 verify
+      // next:'next' 也不许逃复审）→ reviewFeature（跨模型 diff-review，git 面=worktree、verdict 账本=主仓
+      // cwd）→ runReviewDone 消费（blocker→fixer / unavailable→review_retry / 无 blocker→next）。run 不加
+      // 判断：决策全部读 review-done stdout 的 next；reviewFeature ok:false（模型挂 / 围栏坏 / diff 失败）
+      // 也照交 review-done——其已把 verdict 文件重写 unavailable 占位（B1 stale），unavailable 由 review-done
+      // 判（I12：不计 infra_fails 不 STOP）。THEATER_RISK 只在 reviewFeature 内打 stderr，不阻塞。
+      if (v.next === 'review' || entry.risk === 'high' || reviewFixPending) {
+        // verify 只在 next:'review' 时算 delta_base（上轮 review head）；无上轮回落 base——
         // base 原样当 deltaBase 会让首审吃「接续审」假约束（reviewFeature 对 deltaBase 真值即加增量节），
         // 故 ===batchBase 归一为全量（与 verify「无 delta 回落批基线全量审」同口径）。
+        // B2：fixer 缩 diff 后 verify next:'next' 无 delta_base 输出 → run 侧按 verify 同口径自取
+        // 上轮 review 事件 head（无上轮 / head 同当前 → undefined = 全量审）。
         let deltaBase = v.delta_base && v.delta_base !== batchBase ? v.delta_base : undefined;
+        if (!deltaBase) deltaBase = priorReviewHead(entry.id, git(['rev-parse', 'HEAD'], wt, env).stdout.trim());
         let rv = null;
         let rd = null;
         for (;;) {
@@ -2814,13 +2845,14 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         if (rd.next === 'fixer') {
           // blocker → fixer prompt（attempt 真源 = blocker 类 fixer 事件，post-log 无 +1——review-done
           // 已先落本轮事件，其 reviewAttempts = 事件数恰为本轮轮号；封顶判在 review-done，run 不重复计数）
-          // → 回 f3：spawn fixer → f4 verify →（gate 红走 f5 双通道 / 过了再进本段 delta 复审——
-          // verify 已按上轮 review head 算 delta_base）。
+          // → 回 f3：spawn fixer → f4 verify →（gate 红走 f5 双通道 / 过了再进本段 delta 复审）。
+          reviewFixPending = true; // B2：fixer 后无论 verify 口径如何（diff 缩回阈值内→next:next 也算）必须 delta 复审
           const attempt = countFixerEvents(env, opts.slug, entry.id, 'review');
           promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
           writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, { reason: rd.reason, gates: [], review: rv.verdict }, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
           continue;
         }
+        reviewFixPending = false; // review 过（next）→ 可合并
       }
       break; // 低风险不审（直接 merge）/ review 过（next）→ 可合并
     }
