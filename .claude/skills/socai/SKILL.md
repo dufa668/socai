@@ -36,7 +36,7 @@ description: >-
    - `repo-notes.md`：≤60 行：目录图/跑测法/坑/不变量。
    - `00-master.md` 只留意图，**不在 00-master 含批次清单**。`NN-<topic>.spec.md` 可选：risk:high 写不下才写，路径放 entry `spec_path`，executor 只读本批。
    - `plans/<phase>/feature_list.json` 已存在 → cp 到 `.socai/<slug>/` 并快照 orig + 跑 validator，`00-master.md` 同 cp；编排者不 Read plan 正文。
-4. **validator 门**：`node .claude/skills/socai/_runtime/feature-list.mjs .socai/<slug>/feature_list.json`——**validator 非 0 不得进 executor**（auto 不跳）；auto 非 trivial 无合法 JSON → **STOP，不降级 markdown**。
+4. **validator 门**：`node .claude/skills/socai/_runtime/feature-list.mjs .socai/<slug>/feature_list.json`——**validator 非 0 不得进 executor**（auto 不跳）；auto 非 trivial 无合法 JSON → **STOP，不降级 markdown**（可选 `socai-batch doctor --slug <slug>` 快检五件套）。
 5. executor 模式三选一记 progress（config `roles.executor`/`SOCAI_EXECUTOR_BACKEND`）：**原生**（无外部 backend → 宿主表 spawn）/ **cursor-host**（`backend=cursor` 且 `host=cursor` → Task spawn 显式 model，不走 CLI）/ **外部**（外部 backend 或 cursor 宿主非 Cursor → cursor-cli 走 `socai-call exec`，带 `--slug <slug>`）。attended → yes 闸门；auto → 直接进。
 6. 日志：`RUNLOG=.claude/skills/socai/_runtime/run-log.sh`，缺则 `$SOCAI_HOME/runtime/run-log.sh`；`bash "$RUNLOG" start --slug <slug> --goal … --host …` → `… snapshot-plans --slug <slug> --from .socai/<slug>`（*.prompt.md）→ 必记 `… event --slug <slug> --type recall --json '{"status":"ok|degraded|no-hit",…}'`。中断须 finish 清 `current/`。
 

@@ -1065,7 +1065,7 @@ export async function runVerify(opts, { env, out, err }) {
     }
 
     // 3. hack-count 已砍（2026-12-03）：0/72 零拦截纯摩擦（report gate_effectiveness 实算）。
-    //    脚本留在 socai-run/references/gates/ 供目标仓 /socai-run 按需用，verify 不再跑。
+    //    脚本留在 socai-run/references/gates/ 供目标仓 /socai 按需用，verify 不再跑。
 
     // 4. spec-sync（specs/ 存在才跑；exempt 记 exempt）
     if (!fail) {

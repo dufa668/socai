@@ -1,6 +1,6 @@
 // text-budget.test.mjs — bud-text-budget-script：字节预算 check() + warn/fail CLI 行为契约
 // 跑法：node --test test-fixtures/text-budget.test.mjs
-// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 4 = 现状大面积超预算）。
+// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over 键集合 ⊆ {desc:max, sum:specs}）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -151,22 +151,24 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over.length ≥ 2；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over ⊆ {desc:max, sum:specs}；warn 模式 CLI exit 0', () => {
   const result = check(repoRoot, BUDGETS);
-  assert.equal(result.ok, false);
-  // ≥4 → ≥3：socai-plan 改 JSON-first 后 tier:2 回预算内；≥3 → ≥2：pru-agents-md-descriptions
-  // 把 AGENTS/desc/tier:0 剪进预算，常驻税 over 清零，只剩 desc:max（休眠 socai-attack 760B，
-  // 不在 whitelist 不可剪）与 sum:specs 两条遗留 warn。
-  assert.ok(result.over.length >= 2, `over=${result.over.length}`);
+  // 语义化（原 ≥2 计数随遗留清零会假红）：over 只允许这两类键——允许清零后变少，
+  // 不允许冒出第三类超限。sum:specs 硬预算由后续 entry 收，此处暂列遗留。
+  const ALLOWED = new Set(['desc:max', 'sum:specs']);
+  const strays = result.over.filter((o) => !ALLOWED.has(o.key));
+  assert.deepEqual(strays, [], `冒出第三类超限: ${strays.map((o) => o.key).join(',')}`);
   for (const o of result.over) {
-    assert.equal(typeof o.key, 'string');
     assert.equal(typeof o.bytes, 'number');
     assert.equal(typeof o.budget, 'number');
     assert.ok(o.bytes > o.budget);
   }
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 2);
+  assert.equal(
+    (cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length, result.over.length,
+    'CLI WARN 行数应与 check().over 一一对应',
+  );
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {

@@ -545,7 +545,7 @@ test('socai-call detectPlanReviewEarlyStop：结论行裁决 vs 模板回显', (
   assert.equal(maCall.detectPlanReviewEarlyStop('- 结论：第一关不通过 → SPIKE_REQUIRED'), true);
   assert.equal(maCall.detectPlanReviewEarlyStop('报告\n- 结论：SPIKE_REQUIRED（方向未证）'), true);
   assert.equal(maCall.detectPlanReviewEarlyStop(
-    '计划审核：x\n- 方向与更简解：✅\n- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED\n- 下一步：通过 → /socai-run；SPIKE_REQUIRED → /socai-spike',
+    '计划审核：x\n- 方向与更简解：✅\n- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED\n- 下一步：通过 → /socai；SPIKE_REQUIRED → /socai-spike',
   ), false, '模板选项枚举回显不算早停');
   assert.equal(maCall.detectPlanReviewEarlyStop('- 结论：通过'), false);
   assert.equal(maCall.detectPlanReviewEarlyStop(''), false);

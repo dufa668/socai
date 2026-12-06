@@ -1,16 +1,10 @@
 ---
 name: socai-attack
 description: >-
-  Use /socai-attack to review batch plans or batch execution results for long tasks.
-  Two modes: plan (direction-first two-layer dims: direction & fatal-assumption
-  gate first, then dependency / verification / irreversibility) and batch
-  (tests, logs, UI traversal, network, connectivity, process survival, e2e,
-  architecture properties, anti-whack-a-mole, report-vs-diff cross-audit,
-  adversarial closure). Assume the fix/report is wrong; separate currently-green,
-  batch-closed, phase-root-cause, and SSOT-reproducible.
-  Use when the user invokes /socai-attack, or asks to review a plan or batch N.
-  Not the built-in /review (Bugbot/Security). Trigger terms: review计划,
-  审核批次, 检查执行结果, 看看log, 遍历页面, 对抗式review, 真的修好了吗.
+  Cross-model plan review for the /socai pipeline (plans only, not diffs):
+  two-layer five-dim audit, first gate = direction & fatal-assumption with
+  SPIKE_REQUIRED early stop. Flow: run socai-call plan-review; on failure fall
+  back to the session model. Triggers: /socai-attack, review计划, 审核 plan, 审计划.
 disable-model-invocation: true
 ---
 
@@ -44,3 +38,5 @@ disable-model-invocation: true
 ```
 
 bug 签名：`references/bug-signatures.md`。
+
+> 模式 2（batch 十维审查）已退役——diff 审查走 socai-reviewer subagent，历史见 commit 8ad2c75。

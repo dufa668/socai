@@ -9,7 +9,7 @@
 #
 # 行为：
 # - 始终跑：invariant 守卫（静态跨层检查）+ hack 计数（无 spec 指针时 warn-only）+ contract 改动检查
-# - 有 .lt-current 指针时（socai-run commit 前写）：额外跑 文件白名单 + 先行 test
+# - 有 .lt-current 指针时（/socai commit 前写）：额外跑 文件白名单 + 先行 test
 # - .lt-current 格式（KEY=VALUE，每行一条）：
 #     SPEC=plans/<phase>/NN-<topic>.spec.md
 #     MASTER=plans/<phase>/00-master.md

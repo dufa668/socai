@@ -257,7 +257,7 @@ export function buildPlanReviewPrompt(masterPath, specPaths = []) {
     '- 验证真值力：✅ / ❌（…）',
     '- 不可逆/高危边界：✅ / ❌ / N/A（…）',
     '- 结论：通过 / 需修订（具体建议）/ SPIKE_REQUIRED',
-    '- 下一步：通过 → /socai-run；需修订 → 回 /socai-plan；SPIKE_REQUIRED → /socai-spike',
+    '- 下一步：通过 → /socai；需修订 → 修订 plan（socai-batch plan-revise）；SPIKE_REQUIRED → /socai-spike',
     '',
     '只输出这份报告。',
   ].join('\n');

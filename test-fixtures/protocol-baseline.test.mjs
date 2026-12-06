@@ -267,6 +267,7 @@ test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删�
     }
     assert.ok(p.includes('第一关不通过'), 'prompt 缺「第一关不通过」早停锚点');
     assert.ok(p.includes('SPIKE_REQUIRED'), 'prompt 缺 SPIKE_REQUIRED 早停锚点');
+    assert.ok(p.includes('plan-revise'), 'prompt 下一步行缺 plan-revise 修订通道（须与 attack SKILL 同文案）');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -275,6 +276,7 @@ test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删�
   for (let i = 0; i < PLAN_REVIEW_DIMS.length; i++) {
     assert.ok(attack.includes(PLAN_REVIEW_DIMS[i]), `attack 模式1 缺维度镜像 ${PLAN_REVIEW_DIMS[i]}`);
   }
+  assert.ok(attack.includes('plan-revise'), 'attack SKILL 下一步行缺 plan-revise 镜像（下一步行与 prompt 任一侧漂移由这里抓）');
   for (const gone of ['架构层归属', '现状拓扑', '批次大小']) {
     assert.ok(!attack.includes(gone), `attack 仍含被删维度 ${gone}`);
   }
