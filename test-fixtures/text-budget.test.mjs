@@ -1,6 +1,6 @@
 // text-budget.test.mjs — bud-text-budget-script：字节预算 check() + warn/fail CLI 行为契约
 // 跑法：node --test test-fixtures/text-budget.test.mjs
-// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 7 = 现状大面积超预算）。
+// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over.length ≥ 4 = 现状大面积超预算）。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -151,10 +151,10 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over.length ≥ 7；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over.length ≥ 4；warn 模式 CLI exit 0', () => {
   const result = check(repoRoot, BUDGETS);
   assert.equal(result.ok, false);
-  assert.ok(result.over.length >= 7, `over=${result.over.length}`);
+  assert.ok(result.over.length >= 4, `over=${result.over.length}`);
   for (const o of result.over) {
     assert.equal(typeof o.key, 'string');
     assert.equal(typeof o.bytes, 'number');
@@ -163,7 +163,7 @@ test('真仓 smoke：check(仓库根) over.length ≥ 7；warn 模式 CLI exit 0
   }
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 7);
+  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 4);
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
@@ -174,6 +174,13 @@ test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru
     const bytes = Buffer.byteLength(readFileSync(path.join(repoRoot, rel), 'utf8'));
     assert.ok(bytes <= budget, `${rel}=${bytes}B 超预算 ${budget}B`);
   }
+});
+
+test('真仓编排者 SKILL.md 字节预算：≤8192B（SOCAI_SKILL_SLIM 剪枝红线——机器行为散文改命令引用）', () => {
+  const bytes = Buffer.byteLength(
+    readFileSync(path.join(repoRoot, '.claude/skills/socai/SKILL.md'), 'utf8'),
+  );
+  assert.ok(bytes <= 8192, `.claude/skills/socai/SKILL.md=${bytes}B 超预算 8192B`);
 });
 
 test('runCli(argv) 可直接调用：返回 exit code（真仓 cwd 下 --fail → 1）', () => {
