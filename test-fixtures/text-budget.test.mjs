@@ -1,9 +1,9 @@
 // text-budget.test.mjs — bud-text-budget-script：字节预算 check() + warn/fail CLI 行为契约
 // 跑法：node --test test-fixtures/text-budget.test.mjs
-// fixture 仓 hermetic（tmpdir），真仓只做只读 smoke（over 键集合 ⊆ {desc:max, sum:specs}）。
+// fixture 仓 hermetic（tmpdir）；真仓已零超限（spe-budget-lock 收口）——任何新超限即红。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -151,24 +151,16 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over ⊆ {desc:max, sum:specs}；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over.length === 0（零 warn，新超限即红）；CLI exit 0 且无输出', () => {
   const result = check(repoRoot, BUDGETS);
-  // 语义化（原 ≥2 计数随遗留清零会假红）：over 只允许这两类键——允许清零后变少，
-  // 不允许冒出第三类超限。sum:specs 硬预算由后续 entry 收，此处暂列遗留。
-  const ALLOWED = new Set(['desc:max', 'sum:specs']);
-  const strays = result.over.filter((o) => !ALLOWED.has(o.key));
-  assert.deepEqual(strays, [], `冒出第三类超限: ${strays.map((o) => o.key).join(',')}`);
-  for (const o of result.over) {
-    assert.equal(typeof o.bytes, 'number');
-    assert.equal(typeof o.budget, 'number');
-    assert.ok(o.bytes > o.budget);
-  }
+  // 遗留 desc:max 已由 1f74ce9 清零——真仓应零超限；再冒任何超限（含曾豁免两键）都照红。
+  assert.equal(
+    result.over.length, 0,
+    `真仓出现新超限: ${result.over.map((o) => `${o.key}=${o.bytes}>${o.budget}`).join(', ')}`,
+  );
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.equal(
-    (cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length, result.over.length,
-    'CLI WARN 行数应与 check().over 一一对应',
-  );
+  assert.equal(cli.stdout, '', '零超限 → CLI 无 WARN 行');
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
@@ -259,4 +251,39 @@ test('真仓 docs/socai-guide.md ≤8192B + attempts 口径迁 eval-baseline（p
   for (const gone of ['## 前身（已删除）', '## 各文件角色', '## 三条设计原理', '## 瘦身细则']) {
     assert.ok(!guide.includes(gone), `guide 复述节应已删：${gone}`);
   }
+});
+
+// --- spe-budget-lock：预算锁——已达标预算钉成真仓断言（SSOT 数字 + 实测字节双咬） ---
+// test-first 特殊序：断言对已达标真仓应绿；「红」只来自先咬（临时错误阈值）验证有牙后放行。
+
+test('真仓预算锁：tier:2（休眠 skill 正文+references 合计）≤20480B + SSOT 数字未松绑', async () => {
+  assert.equal(BUDGETS.find((b) => b.key === 'tier:2').budget, 20480, 'BUDGETS 的 tier:2 预算被改松');
+  const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
+  const bytes = collect(repoRoot).by_tier[2];
+  assert.ok(bytes <= 20480, `tier:2=${bytes}B 超预算 20480B`);
+});
+
+test('真仓预算锁：sum:specs（specs/**/*.md 合计）≤40960B + SSOT 数字未松绑', async () => {
+  assert.equal(BUDGETS.find((b) => b.key === 'sum:specs').budget, 40960, 'BUDGETS 的 sum:specs 预算被改松');
+  const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
+  const bytes = collect(repoRoot).files
+    .filter((f) => /^specs\/.*\.md$/.test(f.path))
+    .reduce((s, f) => s + f.bytes, 0);
+  assert.ok(bytes <= 40960, `sum:specs=${bytes}B 超预算 40960B`);
+});
+
+test('真仓预算锁：gates/README.md ≤2048B（经 inventory 口径）+ SSOT 数字未松绑', async () => {
+  const KEY = 'path:.claude/skills/socai-run/references/gates/README.md';
+  assert.equal(BUDGETS.find((b) => b.key === KEY).budget, 2048, 'BUDGETS 的 gates/README.md 预算被改松');
+  const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
+  const bytes = collect(repoRoot).files.find((f) => f.path === KEY.slice(5))?.bytes ?? 0;
+  assert.ok(bytes <= 2048, `gates/README.md=${bytes}B 超预算 2048B`);
+});
+
+test('真仓预算锁：.claude/skills/ 目录集恰为 5 技能（新增/改名目录即红）', () => {
+  const dirs = readdirSync(path.join(repoRoot, '.claude/skills'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  assert.deepEqual(dirs, ['socai', 'socai-attack', 'socai-plan', 'socai-run', 'socai-spike']);
 });
