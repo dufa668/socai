@@ -32,7 +32,8 @@
  ├─ 2. 校验：feature-list.mjs validator + socai-batch doctor（非 0 = 计划未完成，不进 run）
  ├─ 3. 跑：socai-batch run --slug <slug> —— 波循环：ready-set → 每 entry 独立 worktree spawn
  │        executor backend → verify 机械 gate → fixer ≤3 轮 → cherry-pick 合入任务分支；
- │        四停点 exit 1 留证（fixer 满 3 / INFRA≥2 / MERGE_CONFLICT / 产物验收失败）；
+ │        六停点 exit 1 留证（fixer 满 3 / INFRA≥2 / MERGE_CONFLICT / 产物验收失败 /
+ │          波末 wave_cmd 全量门非 0 → WAVE_GATE_FAILED:<n>，cherry-pick 不回滚 / review_waves 阶段审 blocker → REVIEW_CHECKPOINT:<n>，检查点非门）；
  │        attended = --max-waves 1 看状态卡再跑，auto 不带直接跑到底
  └─ 4. 报告：socai-batch report --slug <slug> --json，对照 docs/socai-eval-baseline.md
 ```

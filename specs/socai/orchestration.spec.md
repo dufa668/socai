@@ -39,7 +39,7 @@ And attended = --max-waves 1：波末出状态卡 exit 0 等人看过再跑，�
 
 ```GWT
 Given 闸门模式 auto（长时间挂起，人不在）
-When 遇到任何非四停点的决策点
+When 遇到任何非停点的决策点
 Then 禁止任何形式提问/等确认（不问 commit / 进下一批 / baseline / 合支 / 审计划还是审结果）
 And 一律走默认推荐路线，假设记 progress.md：
   | 决策点 | auto 默认 |
@@ -186,7 +186,7 @@ Then 四动词机械推进：plan-next（选下一条 + 落 .socai/<slug>/featur
 Given 五件套齐且 goal 可得（--goal 或 run.json），要脚本跑循环
 When `socai-batch.mjs run --slug <slug> --parallel 1`（非 dry-run）
 Then 初始化（--from 拷五件套 / doctor / run-log start / 分支）后进波循环：启动清「已无分支」残留 worktree；每波重读 feature_list.json 取 ready-set，波头记 batch_base 追 progress wave 行；逐 entry worktree → spawn → verify（账本面主仓 cwd，git/gate 面 worktree）→ fixer ≤3 轮换 prompt 重验（attempt 真源 = jsonl fixer 事件）→ cherry-pick + merge + teardown → artifact 走 check-artifact
-And 四停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1 且 worktree 留证：spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（cherry-pick --abort 回滚）/ artifact_failed；波末 --max-waves 到 → 状态卡 exit 0 不收口
+And 六停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1：波内四停点 worktree 留证（spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（cherry-pick --abort 回滚）/ artifact_failed）；波末 WAVE_GATE_FAILED:<n>（wave_cmd 全量门非 0，cherry-pick 不回滚）/ REVIEW_CHECKPOINT:<n>（review_waves 阶段审 blocker，检查点非门 infra/warn 继续）；--max-waves 到 → 状态卡 exit 0 不收口
 And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点
 ```
 
@@ -211,7 +211,7 @@ And 返回 ≤6 行摘要 + 一行 `E2E: pass <cmd>` | `E2E: n/a`
 ```GWT
 Given 五件套 + run.json
 When socai-batch run
-Then doctor 非 0 exit 2；每波 ready-set ≤ parallel；每 entry worktree + cherry-pick，冲突 STOP；四停点 exit 1；next:none 调 finish；不调 plan-revise、不解读摘要
+Then doctor 非 0 exit 2；每波 ready-set ≤ parallel；每 entry worktree + cherry-pick，冲突 STOP；六停点 exit 1（波末 wave_cmd 全量门非 0 → WAVE_GATE_FAILED:<n> / review_waves 阶段审 blocker → REVIEW_CHECKPOINT:<n>）；next:none 调 finish；不调 plan-revise、不解读摘要
 And risk:high/risk.high → review→review-done：blocker→fixer→delta 复审；低风险直接 merge
 And review 判过 blocker → fixer 后必须 delta 复审（verify 判 next 也审，delta_base=上轮 review head），不许未复审即 merge
 And reviewFeature infra（模型挂/diff 失败）重写 .review/<id>.json 为 unavailable 占位，review-done 不吃上轮 verdict（旧 CONCERNS 烧 fixer / 旧 APPROVE 未审即 merge 是数据假）
