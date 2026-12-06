@@ -12,13 +12,20 @@
 |------|------|------|
 | **个人全局（改这里）** | `~/.config/socai/config.json` | `roles.planner` / `executor` / `reviewer`；可选 `executor_high_risk`；chmod 600，不入 repo |
 | 内置默认 | [`../socai-backends.mjs`](../socai-backends.mjs) → `DEFAULT_ROUTING` / `CN_ROUTING` | 未配全局时的家底 |
+| 内置 profile 键 | [`../socai-backends.mjs`](../socai-backends.mjs) → `PROFILES` | `'cn'` → `CN_ROUTING`（国内零外卡直连）；`'default'` → `DEFAULT_ROUTING` |
 | 合并与解析 | [`../socai-backends.mjs`](../socai-backends.mjs) → `resolveRouting` / `runAgent` | 四层合并入口；`risk: high` 时才吃 `executor_high_risk` |
-| 多模型薄壳 | [`../socai-call.mjs`](../socai-call.mjs) | `plan-review` / `diff-review` / `exec`（`exec` 可 `--risk=high`） |
+| 多模型薄壳 | [`../socai-call.mjs`](../socai-call.mjs) | `plan-review` / `diff-review` / `exec` / `verify`（`exec` 可 `--risk=high`） |
 | 项目层（非 roles） | `.agents/socai.config.json` | 仅 timeout 等；**禁放** backend/model/roles（I10） |
 
-**`roles.executor_high_risk`（可选）**：子 plan `risk: high` 时本批写手改用该 backend/model。**没配不封场**——仍用 `roles.executor`，progress 记 `HIGH_RISK_WEAK_EXECUTOR=1`。审稿仍走 `is-high-risk.sh`（与派工分离）。
+**`roles.executor_high_risk`（可选）**：子 plan `risk: high` 时本批写手改用该 backend/model。**没配不封场**——静默回落默认写手 `roles.executor`（当前无记账事件；progress 记 `HIGH_RISK_WEAK_EXECUTOR=1` 是 TODO(socai-debt)）。审稿仍走 `is-high-risk.sh`（与派工分离）。
 
-**`socai-call` 默认超时**（无 `--timeout` 时）：`exec` = **3600s**；`plan-review` / `diff-review` = **600s**。项目层 timeout 配置若存在，只应作用于 exec 路径，不要把审稿一并拉长。
+**`socai-call` 默认超时**（无 `--timeout` 时）：
+
+- `exec` = **3600s**
+- `plan-review` = **600s**
+- `diff-review` = **自适应**（[`../socai-call.mjs`](../socai-call.mjs) `adaptiveReviewTimeoutSec`：`min(1800, 60+2.5×diff 行数)`）
+
+项目层 timeout 配置若存在，只应作用于 exec 路径，不要把审稿一并拉长。
 
 **合并优先级（低 → 高）**：内置默认 → 全局 `config.json` → 项目 `.agents/socai.config.json` → env / flag
 
@@ -44,7 +51,7 @@
 | **执行者** | [`.claude/agents/socai-executor.md`](../.claude/agents/socai-executor.md) | 每批 spawn；唯一可改源码 |
 | **审查者** | [`.claude/agents/socai-reviewer.md`](../.claude/agents/socai-reviewer.md) | 高风险 / 交互 UI → plan 或 diff review |
 
-v3 里计划常由编排者写 [`.socai/<slug>/00-master.md`](../.socai/)（gitignore）；`config.json` 的 `roles.planner` 主要给 `socai-call` / 旧路由用。
+v3 里计划常由编排者写 `.socai/<slug>/00-master.md`（gitignore）；`config.json` 的 `roles.planner` 主要给 `socai-call` / 旧路由用。
 
 ---
 

@@ -32,7 +32,7 @@
 
 ## 装一次
 
-`bash <本 skill 路径>/references/gates/install-pre-commit.sh`。装后 commit 跑 hack-count + invariant + contract-change；写 `.lt-current` 指针（spec+test）再触发白名单 + 先行 test + spec-sync。紧急绕过 `--no-verify`。
+`bash $SOCAI_HOME/gates/install-pre-commit.sh`。装后 commit 跑 hack-count + invariant + contract-change；写 `.lt-current` 指针（v2 兼容；spec+test）再触发白名单 + 先行 test + spec-sync。紧急绕过 `--no-verify`。
 
 ## 项目化
 

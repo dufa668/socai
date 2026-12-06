@@ -15,9 +15,11 @@ import './test-fixtures/fail-to-pass-gate.test.mjs';
 import './test-fixtures/feature-list.test.mjs';
 import './test-fixtures/gate-base.test.mjs';
 import './test-fixtures/is-high-risk.test.mjs';
+import './test-fixtures/portable-paths.test.mjs';
 import './test-fixtures/review-verdict.test.mjs';
 import './test-fixtures/socai-batch.test.mjs';
 import './test-fixtures/source-contract.test.mjs';
+import './test-fixtures/text-lint.test.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_AGENT = path.join(here, 'test-fixtures', 'fake-agent.sh');

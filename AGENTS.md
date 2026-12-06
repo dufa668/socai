@@ -9,8 +9,11 @@
 |------|------|
 | `/socai <目标>` | 编排 skill（`.claude/skills/socai/`） |
 | `/socai-spike <假设>` | 证伪前置快速试错（`.claude/skills/socai-spike/`）；方向未证/SPIKE_REQUIRED 时用，清晰确定性任务不强制，直接走 /socai |
+| `/socai-plan` | 计划 skill：拆总纲 + 子 plan（`.claude/skills/socai-plan/`） |
+| `/socai-attack` | 计划 review：两层 5 维方向一票否决（`.claude/skills/socai-attack/`） |
 | `socai-executor` / `socai-reviewer` | subagent（`.claude/agents/`） |
 | `socai-call` | 多模型薄壳：`plan-review` / `diff-review` / `exec` |
+| `socai-batch` | 机械 gate 记账：plan-next / verify / review-done / finish / doctor / report |
 | `socai-backends.mjs` | `runAgent` / `resolveRouting` spawn 单点 |
 
 手册：`docs/socai-guide.md` · 契约：`specs/ma-v3-architecture.spec.md` · 决策：`docs/decisions/0001` + `0002`。

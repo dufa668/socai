@@ -63,7 +63,8 @@ test('portable: README 写限制（新会话 / theater / host 矩阵）', () => 
   assert.match(README, /Trae/);
 });
 
-// L3 lint：docs/ 全树禁个人 /Users/ 路径（别人机器点不开的 file:// 链接）
+// L3 lint：docs/ 全树禁个人 /Users/ 路径（别人机器点不开的 file:// 链接）。
+// 不要求尾斜杠：`cd /Users/dufa` 这类裸 home 路径同样是个人机器绑定，旧式 /\/Users\/[^/]+\// 会漏。
 function collectMdFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
@@ -74,14 +75,19 @@ function collectMdFiles(dir, out = []) {
 }
 
 function usersPathHits(text) {
-  return text.match(/\/Users\/[^/]+\//g) ?? [];
+  return text.match(/\/Users\/[A-Za-z0-9._-]+/g) ?? [];
 }
 
 test('portable lint 自检: 断言函数抓得到 /Users/ 路径（毒 fixture）', () => {
   assert.deepEqual(
     usersPathHits('点开 [`config.json`](file:///Users/dufa/.config/socai/config.json)'),
-    ['/Users/dufa/'],
+    ['/Users/dufa'],
     'lint 自检失败：断言函数没抓到毒 fixture，说明这个 lint 是死的'
+  );
+  assert.deepEqual(
+    usersPathHits('cd /Users/dufa && ls'),
+    ['/Users/dufa'],
+    '裸 /Users/<user>（无尾斜杠）也抓——旧正则要求尾斜杠会漏'
   );
   assert.deepEqual(usersPathHits('点开 `~/.config/socai/config.json`'), [], '~ 路径是可移植写法，不该命中');
 });

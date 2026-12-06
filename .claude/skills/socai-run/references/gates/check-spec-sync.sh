@@ -127,7 +127,7 @@ if [[ -n "$declared" ]]; then
   if [[ -n "$missing" ]]; then
     echo "✗ spec-sync gate 失败：子 plan 声明要同步以下 spec 但 diff 里没有："
     printf '%s' "$missing"
-    echo "   execute 步骤 4.5 MUST 本 commit 同步 spec，不许 defer。"
+    echo "   executor 的 spec 同步义务：MUST 本 commit 同步 spec，不许 defer。"
     exit 1
   fi
   echo "✓ spec-sync gate 通过（声明 $(echo "$declared" | wc -l | tr -d ' ') 个 spec，均在 diff 内）"

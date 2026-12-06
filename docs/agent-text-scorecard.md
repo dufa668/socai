@@ -74,4 +74,6 @@
 | 退役声明被当协议锚（删散文即红，散文被锚锁死） | 锚点三分类（行为已覆盖→删 / 锚退役声明→删 / 判断性铁律→留 + `// keep:`）+ text-lint L8 `L8_GATE_ANCHORS`（gate 名禁作 SKILL 散文锚） |
 | 个人绝对路径入库（换机即断链） | portable-paths.test.mjs L3 `usersPathHits`（docs/ 全树禁个人 home 绝对路径） |
 | 行数指标 Goodhart（60 行 × 239 字符 = 14.4K，行数达标字节超标） | 字节预算锁——text-budget.test.mjs 5 断言直断字节（executor ≤3072 / reviewer ≤6144 / SKILL ≤8192 / AGENTS ≤2048 / gates-README ≤2048）+ text-budget path:* 键 |
-| 死指引（gate stderr / plan-review 模板指退役流程） | text-lint L1（六 gate 脚本 stderr 扫描集）+ review C1 修复（1f74ce9：plan-review 模板死指引清零，模板 SSOT 进 socai-call.mjs） |
+| 死指引（gate stderr / plan-review 模板指退役流程） | text-lint L1（gate 脚本 stderr 扫描集）+ review C1 修复（1f74ce9：plan-review 模板死指引清零，模板 SSOT 进 socai-call.mjs） |
+| 目标仓冷启动死链（`node socai-batch.mjs` 相对路径打不开 / validator 退路被剪） | 终局 B1 修复（PATH 形态 + `$SOCAI_HOME/runtime` 退路） |
+| 幽灵命令（文档指 `socai verify` 但入口不存在，照文案敲必失败） | 终局 B2 修复（socai-call `verify` 动词落地） |

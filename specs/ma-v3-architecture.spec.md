@@ -1,5 +1,7 @@
 # socai v3 架构 — 行为契约（SSOT）
 
+> 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
+
 > 目标架构 = **subagent 执行 + spine 持久 + 机械 gate 自治**。本文件是行为契约（GWT）。
 > WHY 见 `docs/decisions/0001`；状态见 `AGENTS.md`。
 
@@ -63,7 +65,7 @@ And 本批 HEAD 仍 ^wip\(batch\): → 不得开下一批（喊写手收口或�
 
 ```GWT
 Given socai-call 无 --timeout flag
-Then exec 默认超时 3600 秒；plan-review/diff-review 默认 600 秒
+Then exec 默认超时 3600 秒；plan-review 默认 600 秒；diff-review 自适应（adaptiveReviewTimeoutSec，min(1800, 60+2.5×diff 行数)）
 ```
 
 ```GWT
@@ -82,7 +84,7 @@ And 无 contract: 块 → 退出 0；risk: high 且 tags 含 tauri 且无 contra
 ```GWT
 Given 编排者开批、spawn 写手之前
 When Bash 抽子 plan 第一处 ^risk: high$ 或 ^risk: low$
-Then 写手模型按 risk 选定（resolveRouting / roles.executor_high_risk）；high 未配 executor_high_risk → 仍默认写手（记 HIGH_RISK_WEAK_EXECUTOR=1）；low/缺字段 → 默认写手（记 RISK_FIELD_MISSING=1）
+Then 写手模型按 risk 选定（resolveRouting / roles.executor_high_risk）；high 未配 executor_high_risk → 静默回落默认写手（当前无记账事件；progress 记账是 TODO(socai-debt)）；low/缺字段 → 静默回落默认写手（同上无记账）
 And 不得用 is-high-risk.sh / diff 行数 / 宽关键词派写手（那是审稿信号）
 ```
 

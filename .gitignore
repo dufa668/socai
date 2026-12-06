@@ -4,6 +4,9 @@ docs/ai.md
 # socai worktree 隔离区
 .socai/
 
+# 计划脚手架，本地 only
+plans/
+
 # 噪音
 .DS_Store
 *.err
