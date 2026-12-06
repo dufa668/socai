@@ -97,7 +97,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
-import { resolveRouting, runAgent } from './socai-backends.mjs';
+import { resolveRouting, runAgent, backendFamily } from './socai-backends.mjs';
+import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff } from './socai-call.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -412,6 +413,72 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}
     usage: r && r.usage, duration_ms: Date.now() - started,
   }, { slug, cwd: worktree, env, err: process.stderr });
   return r && r.content;
+}
+
+/**
+ * reviewFeature（review-adapter）：executor 收工后对本 feature 的 diff 做跨模型 diff-review。
+ * 构建逻辑复用 socai-call 的 diff-review（模板 / capDiff 截断 / adaptiveReviewTimeoutSec 自适应预算），
+ * runner 约定同 spawnFeature（hooks.runAgent 优先，注入测不真调 backend）。
+ *  - diff = git -C repo diff <deltaBase || base>..head；deltaBase 给则 prompt 追加「只审增量」约束；
+ *  - 超时 = adaptiveReviewTimeoutSec(截断后 diff 行数) 秒 → timeoutMs 毫秒（runAgent 只读 timeoutMs）；
+ *  - verdict（parseReviewVerdict 归一对象）落盘 <repo>/.socai/<slug>/.review/<feature>.json——本函数只落盘
+ *    不消费（消费决策在 review-done）；模型没按契约给围栏 → 文件写 {ok:false, reason}；
+ *  - 模型挂（runner throw）→ infra 事件（where:review）+ {ok:false, infra:true}，不 throw；
+ *  - executor 与 reviewer 同模型族 → stderr 一行 THEATER_RISK=1（非阻塞告警，结果照常返回）。
+ * @returns {{ok:true, verdict, theaterRisk}|{ok:false, reason, theaterRisk}|{ok:false, infra:true, reason?}}
+ */
+export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, env = {}, hooks = {}, err = process.stderr } = {}) {
+  const e = entry || {};
+  const routing = resolveRouting({ env, flags: {}, risk: e.risk });
+  const { backend, model } = routing.reviewer;
+  const runner = hooks.runAgent || runAgent;
+  const effBase = deltaBase || base;
+  const range = `${effBase}..${head}`;
+  const g = spawnSync('git', ['-C', repo, 'diff', range], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (g.status !== 0) {
+    const tail = (g.stderr || '').trim().split('\n').slice(-3).join(' ');
+    return { ok: false, infra: true, reason: `git diff ${range} 失败 (exit ${g.status}): ${tail}` };
+  }
+  const diffText = capDiff(g.stdout);
+  const timeoutMs = adaptiveReviewTimeoutSec(diffText.split('\n').length) * 1000;
+  const sections = [buildDiffReviewPrompt(diffText, effBase, head, { jsonFormat: true })];
+  if (deltaBase) {
+    sections.push(
+      '',
+      '## 增量审查约束',
+      `只审增量：本审是接续审（${base}..${deltaBase} 段已审过），只审 ${range} 的改动；`,
+      '不要重审全量，不要对增量外的代码出 finding。',
+    );
+  }
+  const prompt = sections.join('\n');
+  const executorBackend = routing.executor && routing.executor.backend;
+  const theaterRisk = Boolean(
+    executorBackend && backend && backendFamily(executorBackend) === backendFamily(backend),
+  );
+  if (theaterRisk) {
+    err.write(`THEATER_RISK=1 executor=${executorBackend} reviewer=${backend} 同模型族（跨模型 review 铁律被破，非阻塞告警）\n`);
+  }
+  const started = Date.now();
+  let r;
+  try {
+    r = await runner(backend, prompt, { model, cwd: repo, timeoutMs, fallback: null });
+  } catch (e2) {
+    const fail = e2 instanceof Error ? e2 : new Error(String(e2));
+    logEvent('infra', { schema: 2, origin: 'batch', feature: e.id, where: 'review', error: fail.message },
+      { slug, cwd: repo, env, err });
+    return { ok: false, infra: true };
+  }
+  logEvent('spawn', {
+    schema: 2, origin: 'batch', role: 'reviewer', feature: e.id, backend, model,
+    usage: r && r.usage, duration_ms: Date.now() - started,
+  }, { slug, cwd: repo, env, err });
+  const verdict = parseReviewVerdict(r && r.content);
+  const dir = path.join(repo, '.socai', slug, '.review');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, `${e.id}.json`), JSON.stringify(verdict));
+  return verdict.ok
+    ? { ok: true, verdict, theaterRisk }
+    : { ok: false, reason: verdict.reason, theaterRisk };
 }
 
 function runPlanNext(opts, { env, out, err }) {

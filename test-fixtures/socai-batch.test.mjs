@@ -9,7 +9,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet, spawnFeature } from '../socai-batch.mjs';
+import { buildFixerPrompt, computeRunMetrics, computeSummary, detectEventDrift, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
+import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -3149,4 +3150,192 @@ test('spawnFeature: runner throw ETIMEDOUT → err.code=INFRA + jsonl 多一条 
   assert.equal(evs[0].origin, 'batch', 'origin:batch');
   assert.equal(evs[0].schema, 2, 'schema:2');
   assert.equal(evs[0].error, 't', 'error = 原始 message');
+});
+
+// ---------- reviewFeature（review-adapter）----------
+// reviewFeature 与 spawnFeature 同 runner 约定（hooks.runAgent 优先），但：
+//  - 路由取 reviewer 角色；diff 由 git 现算（base..head，deltaBase 优先）；
+//  - 超时按 diff 行数自适应（adaptiveReviewTimeoutSec，秒→timeoutMs 毫秒）；
+//  - 产出 verdict 落盘 .socai/<slug>/.review/<feature>.json（消费在 review-done，本函数不消费）。
+
+/** 三提交 diff 仓：c0=f.txt 'one' → c1 追加 two（deltaBase）→ c2 追加 three（head）。 */
+function mkDiffRepo() {
+  const dir = mkTmp('socai-batch-rv-repo-');
+  git(dir, ['init', '-q']);
+  writeFileSync(path.join(dir, 'f.txt'), 'one\n');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-qm', 'c0']);
+  const base = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  writeFileSync(path.join(dir, 'f.txt'), 'one\ntwo\n');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-qm', 'c1']);
+  const deltaBase = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  writeFileSync(path.join(dir, 'f.txt'), 'one\ntwo\nthree\n');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-qm', 'c2']);
+  const head = git(dir, ['rev-parse', 'HEAD']).stdout.trim();
+  return { dir, base, deltaBase, head };
+}
+
+function diffLineCount(dir, range) {
+  const r = git(dir, ['diff', range]);
+  return r.stdout.split('\n').length;
+}
+
+test('reviewFeature: 围栏报告 → verdict 归一对象落盘 .review/<feature>.json + spawn role:reviewer 事件 + 自适应 timeoutMs', async () => {
+  const { dir, base, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log-');
+  const runId = startRun(logRoot, 'rv1');
+  const report = '## diff 审核\n- 严重 bug：✅\n\n```socai-verdict\n'
+    + '{"verdict":"APPROVE","blocker":[],"concern":[{"id":"c1","severity":"perf","file":"a.mjs","line":3,"title":"慢"}],"nit":[]}\n'
+    + '```\n';
+  const calls = [];
+  const errLines = [];
+  const err = { write: (s) => errLines.push(s) };
+  const r = await reviewFeature({
+    slug: 'rv1',
+    entry: { id: 'rv-entry', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env: {
+      ...process.env, SOCAI_LOG_ROOT: logRoot,
+      SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y', SOCAI_REVIEWER_MODEL: 'fake-rmodel',
+    },
+    err,
+    hooks: {
+      runAgent: async (backend, prompt, opts) => {
+        calls.push({ backend, prompt, opts });
+        return { content: report, usage: { input_tokens: 7, output_tokens: 3 }, backendId: 'fake-y' };
+      },
+    },
+  });
+  const expected = parseReviewVerdict(report);
+  assert.equal(expected.ok, true, 'fixture 报告本身可解析（防 fixture 坏导致假绿）');
+  assert.equal(r.ok, true, '返回 ok:true');
+  assert.deepEqual(r.verdict, expected, '返回 parseReviewVerdict 归一后的对象');
+  assert.equal(r.theaterRisk, false, 'executor/reviewer 异族 → theaterRisk false');
+  assert.equal(calls.length, 1, 'runner 恰被调一次');
+  assert.equal(calls[0].backend, 'fake-y', 'backend 取 reviewer 路由');
+  assert.equal(calls[0].opts.model, 'fake-rmodel', 'model 取 reviewer 路由');
+  assert.equal(calls[0].opts.cwd, dir, 'cwd = repo');
+  assert.equal(calls[0].opts.fallback, null, 'fallback null');
+  const wantTimeoutMs = adaptiveReviewTimeoutSec(diffLineCount(dir, `${base}..${head}`)) * 1000;
+  assert.equal(calls[0].opts.timeoutMs, wantTimeoutMs, 'timeoutMs = adaptiveReviewTimeoutSec(diff 行数) 秒→毫秒');
+  assert.equal(calls[0].opts.timeout, undefined, '死键 timeout 不得回流（runAgent 只读 timeoutMs）');
+  assert.ok(calls[0].prompt.includes('```socai-verdict'), 'prompt 带以 socai-verdict JSON 围栏结尾的要求');
+  assert.ok(calls[0].prompt.includes(`${base}..${head}`), 'prompt 头标 diff 区间');
+  assert.ok(calls[0].prompt.includes('+three'), 'prompt 带真 diff 正文');
+  const verdictPath = path.join(dir, '.socai', 'rv1', '.review', 'rv-entry.json');
+  assert.ok(existsSync(verdictPath), 'verdict 落盘 .socai/<slug>/.review/<feature>.json');
+  assert.deepEqual(JSON.parse(readFileSync(verdictPath, 'utf8')), expected, '文件内容 = 归一后的 verdict 对象');
+  const spawn = readEvents(logRoot, runId).filter((e) => e.type === 'spawn');
+  assert.equal(spawn.length, 1, 'jsonl 恰多一条 spawn');
+  assert.equal(spawn[0].role, 'reviewer', 'role:reviewer');
+  assert.equal(spawn[0].feature, 'rv-entry', 'feature 归属');
+  assert.equal(spawn[0].backend, 'fake-y', 'backend 来自 routing');
+  assert.equal(spawn[0].schema, 2, 'schema:2');
+  assert.equal(spawn[0].origin, 'batch', 'origin:batch');
+  assert.deepEqual(spawn[0].usage, { input_tokens: 7, output_tokens: 3 }, 'usage 透传');
+  assert.equal(typeof spawn[0].duration_ms, 'number', 'duration_ms 数值');
+  assert.equal(errLines.join('').includes('THEATER_RISK'), false, '异族不打 THEATER_RISK');
+});
+
+test('reviewFeature: 无围栏垃圾 → verdict 文件写 {ok:false, reason}，返回 {ok:false} 不 throw', async () => {
+  const { dir, base, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log2-');
+  const runId = startRun(logRoot, 'rv2');
+  const r = await reviewFeature({
+    slug: 'rv2',
+    entry: { id: 'rv-entry2', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+    hooks: { runAgent: async () => ({ content: '这 diff 看起来没问题， APPROVE，放心合。' }) },
+  });
+  assert.equal(r.ok, false, '返回 ok:false');
+  assert.equal(r.infra, undefined, '不是 infra（模型正常回了，只是没按契约）');
+  assert.ok(typeof r.reason === 'string' && r.reason.length > 0, 'reason 可读');
+  const verdictPath = path.join(dir, '.socai', 'rv2', '.review', 'rv-entry2.json');
+  const onDisk = JSON.parse(readFileSync(verdictPath, 'utf8'));
+  assert.equal(onDisk.ok, false, 'verdict 文件写 {ok:false');
+  assert.ok(onDisk.reason, '…, reason}');
+  assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'spawn' && e.role === 'reviewer').length, 1,
+    '模型确实跑了 → spawn role:reviewer 事件照记');
+});
+
+test('reviewFeature: deltaBase → diff 只取增量 + prompt 含「只审增量」约束', async () => {
+  const { dir, base, deltaBase, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log3-');
+  startRun(logRoot, 'rv3');
+  const calls = [];
+  await reviewFeature({
+    slug: 'rv3',
+    entry: { id: 'rv-entry3', risk: 'low' },
+    base,
+    head,
+    deltaBase,
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+    hooks: {
+      runAgent: async (backend, prompt, opts) => {
+        calls.push({ backend, prompt, opts });
+        return { content: 'no fence' };
+      },
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].prompt.includes('只审增量'), 'prompt 含「只审增量」约束');
+  assert.ok(calls[0].prompt.includes(`${deltaBase}..${head}`), 'diff 区间用 deltaBase..head');
+  assert.ok(calls[0].prompt.includes('+three'), '增量 diff 正文在');
+  assert.equal(calls[0].prompt.includes('+two'), false, '不含 deltaBase 之前的改动（+two 属于 base..deltaBase 段）');
+  const wantTimeoutMs = adaptiveReviewTimeoutSec(diffLineCount(dir, `${deltaBase}..${head}`)) * 1000;
+  assert.equal(calls[0].opts.timeoutMs, wantTimeoutMs, '超时按增量 diff 行数算');
+});
+
+test('reviewFeature: runner throw → 返回 {ok:false, infra:true}（不 throw）+ jsonl 多一条 infra 事件', async () => {
+  const { dir, base, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log4-');
+  const runId = startRun(logRoot, 'rv4');
+  const r = await reviewFeature({
+    slug: 'rv4',
+    entry: { id: 'rv-entry4', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+    hooks: { runAgent: async () => { throw Object.assign(new Error('boom'), { code: 'ETIMEDOUT' }); } },
+  });
+  assert.deepEqual({ ok: r.ok, infra: r.infra }, { ok: false, infra: true }, 'resolved 不 reject');
+  const evs = readEvents(logRoot, runId).filter((e) => e.type === 'infra' || e.type === 'spawn');
+  assert.equal(evs.length, 1, '只记一条事件');
+  assert.equal(evs[0].type, 'infra', 'type:infra');
+  assert.equal(evs[0].where, 'review', 'where:review');
+  assert.equal(evs[0].feature, 'rv-entry4', 'feature 归属');
+  assert.equal(evs[0].origin, 'batch', 'origin:batch');
+  assert.equal(evs[0].error, 'boom', 'error = 原始 message');
+  assert.equal(existsSync(path.join(dir, '.socai', 'rv4', '.review', 'rv-entry4.json')), false, 'infra 不写 verdict 文件');
+});
+
+test('reviewFeature: executor 与 reviewer 同模型族 → theaterRisk true + stderr 一行 THEATER_RISK=1（不阻塞，ok 仍 true）', async () => {
+  const { dir, base, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-log5-');
+  startRun(logRoot, 'rv5');
+  const report = '```socai-verdict\n{"verdict":"APPROVE","blocker":[],"concern":[],"nit":[]}\n```';
+  const errLines = [];
+  const err = { write: (s) => errLines.push(s) };
+  const r = await reviewFeature({
+    slug: 'rv5',
+    entry: { id: 'rv-entry5', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-x' },
+    err,
+    hooks: { runAgent: async () => ({ content: report }) },
+  });
+  assert.equal(r.ok, true, '同族只告警不阻塞');
+  assert.equal(r.theaterRisk, true, '返回值带 theaterRisk:true');
+  assert.equal(errLines.filter((l) => l.includes('THEATER_RISK=1')).length, 1, 'stderr 恰一行 THEATER_RISK=1');
 });
