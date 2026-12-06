@@ -236,6 +236,134 @@ test('--table：重复 id → exit 1、stderr 含 error，表仍照打（方便�
   assert.equal(readFileSync(path.join(FIXTURE_DIR, 'duplicate-id.json'), 'utf8'), before, '--table 对坏文件同样只读');
 });
 
+// ---- wave 字段（wave-field-validator：计划期定波次，validator 校验一致性，--table 分组）----
+
+const WAVE_TABLE_HEADER = '# | wave | id | risk | passes | deps | files | test_cmd | title';
+const waveEntry = (id, extra = {}) => ({
+  id, title: `标题-${id}`, steps: ['s'], test_cmd: 'node --test a.test.mjs', risk: 'low', passes: false, ...extra,
+});
+
+test('wave：可选字段——正整数合法；0 / -1 / 1.5 / "2" → error；未填不报（向后兼容）', () => {
+  const noWave = validateFeatureList([waveEntry('w-a')]);
+  assert.deepEqual(noWave.errors, [], '未填 wave 不许报错');
+
+  for (const bad of [0, -1, 1.5, '2', null]) {
+    const r = validateFeatureList([waveEntry('w-a', { wave: bad })]);
+    assert.equal(r.ok, false, `wave=${JSON.stringify(bad)} 必须拒`);
+    assert.ok(r.errors.some((e) => e.includes('wave')), `errors=${JSON.stringify(r.errors)}`);
+  }
+  const lone = validateFeatureList([waveEntry('w-a', { wave: 3 })]);
+  assert.equal(lone.ok, false, '孤立 wave 3 违反「1..max 连续」');
+  assert.ok(lone.errors.some((e) => e.includes('wave 不连续')));
+  assert.equal(validateFeatureList([waveEntry('w-a', { wave: 1 })]).ok, true);
+});
+
+test('wave：wave 2 依赖 wave 3 → error 含「wave 与 depends_on 冲突」+ CLI exit 1', () => {
+  const list = [
+    waveEntry('w-late', { wave: 2, depends_on: ['w-early'], whitelist: ['src/late.mjs'] }),
+    waveEntry('w-early', { wave: 3, whitelist: ['src/early.mjs'] }),
+  ];
+  const r = validateFeatureList(list);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.includes('wave 与 depends_on 冲突') && e.includes('w-early')),
+    `errors=${JSON.stringify(r.errors)}`);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'feature-list-wave-'));
+  try {
+    const file = path.join(dir, 'list.json');
+    writeFileSync(file, JSON.stringify(list));
+    const cli = spawnSync(process.execPath, [MODULE, file], { encoding: 'utf8' });
+    assert.equal(cli.status, 1, `CLI exit 1\nstderr:\n${cli.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('wave：同 wave 白名单相交 → error 含「同 wave 白名单相交」；一方无 whitelist 视为相交', () => {
+  const overlap = validateFeatureList([
+    waveEntry('w-x', { wave: 1, whitelist: ['src/a.mjs', 'src/own-x.mjs'] }),
+    waveEntry('w-y', { wave: 1, whitelist: ['src/a.mjs'] }),
+  ]);
+  assert.equal(overlap.ok, false);
+  assert.ok(overlap.errors.some((e) => e.includes('同 wave 白名单相交') && e.includes('w-x') && e.includes('w-y')),
+    `errors=${JSON.stringify(overlap.errors)}`);
+
+  const emptySide = validateFeatureList([
+    waveEntry('w-x', { wave: 1, whitelist: ['src/a.mjs'] }),
+    waveEntry('w-y', { wave: 1 }),
+  ]);
+  assert.equal(emptySide.ok, false, '一方 whitelist 为空视为相交（无法证明不相交就不许并行）');
+  assert.ok(emptySide.errors.some((e) => e.includes('同 wave 白名单相交')));
+
+  const disjoint = validateFeatureList([
+    waveEntry('w-x', { wave: 1, whitelist: ['src/x.mjs'] }),
+    waveEntry('w-y', { wave: 1, whitelist: ['src/y.mjs'] }),
+  ]);
+  assert.equal(disjoint.ok, true, `不相交要放行: ${JSON.stringify(disjoint.errors)}`);
+});
+
+test('wave：waves 为 1,2,4 → error 含「wave 不连续」', () => {
+  const r = validateFeatureList([
+    waveEntry('w-1', { wave: 1, whitelist: ['src/1.mjs'] }),
+    waveEntry('w-2', { wave: 2, whitelist: ['src/2.mjs'] }),
+    waveEntry('w-4', { wave: 4, whitelist: ['src/4.mjs'] }),
+  ]);
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.includes('wave 不连续')), `errors=${JSON.stringify(r.errors)}`);
+});
+
+test('wave：合法列表（依赖向更小 wave、同波白名单不相交、1..max 连续）→ ok 零 errors', () => {
+  const r = validateFeatureList([
+    waveEntry('w-a', { wave: 1, whitelist: ['src/a.mjs'] }),
+    waveEntry('w-b', { wave: 1, whitelist: ['src/b.mjs'] }),
+    waveEntry('w-c', { wave: 2, whitelist: ['src/c.mjs'], depends_on: ['w-a', 'w-b'] }),
+  ]);
+  assert.deepEqual(r.errors, [], `errors=${JSON.stringify(r.errors)}`);
+  assert.equal(r.ok, true);
+});
+
+test('wave：部分 entry 无 wave → 跳过三条 wave 校验（向后兼容）', () => {
+  // 若误校验：w-late(2) 依赖 w-early(3) 是冲突、两 whitelist 同交 src/a.mjs 是相交——但 w-partial 无 wave
+  const r = validateFeatureList([
+    waveEntry('w-late', { wave: 2, depends_on: ['w-early'], whitelist: ['src/a.mjs'] }),
+    waveEntry('w-early', { wave: 3, whitelist: ['src/a.mjs'] }),
+    waveEntry('w-partial'),
+  ]);
+  assert.deepEqual(r.errors, [], `有 entry 无 wave 就不校验 wave: ${JSON.stringify(r.errors)}`);
+  assert.equal(r.ok, true);
+});
+
+test('--table：全 entry 有 wave → 按 wave 升序分组，组头「# wave N · M entries · 并行」，列加 wave；文件只读', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'feature-list-table-wave-'));
+  try {
+    const file = path.join(dir, 'list.json');
+    // 文件序故意把 wave 2 放最前——行序必须按 wave 升序重排
+    const list = [
+      waveEntry('w-dep', { wave: 2, whitelist: ['src/c.mjs'], passes: true, depends_on: ['w-one', 'w-two'] }),
+      waveEntry('w-one', { wave: 1, whitelist: ['src/a.mjs'] }),
+      waveEntry('w-two', { wave: 1, whitelist: ['src/b.mjs'] }),
+    ];
+    writeFileSync(file, JSON.stringify(list, null, 2));
+    const before = readFileSync(file, 'utf8');
+
+    const r = spawnSync(process.execPath, [MODULE, '--table', file], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `exit 0\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
+    const lines = r.stdout.split('\n').filter((l) => l.trim());
+    assert.deepEqual(lines, [
+      WAVE_TABLE_HEADER,
+      '# wave 1 · 2 entries · 并行',
+      '1 | 1 | w-one | low | [ ] | - | 1 | a.test.mjs | 标题-w-one',
+      '2 | 1 | w-two | low | [ ] | - | 1 | a.test.mjs | 标题-w-two',
+      '# wave 2 · 1 entries · 并行',
+      '3 | 2 | w-dep | low | [x] | w-one,w-two | 1 | a.test.mjs | 标题-w-dep',
+    ], `实际 stdout:\n${r.stdout}`);
+
+    assert.equal(readFileSync(file, 'utf8'), before, '--table 只读，不许改 feature_list.json');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('--table：title >60 字符默认截断加省略号；--wide 不截', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'feature-list-table-wide-'));
   try {

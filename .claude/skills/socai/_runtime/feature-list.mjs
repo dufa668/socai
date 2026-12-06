@@ -10,7 +10,8 @@
  *   { id: ^[a-z0-9-]+$ 且唯一, title, steps:[≥1], test_cmd: 非空字符串,
  *     e2e_cmd?, risk: "low"|"high", paths?, depends_on?, whitelist?,
  *     spec_sync?: {specs:[…]} | {exempt:token}, contract?, artifact?, tags?,
- *     spec_path?, passes:false, commit? }
+ *     spec_path?, wave?: 正整数（计划期定的波次；同 wave 可并行，依赖须在更小 wave；无则运行时
+ *     贪心回退）， passes:false, commit? }
  *   非 trivial entry（risk:high；diff 规模的 triviality 由 initializer 判断）：
  *   whitelist 与 spec_sync 必填——B3 verify 从 entry 合成 gate 参数（03）。
  *
@@ -33,6 +34,7 @@ import { fileURLToPath } from 'node:url';
 const ID_RE = /^[a-z0-9-]+$/;
 
 const TABLE_HEADER = '# | id | risk | passes | deps | files | test_cmd | title';
+const WAVE_TABLE_HEADER = '# | wave | id | risk | passes | deps | files | test_cmd | title';
 
 /** 裸测试命令（无路径/过滤器）→ 只警告不拒：initializer 应消除它（B6）。 */
 const BROAD_TEST_CMDS = new Set(['npm test', 'pnpm test', 'cargo test', 'go test .']);
@@ -140,6 +142,9 @@ export function validateFeatureList(obj, { initial = true } = {}) {
 
     for (const key of OPTIONAL_STRINGS) checkOptionalString(e, key, who, errors);
     for (const key of OPTIONAL_STRING_ARRAYS) checkOptionalStringArray(e, key, who, errors);
+    if (e.wave !== undefined && (typeof e.wave !== 'number' || !Number.isInteger(e.wave) || e.wave < 1)) {
+      errors.push(`${who}: 可选字段 wave 若填必须是 ≥1 的整数`);
+    }
 
     if (e.spec_sync !== undefined) {
       const s = e.spec_sync;
@@ -194,7 +199,64 @@ export function validateFeatureList(obj, { initial = true } = {}) {
   const cycle = findDependsOnCycle(idOrder, (id) => (depEdges.get(id) || []).filter((d) => rawIds.has(d)));
   if (cycle) errors.push(`depends_on 有环: ${cycle.join(' -> ')}`);
 
+  // wave 一致性（计划期定波次，审的东西 == 跑的东西）。只在全部 entry 都填了合法 wave 时校验——
+  // 部分entry 无 wave 是向后兼容形态（运行时贪心回退），此时三条全跳过。
+  if (obj.length > 0 && obj.every((e) => isPlainObject(e) && typeof e.wave === 'number' && Number.isInteger(e.wave) && e.wave >= 1)) {
+    checkWaves(obj, indexOf, depEdges, rawIds, errors);
+  }
+
   return { ok: errors.length === 0, errors, warnings };
+}
+
+/** wave 三条一致性校验（前置条件：全部 entry 都有 ≥1 的整数 wave）。 */
+function checkWaves(obj, indexOf, depEdges, rawIds, errors) {
+  const waveOfId = (id) => {
+    const i = indexOf.get(id);
+    return i === undefined ? null : obj[i].wave;
+  };
+
+  // 1) wave 值集合必须是 1..max 连续
+  const distinct = [...new Set(obj.map((e) => e.wave))].sort((a, b) => a - b);
+  const max = distinct[distinct.length - 1];
+  if (distinct.length !== max) {
+    errors.push(`wave 不连续（须为 1..${max} 每波至少一个 entry，实际 ${distinct.join(',')}）`);
+  }
+
+  // 2) depends_on 引用的 entry 的 wave 须 < 自身（依赖先跑）
+  for (const [id, deps] of depEdges) {
+    const w = waveOfId(id);
+    if (w === null) continue;
+    const seen = new Set();
+    for (const ref of deps) {
+      const wd = waveOfId(ref);
+      if (wd !== null && wd >= w && !seen.has(ref)) {
+        errors.push(`entry[${indexOf.get(id)}] (id=${id}): wave 与 depends_on 冲突（依赖 ${ref} 在 wave ${wd}，不早于自身 wave ${w}）`);
+        seen.add(ref);
+      }
+    }
+  }
+
+  // 3) 同 wave 两两 whitelist 无交集（任一方空 whitelist 视为相交——无法证明不相交就不许并行）
+  const byWave = new Map();
+  obj.forEach((e, i) => {
+    if (!byWave.has(e.wave)) byWave.set(e.wave, []);
+    byWave.get(e.wave).push(e);
+  });
+  for (const [w, members] of byWave) {
+    for (let a = 0; a < members.length; a += 1) {
+      for (let b = a + 1; b < members.length; b += 1) {
+        const ea = members[a];
+        const eb = members[b];
+        const wa = Array.isArray(ea.whitelist) ? ea.whitelist : [];
+        const wb = Array.isArray(eb.whitelist) ? eb.whitelist : [];
+        const shared = wa.filter((p) => wb.includes(p));
+        if (wa.length === 0 || wb.length === 0 || shared.length > 0) {
+          const why = shared.length > 0 ? `共 ${shared.join(', ')}` : '一方 whitelist 为空视为相交';
+          errors.push(`同 wave 白名单相交（wave ${w}: ${ea.id} × ${eb.id}，${why}）`);
+        }
+      }
+    }
+  }
 }
 
 const TITLE_MAX = 60; // --table 默认截断长度；--wide 不截
@@ -207,21 +269,43 @@ function shortTestCmd(cmd) {
   return s;
 }
 
-/** --table 行渲染：只读展示，不假设 entry 合法（坏字段给空值，不抛）。 */
+/** --table 行渲染：只读展示，不假设 entry 合法（坏字段给空值，不抛）。wave=null 表示无 wave 列。 */
+function renderRow(n, e, { wide, wave = null }) {
+  const o = isPlainObject(e) ? e : {};
+  const deps = Array.isArray(o.depends_on) && o.depends_on.length > 0 ? o.depends_on.join(',') : '-';
+  const files = Array.isArray(o.whitelist) ? o.whitelist.length : 0;
+  const title = typeof o.title === 'string' ? o.title : '';
+  const shown = wide || title.length <= TITLE_MAX ? title : `${title.slice(0, TITLE_MAX)}…`;
+  const waveCell = wave === null ? '' : `${wave} | `;
+  return (
+    `${n} | ${waveCell}${typeof o.id === 'string' ? o.id : ''} | ${typeof o.risk === 'string' ? o.risk : ''}`
+    + ` | ${o.passes === true ? '[x]' : '[ ]'} | ${deps} | ${files}`
+    + ` | ${shortTestCmd(typeof o.test_cmd === 'string' ? o.test_cmd : '')} | ${shown}`
+  );
+}
+
+const isWave = (e) => isPlainObject(e) && typeof e.wave === 'number' && Number.isInteger(e.wave) && e.wave >= 1;
+
+/** --table：全部 entry 有 wave → 按 wave 升序分组，每组一行组头（wave 号 / entry 数 / 并行）；否则现状。 */
 function renderTable(data, { wide = false } = {}) {
   if (!Array.isArray(data)) return '';
-  const lines = [TABLE_HEADER];
-  data.forEach((e, i) => {
-    const o = isPlainObject(e) ? e : {};
-    const deps = Array.isArray(o.depends_on) && o.depends_on.length > 0 ? o.depends_on.join(',') : '-';
-    const files = Array.isArray(o.whitelist) ? o.whitelist.length : 0;
-    const title = typeof o.title === 'string' ? o.title : '';
-    const shown = wide || title.length <= TITLE_MAX ? title : `${title.slice(0, TITLE_MAX)}…`;
-    lines.push(
-      `${i + 1} | ${typeof o.id === 'string' ? o.id : ''} | ${typeof o.risk === 'string' ? o.risk : ''}`
-      + ` | ${o.passes === true ? '[x]' : '[ ]'} | ${deps} | ${files}`
-      + ` | ${shortTestCmd(typeof o.test_cmd === 'string' ? o.test_cmd : '')} | ${shown}`,
-    );
+  const grouped = data.length > 0 && data.every(isWave);
+  if (!grouped) {
+    const lines = [TABLE_HEADER];
+    data.forEach((e, i) => lines.push(renderRow(i + 1, e, { wide })));
+    return `${lines.join('\n')}\n`;
+  }
+  const lines = [WAVE_TABLE_HEADER];
+  const order = data.map((_, i) => i).sort((a, b) => data[a].wave - data[b].wave || a - b);
+  let prev = null;
+  order.forEach((idx, pos) => {
+    const w = data[idx].wave;
+    if (w !== prev) {
+      const count = data.filter((e) => e.wave === w).length;
+      lines.push(`# wave ${w} · ${count} entries · 并行`);
+      prev = w;
+    }
+    lines.push(renderRow(pos + 1, data[idx], { wide, wave: w }));
   });
   return `${lines.join('\n')}\n`;
 }
