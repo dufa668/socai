@@ -127,12 +127,23 @@ test('doctor: orig 与当前 list 的 steps 不同 → DOCTOR_TAMPERED', (t) => 
   assert.match(hit.detail, /scaffold\.steps/);
 });
 
-test('doctor: repo-notes.md 61 行 → DOCTOR_REPO_NOTES_TOO_LONG:61', (t) => {
-  const fx = mkFixture(t, { notesLines: 61 });
+test('doctor: repo-notes.md 151 行 → DOCTOR_REPO_NOTES_TOO_LONG:151（60→150 对齐 executor.md 契约，C4）', (t) => {
+  const fx = mkFixture(t, { notesLines: 151 });
   const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
   assert.equal(r.status, 1);
   const j = parseSingleLineJson(r);
-  assert.ok(j.issues.some((i) => i.code === 'DOCTOR_REPO_NOTES_TOO_LONG:61' && i.file === 'repo-notes.md'), JSON.stringify(j.issues));
+  const hit = j.issues.find((i) => i.code === 'DOCTOR_REPO_NOTES_TOO_LONG:151' && i.file === 'repo-notes.md');
+  assert.ok(hit, JSON.stringify(j.issues));
+  assert.match(hit.detail, /软性建议/, 'detail 注明 ≤60 行为软性建议');
+});
+
+test('doctor: repo-notes.md 61/150 行不再超限（C4 上限 150，≤60 降为软性建议）', (t) => {
+  for (const n of [61, 150]) {
+    const fx = mkFixture(t, { notesLines: n });
+    const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
+    assert.equal(r.status, 0, `${n} 行不应超限: ${r.stderr}`);
+    assert.deepEqual(parseSingleLineJson(r), { ok: true, issues: [] });
+  }
 });
 
 test('doctor: 00-master.md 混入批次表 → DOCTOR_MASTER_HAS_BATCH_TABLE', (t) => {
@@ -143,12 +154,19 @@ test('doctor: 00-master.md 混入批次表 → DOCTOR_MASTER_HAS_BATCH_TABLE', (
   assert.ok(j.issues.some((i) => i.code === 'DOCTOR_MASTER_HAS_BATCH_TABLE' && i.file === '00-master.md'), JSON.stringify(j.issues));
 });
 
-test('doctor: 00-master.md 小写 batch 表头也抓 → DOCTOR_MASTER_HAS_BATCH_TABLE', (t) => {
-  const fx = mkFixture(t, { master: '# demo\n\n| batch 1 | x |\n' });
+test('doctor: 00-master.md 小写/大写 batch 精确单元格表头都抓 → DOCTOR_MASTER_HAS_BATCH_TABLE', (t) => {
+  const fx = mkFixture(t, { master: '# demo\n\n| batch | x |\n| Batch | 主题 |\n' });
   const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
   assert.equal(r.status, 1);
   const j = parseSingleLineJson(r);
   assert.ok(j.issues.some((i) => i.code === 'DOCTOR_MASTER_HAS_BATCH_TABLE' && i.file === '00-master.md'), JSON.stringify(j.issues));
+});
+
+test('doctor: 00-master.md 参数表（首列 Batch size）不误伤 → ok（C4 正则收紧为精确单元格）', (t) => {
+  const fx = mkFixture(t, { master: '# demo\n\n| Batch size | 32 |\n| Max files | 8 |\n' });
+  const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.deepEqual(parseSingleLineJson(r), { ok: true, issues: [] });
 });
 
 test('doctor: init.sh 0644 无 x 位 → DOCTOR_INIT_NOT_EXEC', (t) => {
@@ -160,14 +178,14 @@ test('doctor: init.sh 0644 无 x 位 → DOCTOR_INIT_NOT_EXEC', (t) => {
 });
 
 test('doctor: 多问题并存 → issue 全收且顺序确定（缺件/超行/批次表）', (t) => {
-  const fx = mkFixture(t, { notesLines: 61, master: '| 批次 | 主题 |\n' });
+  const fx = mkFixture(t, { notesLines: 151, master: '| 批次 | 主题 |\n' });
   rmSync(path.join(fx.dir, 'init.sh'));
   const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
   assert.equal(r.status, 1);
   const j = parseSingleLineJson(r);
   assert.deepEqual(j.issues.map((i) => i.code), [
     'DOCTOR_MISSING:init.sh',
-    'DOCTOR_REPO_NOTES_TOO_LONG:61',
+    'DOCTOR_REPO_NOTES_TOO_LONG:151',
     'DOCTOR_MASTER_HAS_BATCH_TABLE',
   ]);
 });

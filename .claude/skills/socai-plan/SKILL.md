@@ -63,8 +63,8 @@ disable-model-invocation: true
 
 ## 计划期门
 
-`node .claude/skills/socai/_runtime/feature-list.mjs plans/<phase>/feature_list.json`；
-非 0 = 计划未完成，不得交规划。人读检查加 `--table`。
+`VALIDATOR=.claude/skills/socai/_runtime/feature-list.mjs`（缺则 `$SOCAI_HOME/runtime/feature-list.mjs`）；
+`node "$VALIDATOR" plans/<phase>/feature_list.json`；非 0 = 计划未完成，不得交规划。人读检查加 `--table`。
 
 ## 自审
 

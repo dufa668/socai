@@ -129,11 +129,19 @@ function writeFeatureList(dir, slug, { entries = [ENTRY], orig = null, mutate = 
   if (orig !== null) writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify(orig, null, 2));
 }
 
+/** C3：plan-next 五件套存在性检查的配套脚手架（feature_list.json 由各测试自写）。 */
+function writeScaffold(sdir, { init = true, notes = true, master = true } = {}) {
+  if (init) writeFileSync(path.join(sdir, 'init.sh'), '#!/bin/sh\nexit 0\n');
+  if (notes) writeFileSync(path.join(sdir, 'repo-notes.md'), '- notes\n');
+  if (master) writeFileSync(path.join(sdir, '00-master.md'), '# master\n\n## 目标\nfake\n');
+}
+
 // ---------- plan-next ----------
 
 test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 feature-<id>.prompt.md 且只写它', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
+  writeScaffold(path.join(dir, '.socai', 's1'));
   const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
   writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
     { id: 'a', ...base, passes: true },
@@ -178,6 +186,7 @@ test('plan-next: 选第一条 passes:false 且 depends_on 全 passes:true；写 
 test('plan-next: bug-memory.md 范式保底检索命中 → paradigm_review:true 进 prompt 与 stdout；无命中不标', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's1'), { recursive: true });
+  writeScaffold(path.join(dir, '.socai', 's1'));
   const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
   writeFileSync(path.join(dir, '.socai', 's1', 'feature_list.json'), JSON.stringify([
     { id: 'a', ...base, passes: false },
@@ -209,6 +218,7 @@ test('plan-next: bug-memory.md 范式保底检索命中 → paradigm_review:true
 test('plan-next: 依赖未满足的 entry 跳过，选拓扑上可做的下一条', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's2'), { recursive: true });
+  writeScaffold(path.join(dir, '.socai', 's2'));
   const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low' };
   writeFileSync(path.join(dir, '.socai', 's2', 'feature_list.json'), JSON.stringify([
     { id: 'x', ...base, depends_on: ['y'], passes: false },
@@ -229,6 +239,7 @@ test('plan-next: 依赖未满足的 entry 跳过，选拓扑上可做的下一�
 test('plan-next: 全部完成 → {next:"none", remaining:0}', () => {
   const dir = mkTmp('socai-batch-pn-');
   mkdirSync(path.join(dir, '.socai', 's3'), { recursive: true });
+  writeScaffold(path.join(dir, '.socai', 's3'));
   const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: true };
   writeFileSync(path.join(dir, '.socai', 's3', 'feature_list.json'), JSON.stringify([
     { id: 'a', ...base },
@@ -290,6 +301,68 @@ test('plan-next: 非法 feature_list（validator 非 ok）/ 坏 JSON / 无输入
     assert.match(none.stderr, /feature_list\.json/);
 
     assert.equal(runBatch(['plan-next', '--cwd', dir]).status, 2, '缺 --slug 是用法错');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- plan-next × doctor 一致性（C3：JSON 命中后过 doctor 同款两查） ----------
+
+const C3_ENTRY = { id: 'a', title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: false };
+
+test('plan-next: 五件套缺 init.sh → exit 2 stderr 指 doctor（C3 查一：存在性）', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'c3a');
+  mkdirSync(sdir, { recursive: true });
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify([C3_ENTRY]));
+  writeScaffold(sdir, { init: false });
+  try {
+    const r = runBatch(['plan-next', '--slug', 'c3a', '--cwd', dir]);
+    assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+    assert.match(r.stderr, /init\.sh/, 'stderr 列缺的文件');
+    assert.match(r.stderr, /doctor/, 'stderr 指 socai-batch doctor 看全量 issues');
+    assert.equal(r.stdout.trim(), '', '无 JSON 决策');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: orig 被篡改（steps 换内容）→ exit 2 FEATURE_LIST_TAMPERED；orig 缺失保持旧行为不拦（C3 查二）', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'c3b');
+  mkdirSync(sdir, { recursive: true });
+  writeScaffold(sdir);
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify([C3_ENTRY]));
+  const tamperedOrig = [{ ...C3_ENTRY, steps: ['被偷换的步骤'] }];
+  writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify(tamperedOrig));
+  try {
+    const r = runBatch(['plan-next', '--slug', 'c3b', '--cwd', dir]);
+    assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+    assert.match(r.stderr, /FEATURE_LIST_TAMPERED/);
+    assert.match(r.stderr, /doctor/);
+
+    // orig 缺失 → 不查 tamper，保持旧行为放行
+    rmSync(path.join(sdir, 'feature_list.orig.json'));
+    const ok = runBatch(['plan-next', '--slug', 'c3b', '--cwd', dir]);
+    assert.equal(ok.status, 0, `orig 缺失不应拦（旧行为）: ${ok.stderr}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('plan-next: 五件套齐 + orig 同构 → 正常出 next（C3 不误伤合法 run）', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'c3c');
+  mkdirSync(sdir, { recursive: true });
+  writeScaffold(sdir);
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify([C3_ENTRY]));
+  writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify([C3_ENTRY]));
+  try {
+    const r = runBatch(['plan-next', '--slug', 'c3c', '--cwd', dir]);
+    assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+    const j = JSON.parse(r.stdout);
+    assert.equal(j.next, 'a');
+    assert.equal(j.source, 'json');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -981,11 +1054,12 @@ test('verify B7: entry.artifact → isChoiceApp 观测 risk.paradigm（choice / 
 
 // ---------- 协议锚点 ----------
 
-// keep: 编排者必须跑的命令引用（verify / plan-next 动词）
+// keep: 编排者必须跑的命令引用（verify / plan-next 动词；裸 PATH 形态——装到目标仓也能用，B1）
 test('协议锚点：SKILL.md 步骤 2.2 走 socai-batch verify；orchestration.spec 有 socai-batch 协议节', () => {
   const skill = readFileSync(SKILL_PATH, 'utf8');
-  assert.match(skill, /socai-batch\.mjs verify/, 'SKILL.md 2.2 须改为跑 socai-batch verify 读 next');
-  assert.match(skill, /socai-batch\.mjs plan-next/, 'SKILL.md 2.1 须提 plan-next');
+  assert.match(skill, /socai-batch(\.mjs)? verify/, 'SKILL.md 2.2 须改为跑 socai-batch verify 读 next');
+  assert.match(skill, /socai-batch(\.mjs)? plan-next/, 'SKILL.md 2.1 须提 plan-next');
+  assert.ok(!skill.includes('node socai-batch.mjs'), 'SKILL.md 不得再含 node socai-batch.mjs 死链形态（B1：目标仓无此相对路径）');
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(spec, /socai-batch 协议/, 'orchestration.spec.md 缺 socai-batch 协议节');
 });
@@ -2300,6 +2374,7 @@ test('双通道独立：gate 类烧满 3 后，blocker 类 review-done 仍可 fi
 test('plan-revise: --whitelist 追加 + orig 重快照 + plan_revise 事件 + validator 全绿', () => {
   const { dir } = mkRedGreenRepo();
   writeFeatureList(dir, 'pr1', { orig: [ENTRY] });
+  writeScaffold(path.join(dir, '.socai', 'pr1'));
   const logRoot = mkTmp('socai-batch-log-');
   const runId = startRun(logRoot, 'pr1');
   try {
@@ -2417,6 +2492,69 @@ test('anchor: goal + 00-master 非目标/Invariants + 进度，≤20 行（防�
     assert.ok(card.split('\n').length <= 21, `锚定卡 ≤20 行，实际 ${card.split('\n').length}`);
   } finally {
     cleanup(dir, logRoot);
+  }
+});
+
+test('resume: 旧格式（只有 progress.md 无 feature_list.json）→ 迁移指引「转 JSON」，不再写 plan-next 续跑（C5）', () => {
+  const dir = mkTmp('socai-batch-resume-');
+  const sdir = path.join(dir, '.socai', 'old1');
+  mkdirSync(sdir, { recursive: true });
+  writeFileSync(path.join(sdir, 'progress.md'), [
+    '# progress', '',
+    '| 批次 | 主题 | 状态 |',
+    '|------|------|------|',
+    '| B1 | alpha | ✅ |',
+    '',
+  ].join('\n'));
+  const logRoot = mkTmp('socai-batch-log-');
+  try {
+    const r = runBatch(['resume', '--slug', 'old1'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /Markdown 批次表退路已删/, '明示 markdown 退路已删');
+    assert.match(r.stdout, /转 JSON/, '给迁移指引（B1 schema → validator → doctor → resume）');
+    assert.match(r.stdout, /feature-list\.mjs/, '指到 validator');
+    assert.ok(!r.stdout.includes('plan-next 续跑'), '不得再写「plan-next 续跑」（退路已删，假指路比死路更糟）');
+  } finally {
+    cleanup(dir, logRoot);
+  }
+});
+
+test('resume: .socai/<slug>/ 不存在 → exit 2 stderr（N4 死路防护）', () => {
+  const dir = mkTmp('socai-batch-n4-');
+  try {
+    const r = runBatch(['resume', '--slug', 'ghost'], { cwd: dir });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /不存在/);
+    assert.equal(r.stdout.trim(), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('anchor: .socai/<slug>/ 不存在 → exit 2 stderr（N4 死路防护）', () => {
+  const dir = mkTmp('socai-batch-n4-');
+  try {
+    const r = runBatch(['anchor', '--slug', 'ghost'], { cwd: dir });
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /不存在/);
+    assert.equal(r.stdout.trim(), '');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('--help: 无子命令或任意子命令带 --help → USAGE 到 stdout、exit 0（N1）', () => {
+  const dir = mkTmp('socai-batch-help-');
+  try {
+    const bare = runBatch(['--help'], { cwd: dir });
+    assert.equal(bare.status, 0, `stderr: ${bare.stderr}`);
+    assert.match(bare.stdout, /用法: node socai-batch\.mjs plan-next/, 'USAGE 打到 stdout');
+    const withCmd = runBatch(['plan-next', '--help'], { cwd: dir });
+    assert.equal(withCmd.status, 0, `stderr: ${withCmd.stderr}`);
+    assert.match(withCmd.stdout, /用法/, '子命令带 --help 同样出 USAGE');
+    assert.equal(withCmd.stderr.trim(), '', '不走 stderr（与用法错区分）');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

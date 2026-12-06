@@ -60,7 +60,7 @@ test('SKILL: 旧句「高风险才 pause」已废止（无有效条文命中）'
 test('SKILL: auto 无人值守——禁问条文 + 默认推荐路线锚点齐全', () => {
   assert.match(SKILL, /auto = 无人值守/, '缺 auto 无人值守定义');
   assert.match(SKILL, /禁止任何形式提问\/等确认/, '缺 auto 禁问条文');
-  assert.match(SKILL, /auto 默认推荐路线/, '缺 auto 默认路线锚点');
+  assert.match(SKILL, /auto 默认(推荐)?路线/, '缺 auto 默认路线锚点');
   assert.match(SKILL, /AUTO_ASSUMED=1/, '缺 AUTO_ASSUMED=1 假设记账锚点');
   // 三处历史「先问」条文须有 auto 豁免或默认路线覆盖
   assert.match(SKILL, /auto 不问，走默认 `wip-anchor-then-branch`/, 'baseline 歧义缺 auto 默认路线');
@@ -102,6 +102,7 @@ test('SKILL: 宿主 spawn 三选一（禁止猜）', () => {
   assert.match(SKILL, /禁止猜/, '缺「禁止猜」宿主协议');
 });
 
+// keep: orch spec agent-behavior GWT 存在性锚——分流后 orchestration.spec 仍是编排者行为 SSOT 的一部分，锚丢失即 spec 静默退化
 test('specs/socai/orchestration.spec.md 存在且含 baseline/merge/auto GWT 锚点', () => {
   assert.ok(existsSync(ORCH_SPEC_PATH), '缺 specs/socai/orchestration.spec.md');
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
@@ -156,6 +157,7 @@ test('B2 真值闭环: SKILL gate_summary_path 透传 + reviewer 4 类集成盲�
 
 // --- mechanical-loop B4a: review-done（blocker-only + carry disposition）协议锚点 ---
 
+// keep: 反向锚防回潮（旧句「CONCERNS 自动修」废止）+ orch spec blocker-only/disposition 条文存在性——concern 不触发 fixer 是判断纪律，无机器等价物
 test('B4a: SKILL 不再含「review CONCERNS 自动修一轮再审」，改为 blocker-only；orchestration.spec 同步', () => {
   assert.ok(!SKILL.includes('review CONCERNS 自动修一轮再审'), 'SKILL 仍含旧句「review CONCERNS 自动修一轮再审」');
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
@@ -167,14 +169,14 @@ test('B4a: SKILL 不再含「review CONCERNS 自动修一轮再审」，改为 b
 
 // keep: 编排者必须跑的命令引用（review-done 的 disposition/retry/exhausted 决策已由 socai-batch 行为测试覆盖）
 test('B4a: SKILL 含 review-done 命令引用', () => {
-  assert.match(SKILL, /socai-batch\.mjs review-done/, 'SKILL 缺 review-done 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? review-done/, 'SKILL 缺 review-done 动词');
 });
 
 // --- mechanical-loop B4b: finish / distill 的 SKILL 命令锚点（spec 侧条文已分流到行为测试 socai-batch.test.mjs） ---
 
 // keep: 编排者必须传的 flag
 test('B4b: SKILL 含 finish 动词 + --accept-unreviewed + --distill=prepare + distill prompt 指针', () => {
-  assert.match(SKILL, /socai-batch\.mjs finish/, 'SKILL 缺 finish 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? finish/, 'SKILL 缺 finish 动词');
   assert.match(SKILL, /--accept-unreviewed/, 'SKILL 缺 --accept-unreviewed 锚点');
   assert.match(SKILL, /--distill=prepare/, 'SKILL 缺 --distill=prepare 锚点');
   assert.match(SKILL, /--distill=done/, 'SKILL 缺 --distill=done 收口锚点');
@@ -189,7 +191,7 @@ test('B6: SKILL initializer 五件套锚点 + validator 门（非 0 不得进 ex
   for (const a of ['feature_list.json', 'feature_list.orig.json', 'init.sh', 'repo-notes.md']) {
     assert.ok(SKILL.includes(a), `SKILL 缺 initializer 产物锚点: ${a}`);
   }
-  assert.match(SKILL, /不在 00-master 含批次清单/, 'SKILL 缺「00-master 只留意图」条文');
+  assert.match(SKILL, /不在 00-master 含批次清单|00-master[^。\n]*不含批次清单/, 'SKILL 缺「00-master 只留意图」条文');
   assert.match(SKILL, /validator 非 0 不得进 executor/, 'SKILL 缺 validator 门条文（BLOCKER 级）');
   assert.match(SKILL, /STOP，不降级 markdown|不降级 markdown/, 'SKILL 缺 auto 非 trivial 无 JSON → STOP 条文');
   assert.match(SKILL, /重新快照/, 'SKILL 缺修订 / 加 sweep / entry 改动重快照 orig 条文（I8）');
@@ -206,14 +208,15 @@ test('B6: SKILL initializer 五件套锚点 + validator 门（非 0 不得进 ex
 
 // keep: 命令引用
 test('B7: SKILL 循环四动词 + recall 事件描述（B8 report 要读）+ guide 指针', () => {
-  assert.match(SKILL, /socai-batch\.mjs plan-next/, 'SKILL 缺 plan-next 动词');
-  assert.match(SKILL, /socai-batch\.mjs verify/, 'SKILL 缺 verify 动词');
-  assert.match(SKILL, /socai-batch\.mjs review-done/, 'SKILL 缺 review-done 动词');
-  assert.match(SKILL, /socai-batch\.mjs finish/, 'SKILL 缺 finish 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? plan-next/, 'SKILL 缺 plan-next 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? verify/, 'SKILL 缺 verify 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? review-done/, 'SKILL 缺 review-done 动词');
+  assert.match(SKILL, /socai-batch(\.mjs)? finish/, 'SKILL 缺 finish 动词');
   assert.match(SKILL, /--type recall/, 'SKILL 「留」清单显式含 recall 事件描述（B8 report 要读）');
   assert.match(SKILL, /docs\/socai-guide\.md/, 'SKILL 缺瘦身细则指针（gate 清单 / attempts / batch_base / distill 闸 / isChoiceApp 命令移 guide）');
 });
 
+// keep: executor prompt 文本锚——executor 是 spawn 的 subagent，其开工仪式行为测试够不到，只能锚 prompt 条文
 test('B7: executor.md 开工仪式 + init.sh 冒烟 + trailer + 翻 passes 锚点', () => {
   const executor = readFileSync(EXECUTOR_PATH, 'utf8');
   assert.match(executor, /开工仪式/, 'executor.md 缺开工仪式节');
@@ -234,6 +237,7 @@ test('B7: executor.md 开工仪式 + init.sh 冒烟 + trailer + 翻 passes 锚�
   assert.match(executor, /switch\/merge\/push|绝不 switch/, '保留不 switch/merge/push 纪律');
 });
 
+// keep: orch spec 四动词/收工 GWT 存在性锚——脚本行为分流到 socai-batch.test.mjs 后，spec 侧条文仍是 SSOT 的一部分
 test('B7: orchestration.spec 循环四动词节 + executor 收工 GWT（init.sh 停 / trailer / repo-notes 追加 / I12 补）', () => {
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(spec, /四动词/, 'spec 缺循环四动词节');
@@ -244,6 +248,7 @@ test('B7: orchestration.spec 循环四动词节 + executor 收工 GWT（init.sh 
   assert.match(spec, /spawn_prompt|feature-<id>\.prompt\.md/, 'spec 缺 plan-next spawn prompt GWT');
 });
 
+// keep: ma-v3 spec 执行层/持久层 GWT 存在性锚 + 旧句「commit 到分支 + 更新 progress」废止防回潮——spine 口径的 SSOT 锚
 test('B7: ma-v3 spec 执行层改「commit + 翻 passes」；持久层改 00-master（意图）+ feature_list（执行单元）', () => {
   const spec = readFileSync(MAV3_SPEC_PATH, 'utf8');
   assert.ok(!spec.includes('commit 到 socai/<slug> 分支 + 更新 .socai/<slug>/progress'), 'ma-v3 spec 仍含旧句「commit + 更新 progress」');
@@ -254,6 +259,7 @@ test('B7: ma-v3 spec 执行层改「commit + 翻 passes」；持久层改 00-mas
 
 // --- direction-first-slim B1: plan-review 两层 5 维（零能力丢失反例锚点：被删计划维由机械门禁/事后 review 接住） ---
 
+// keep: SSOT=代码 PLAN_REVIEW_DIMS + prompt 构造，这里锚的是镜像义务——attack SKILL 侧维度漂移无行为测试兜底，只能靠镜像断言抓
 // SSOT = socai-call.mjs 的 PLAN_REVIEW_DIMS + buildPlanReviewPrompt；attack SKILL.md 只镜像维度名。
 test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删维度下线', () => {
   assert.equal(PLAN_REVIEW_DIMS.length, 5, 'PLAN_REVIEW_DIMS 应为两层 2+3 五维');
@@ -282,6 +288,7 @@ test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删�
   }
 });
 
+// keep: 计划者判断纪律锚——方向核对自审 + spike 分流是计划期判断，无机器等价物；40%/横跨教条的废止靠反向锚防回潮
 test('plan skill: 自审切方向核对（去横跨教条与 40% 假定量）', () => {
   const plan = readFileSync(path.join(root, '.claude/skills/socai-plan/SKILL.md'), 'utf8');
   assert.ok(plan.includes('方向与致命假设已核对'), 'plan 缺方向核对自审项');
@@ -302,6 +309,7 @@ const SPIKE_PATH = path.join(root, '.claude/skills/socai-spike/SKILL.md');
 const README_PATH = path.join(root, 'README.md');
 const AGENTS_PATH = path.join(root, 'AGENTS.md');
 
+// keep: 证伪轨铁律锚——隔离分支/禁直合/三裁决/禁模型自动触发是 spike 硬约束，文字存在性即契约
 test('B3: socai-spike skill 存在 + 3 条硬约束锚点 + 非强制边界', () => {
   assert.ok(existsSync(SPIKE_PATH), '缺 socai-spike/SKILL.md');
   const spike = readFileSync(SPIKE_PATH, 'utf8');
@@ -324,6 +332,7 @@ test('B3: /socai SKILL 分流 + Scout 锚点', () => {
   assert.match(SKILL, /repo-notes\.md/, 'Scout 落点锚点');
 });
 
+// keep: orch spec 证伪前后取舍 GWT 存在性锚——分流后仍是 SSOT 的一部分，节被删即证伪轨契约静默丢失
 test('B3: orchestration spec 证伪前后取舍 GWT 节', () => {
   const orch = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(orch, /证伪前后取舍/, '缺 GWT 节标题');
@@ -331,6 +340,7 @@ test('B3: orchestration spec 证伪前后取舍 GWT 节', () => {
   assert.match(orch, /只读 Scout|只读 Explore/, '缺 Scout GWT');
 });
 
+// keep: 入口断链防回潮——README/AGENTS 是用户照着敲的文案，删入口行/用途/非强制边界即红
 test('B3: README 与 AGENTS 入口钉死（用途 + 非强制边界）', () => {
   for (const [label, text] of [['README', readFileSync(README_PATH, 'utf8')], ['AGENTS', readFileSync(AGENTS_PATH, 'utf8')]]) {
     assert.ok(text.includes('/socai-spike'), `${label} 缺 /socai-spike 入口`);

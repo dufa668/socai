@@ -37,6 +37,7 @@ import {
   resolveGlobalConfigPath, resolveProjectConfigPath, filterProjectConfig, envGet,
   NATIVE_SESSION_FAMILY, backendFamily, extractRiskField,
   EXTERNAL_EXECUTOR_BACKENDS,
+  verifyAll, renderVerifyTable,
 } from './socai-backends.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 
@@ -356,9 +357,21 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const cwd = hooks.cwd;
 
   const [cmd, ...rest] = argv;
-  if (cmd !== 'plan-review' && cmd !== 'diff-review' && cmd !== 'exec') {
-    err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600]\n');
+  if (cmd !== 'plan-review' && cmd !== 'diff-review' && cmd !== 'exec' && cmd !== 'verify') {
+    err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600] | verify\n');
     return 2;
+  }
+  // verify（探连通）：verifyAll 逐 backend probeBackend → renderVerifyTable 出表。只读、不写 run-log；
+  // 全 ok → exit 0，任一 fail → exit 1（backend 缺 bin / 缺鉴权也算 fail，reason 列给原因）。
+  if (cmd === 'verify') {
+    try {
+      const results = await verifyAll();
+      out.write(`${renderVerifyTable(results)}\n`);
+      return results.every((r) => r.ok) ? 0 : 1;
+    } catch (e) {
+      err.write(`[socai-call] verify 失败: ${e.message}\n`);
+      return 1;
+    }
   }
   // --slug <slug>（或 env SOCAI_RUN_SLUG）：plan-review 审完后机械写 plan_review 事件。
   // 值可能是位置参数须从文件参数剔除（每个 --slug 后的值都剔）；等号形式保留完整值（slug 可含 '='之外字符）
@@ -383,7 +396,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const timeoutArg = rest.find((f) => f.startsWith('--timeout'));
   const explicitTimeoutSec = timeoutArg ? Number(timeoutArg.split('=')[1]) : null;
   if (timeoutArg && !Number.isFinite(explicitTimeoutSec)) {
-    err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600]\n');
+    err.write('用法: node socai-call.mjs plan-review <master.md> [spec.md...] | diff-review <base> <head> | exec <prompt-file> [--timeout=3600] | verify\n');
     return 2;
   }
   // diff-review 无显式 --timeout 时在拿到 diff 后按行数自适应（见 adaptiveReviewTimeoutSec）

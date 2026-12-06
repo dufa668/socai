@@ -12,6 +12,8 @@ HOSTS="all"
 
 SKILLS="socai socai-plan socai-attack socai-spike"
 AGENTS="socai-executor socai-reviewer"
+# C2 退役清理：旧流程（v1 lt-* / v2 socai-run skill 入口 / lexi-* 旧名）装进宿主 skills 目录的残链。
+RETIRED_SKILLS="lt-plan lt-execute lt-review socai-run lexi-find-skills lexi-reskill-usage lexi-skill-creator"
 
 usage() {
   cat <<EOF
@@ -67,6 +69,37 @@ write_file() {
   printf "  wrote %s\n" "$dest"
 }
 
+place_bin() {
+  # place_bin NAME SRC DEST — bin 安装：软链优先；copy 退路按入口分型（C1）：
+  #   socai-call 相对 import socai-backends.mjs 与 _runtime/review-verdict.mjs → copy 时两件随行，否则 bin 断链；
+  #   socai-batch 静态 import 仓内 .claude/ 相对路径（feature-list / review-verdict），copy 后必断 →
+  #   报错 exit 1（不许产出跑不起来的 bin；提示手动 ln 或改用 socai-call）。
+  name=$1
+  src=$2
+  dest=$3
+  bin_dir=$(dirname "$dest")
+  mkdir -p "$bin_dir"
+  if [ -L "$dest" ] || [ ! -e "$dest" ]; then
+    if ln -sfn "$src" "$dest" 2>/dev/null && [ -e "$dest" ]; then
+      printf "  %s -> %s\n" "$dest" "$src"
+      return 0
+    fi
+    rm -f "$dest"
+    if [ "$name" = "socai-batch" ]; then
+      echo "✗ socai-batch copy 退路不可用：symlink 失败且该入口需要仓内相对路径（.claude/skills/socai/_runtime/*）。请手动 ln -s $src $dest 或改用 socai-call" >&2
+      return 1
+    fi
+    cp "$src" "$dest"
+    chmod +x "$dest"
+    cp "$REPO/socai-backends.mjs" "$bin_dir/socai-backends.mjs"
+    mkdir -p "$bin_dir/.claude/skills/socai/_runtime"
+    cp "$REPO/.claude/skills/socai/_runtime/review-verdict.mjs" "$bin_dir/.claude/skills/socai/_runtime/review-verdict.mjs"
+    printf "  %s (copy) <- %s（socai-backends.mjs + review-verdict.mjs 随行）\n" "$dest" "$src"
+    return 0
+  fi
+  printf "  skip (exists, not symlink): %s\n" "$dest"
+}
+
 adapt_agent_workbuddy() {
   # stdout: agent md with tools: → allowed-tools: + context: fork
   src=$1
@@ -92,11 +125,12 @@ install_runtime() {
   place "$REPO/.claude/skills/socai-run/references/gates" "$SOCAI_HOME/gates"
   place "$REPO/.claude/agents" "$SOCAI_HOME/agents"
   place_file "$REPO/.claude/skills/socai-attack/references/bug-signatures.md" "$SOCAI_HOME/refs/bug-signatures.md"
-  place_file "$REPO/socai-call.mjs" "$BIN_DIR/socai-call"
   chmod +x "$REPO/socai-call.mjs" 2>/dev/null || true
-  rm -f "$BIN_DIR/socai" "$BIN_DIR/ma"
-  place_file "$REPO/socai-batch.mjs" "$BIN_DIR/socai-batch"
+  place_bin socai-call "$REPO/socai-call.mjs" "$BIN_DIR/socai-call"
+  # C2：v1 入口退役 bin，装新时顺手清掉
+  rm -f "$BIN_DIR/socai" "$BIN_DIR/ma" "$BIN_DIR/ma-call"
   chmod +x "$REPO/socai-batch.mjs" 2>/dev/null || true
+  place_bin socai-batch "$REPO/socai-batch.mjs" "$BIN_DIR/socai-batch"
 
   if command -v npm >/dev/null 2>&1 && [ -f "$REPO/.claude/skills/socai/_runtime/package.json" ]; then
     (cd "$REPO/.claude/skills/socai/_runtime" && npm install --omit=dev --no-fund --no-audit >/dev/null 2>&1) \
@@ -108,6 +142,19 @@ install_runtime() {
 install_skills_into() {
   dest_root=$1
   mkdir -p "$dest_root"
+  # C2 退役清理：只清指向本仓的旧 symlink（不碰用户自有的非本仓同名 skill）。
+  for r in $RETIRED_SKILLS; do
+    p="$dest_root/$r"
+    if [ -L "$p" ]; then
+      t=$(readlink "$p")
+      case "$t" in
+        "$REPO"|"$REPO"/*)
+          rm -f "$p"
+          echo "  retired: rm ${p}（指向本仓旧 skill）"
+          ;;
+      esac
+    fi
+  done
   for s in $SKILLS; do
     place "$REPO/.claude/skills/$s" "$dest_root/$s"
   done
@@ -227,6 +274,26 @@ do_verify() {
   echo "=== socai 安装校验 ==="
   local rc=0
   verify_runtime || rc=1
+  # C2 反向断言：退役入口不允许复活（v1 旧 bin / 旧流程 skill 残链——装过旧版的机器必须已清）
+  retired_bin="$BIN_DIR/ma-call" # C2-REF（反向断言引用，非产出）
+  if [ -e "$retired_bin" ] || [ -L "$retired_bin" ]; then
+    echo "  ✗ 退役 bin 未清: ${retired_bin}（跑 ./install.sh 清理）"
+    rc=1
+  else
+    echo "  ✓ $retired_bin 已退役清理"
+  fi
+  retired_hits=0
+  for d in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.trae/skills" "$HOME/.workbuddy/skills" "$HOME/.codebuddy/skills"; do
+    [ -d "$d" ] || continue
+    for r in $RETIRED_SKILLS; do
+      if [ -e "$d/$r" ] || [ -L "$d/$r" ]; then
+        echo "  ✗ 退役 skill 残留: ${d}/${r}（跑 ./install.sh 清理）"
+        rc=1
+        retired_hits=1
+      fi
+    done
+  done
+  [ "$retired_hits" = 0 ] && echo "  ✓ 退役 skill 残链已清（${RETIRED_SKILLS}）"
   installed=""
   if [ -f "$SOCAI_HOME/installed-hosts" ]; then
     installed=$(cat "$SOCAI_HOME/installed-hosts")

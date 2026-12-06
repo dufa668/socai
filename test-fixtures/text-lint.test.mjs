@@ -10,10 +10,14 @@
 // 边界：只禁 slash 引用形态（以 /socai- 开头的 skill 命令引用，注释和 stderr 都算）。
 //   裸词「socai-run commit 前写」、目录路径「.socai/**」、「socai commit」不带 slash，不算 skill 命令引用，放行。
 //   路径形态「.claude/skills/socai-run/references/…」带 slash 但前面是路径字符（负向后行断言排除），放行。
-// 扫描集 = 六个运行时 gate 脚本；install-pre-commit.sh 是安装引导脚本非运行时 gate，不在扫描集。
+// 扫描集 = 八个运行时 gate 脚本（gates/ 下全部 check-*.sh + pre-commit.sh）；
+//   install-pre-commit.sh 是安装引导脚本非运行时 gate，不在扫描集。
 //
 // L4 lint：install.sh 的 v1/v2 残留禁令（ma-call 软链 / .config/ma 迁移 / lt-* 退役 skill 名）。
 // v1/v2 入口已删，installer 再产出它们就是复活死链——装了打不开，用户照文案敲必失败。
+// 豁免清理语境（C2 退役清理）：注释行 / RETIRED_SKILLS= 退役清单 / rm -f 删旧入口 / 「退役·残链·反向断言」词汇 /
+//   `[ -e ] || [ -L ]` 存在性守卫——这些是拆死链与防复活断言，不是产死链；lint 防的是「再产出」，
+//   place_file / ln -s / cp / mv / mkdir 等产出动词带退役 token 依旧抓。
 //
 // L5 lint：.claude/skills/ 一级目录名 allowlist（防手造孤儿 skill 目录——没进 installer 就是不存在的能力）。
 // L6 lint：install.sh SKILLS= 列表 == README「仓库里有什么」表 skill 行（装的和宣传的必须同一份清单）。
@@ -24,7 +28,7 @@
 //   人工审查裁决处置（ablation 未跑，0/9 run）；.claude/skills/** 与 .claude/agents/** 里出现
 //   该字样就是未收口的实验残留（要么删干净要么去掉标记保留内容），一律抓。
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,11 +60,13 @@ function tokenAdjacentSpecs(clause, token) {
 // 只留真正的 slash 命令引用（行首或空格/标点后的 /socai-*）。
 const GATE_CMD_RE = /(?<![\w.])\/socai-(?:plan|run|attack)\b/g;
 
-/** L1 扫描集：六个运行时 gate 脚本（references/gates/ 下） */
+/** L1 扫描集：八个运行时 gate 脚本（references/gates/ 下全部 check-*.sh + pre-commit.sh） */
 export const GATE_SCRIPTS = [
   'check-contract-change.sh',
   'check-file-whitelist.sh',
+  'check-hack-count.sh',
   'check-invariant.sh',
+  'check-runtime.sh',
   'check-spec-sync.sh',
   'check-test-gate.sh',
   'pre-commit.sh',
@@ -150,10 +156,19 @@ export const L4_FORBIDDEN = ['ma-call', '.config/ma', 'lt-plan', 'lt-execute', '
 
 /**
  * L4 lint：逐行扫 v1/v2 残留 token，返回命中 [{ file, line, tokens }]。
+ * 豁免清理语境（C2）：注释 / RETIRED_SKILLS 清单 / rm -f / 退役词汇 / 存在性守卫——拆死链与防复活断言不抓。
  */
 export function lintLegacyResidue(text, { file = '<inline>' } = {}) {
   const hits = [];
+  const cleanupContext = [
+    /^\s*#/, // 注释行：文档/口径说明，不产出
+    /^\s*RETIRED_SKILLS\+?=/, // 退役清单声明（含 SKILLS+= 追加形态）
+    /\brm\s+-f\b/, // 删旧入口
+    /退役|残链|反向断言/, // 清理词汇（echo 回显 / C2 断言注释）
+    /\]\s*\|\|\s*\[\s*-[eLf]\b/, // 双侧存在守卫 `[ -e ] || [ -L ]`（防复活断言；`&&` 接产出动词的不豁免）
+  ];
   text.split('\n').forEach((line, i) => {
+    if (cleanupContext.some((re) => re.test(line))) return;
     const tokens = L4_FORBIDDEN.filter((t) => line.includes(t));
     if (tokens.length) hits.push({ file, line: i + 1, tokens });
   });
@@ -165,9 +180,9 @@ test('L4 lint 函数：内联 fixture 抓 ma-call 软链 / lt-* 退役名 / .con
     lintLegacyResidue('place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"').length, 1, '应抓到 ma-call',
   );
   assert.deepEqual(
-    lintLegacyResidue('RETIRED_SKILLS="lt-plan lt-execute lt-review"')[0].tokens,
+    lintLegacyResidue('SKILLS="lt-plan lt-execute lt-review"')[0].tokens,
     ['lt-plan', 'lt-execute', 'lt-review'],
-    '一行三个退役名全抓',
+    '一行三个退役名全抓（产出清单形态；RETIRED_SKILLS= 退役清单属清理语境另测）',
   );
   assert.equal(lintLegacyResidue('cp "$HOME/.config/ma/config.json" "$CFG_DIR/"').length, 1, '应抓到 .config/ma');
 });
@@ -177,6 +192,44 @@ test('L4 lint 函数：边界——MA_DEEPSEEK_KEY / MA_LIFE_DIR 等大写 env �
     lintLegacyResidue('echo "  ⚠ deepseek key 未在 env" # MA_DEEPSEEK_KEY 仍兼容'),
     [],
     '大写 MA_ env 是向后兼容别名，不是 v1 入口',
+  );
+});
+
+test('L4 lint 函数：边界——退役清理语境放行（清单/rm/注释/防复活断言），产出仍抓', () => {
+  assert.deepEqual(
+    lintLegacyResidue('RETIRED_SKILLS="lt-plan lt-execute lt-review socai-run lexi-find-skills"'),
+    [],
+    '退役清单行是拆死链不是产死链（C2）',
+  );
+  assert.deepEqual(
+    lintLegacyResidue('rm -f "$BIN_DIR/socai" "$BIN_DIR/ma" "$BIN_DIR/ma-call"'),
+    [],
+    'rm 清理行放行',
+  );
+  assert.deepEqual(
+    lintLegacyResidue('# C2：v1 入口 ma-call 退役，装新时顺手清掉'),
+    [],
+    '注释行放行',
+  );
+  assert.deepEqual(
+    lintLegacyResidue('echo "  ✓ ma-call 已退役清理"'),
+    [],
+    '防复活断言回显（退役词汇）放行',
+  );
+  assert.deepEqual(
+    lintLegacyResidue('if [ -e "$BIN_DIR/ma-call" ] || [ -L "$BIN_DIR/ma-call" ]; then'),
+    [],
+    '存在性守卫（防复活）放行',
+  );
+  assert.equal(
+    lintLegacyResidue('place_file "$REPO/socai-call.mjs" "$BIN_DIR/ma-call"').length,
+    1,
+    '产出 ma-call 入口仍抓',
+  );
+  assert.equal(
+    lintLegacyResidue('[ -e "$BIN_DIR/ma-call" ] && ln -s "$REPO/x" "$BIN_DIR/ma-call"').length,
+    1,
+    '守卫后接产出动词（ln -s）仍抓',
   );
 });
 
@@ -199,9 +252,12 @@ export const SKILLS_ALLOWLIST = [
  * L5 lint：扫 skillsDir 一级目录名，返回不在 allowlist 的 [{ dir }]。
  */
 export function lintSkillsAllowlist(skillsDir) {
+  // N7：目录判定用 statSync（follow symlink）——dirent.isDirectory 是 lstat 语义，
+  // symlink→目录（install.sh 软链安装形态）会被当文件静默漏判，孤儿目录检测出现盲区。
   return readdirSync(skillsDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
-    .map((e) => e.name)
+    .map((e) => path.join(skillsDir, e.name))
+    .filter((p) => statSync(p).isDirectory())
+    .map((p) => path.basename(p))
     .filter((name) => !SKILLS_ALLOWLIST.includes(name))
     .map((dir) => ({ dir }));
 }
@@ -226,10 +282,17 @@ test('L5 真文件扫描：.claude/skills/ 一级目录全在 allowlist', () => 
   );
 });
 
-/** L6：install.sh 的 SKILLS="..." 列表 → [name] */
+/**
+ * L6：install.sh 的 SKILLS="..." 列表 → [name]。
+ * grep 确认 install.sh 目前只有一行式 `SKILLS="..."`（无 `SKILLS+=` 追加形态）；解析仍按多行合并——
+ * `SKILLS+=` 追加行也计入，防 install.sh 日后改追加形态时 lint 漏读装了没宣传的 skill。
+ */
 export function parseSkillsList(installShText) {
-  const m = installShText.match(/^SKILLS="(.+)"$/m);
-  return m ? m[1].trim().split(/\s+/) : [];
+  const names = [];
+  for (const m of installShText.matchAll(/^SKILLS\+?="(.+)"$/gm)) {
+    names.push(...m[1].trim().split(/\s+/));
+  }
+  return names;
 }
 
 /** L6：README「仓库里有什么」节表格里首列含 .claude/skills/<name>/ 的行 → [name]（容忍反引号；只认 | 开头的表格行，节内 prose 提及不算） */
@@ -372,6 +435,39 @@ export const L8_GATE_ANCHORS = [
   'review_retry',
 ];
 
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * L8 lint：扫源码里被禁 gate 名作 SKILL 散文锚（形状无关），返回违规 [{ gate, line, text }]。
+ * 抓三种 SKILL 断言形态（正则字面量 / 引号字符串都算）：
+ *   assert.match(SKILL, /<gate>/) · assert.doesNotMatch(SKILL, /…<gate>/…) · assert.ok(SKILL.includes('<gate>'))
+ * spec 锚（assert.match(spec, …) 等非 SKILL 目标）不禁——spec 节名仍是合法锚点。
+ * 边界：仅断言目标参数内命中才算（match 形态只看正则字面量段，includes 形态要求引号紧贴 gate 名），
+ * 失败消息参数里的 gate 名不算。
+ */
+export function lintSkillGateAnchors(src) {
+  const shapes = L8_GATE_ANCHORS.map((g) => {
+    const e = escapeRe(g);
+    return {
+      gate: g,
+      re: new RegExp(
+        `assert\\.match\\(\\s*SKILL\\s*,\\s*/[^/\\n]*${e}` +
+          `|assert\\.doesNotMatch\\(\\s*SKILL\\s*,\\s*/[^/\\n]*${e}` +
+          `|assert\\.ok\\(\\s*SKILL\\.includes\\(\\s*['"\`]${e}['"\`]`,
+      ),
+    };
+  });
+  const hits = [];
+  src.split('\n').forEach((line, i) => {
+    for (const { gate, re } of shapes) {
+      if (re.test(line)) hits.push({ gate, line: i + 1, text: line.trim() });
+    }
+  });
+  return hits;
+}
+
 /** L9 禁词：消融实验临时标记（裁决处置后不允许再出现在 agent-facing 文本里） */
 export const L9_ABLATION_MARK = 'ablation:drop';
 
@@ -393,7 +489,10 @@ export function l9ScanTargets() {
     const walk = (d) => {
       for (const e of readdirSync(d, { withFileTypes: true })) {
         const p = path.join(d, e.name);
-        if (e.isDirectory()) walk(p);
+        // N7：statSync（follow symlink）判目录——dirent.isDirectory 会把 symlink→目录当文件推进 targets，
+        // 下游 readFileSync 即 EISDIR。stat 失败（悬空 symlink）也按文件推：由读文件侧 fail-closed 记违规。
+        const isDir = (() => { try { return statSync(p).isDirectory(); } catch { return false; } })();
+        if (isDir) walk(p);
         else targets.push(p);
       }
     };
@@ -417,7 +516,15 @@ test('L9 lint 函数：标记拆两行也各记一处', () => {
 test('L9 真文件扫描：.claude/skills/** 与 .claude/agents/** 无 ablation:drop 残留', () => {
   const targets = l9ScanTargets();
   assert.ok(targets.length > 0, '扫描集不应为空');
-  const violations = targets.flatMap((abs) => lintAblationMarkers(readFileSync(abs, 'utf8'), { file: abs }));
+  // N7：读文件对目录/悬空 symlink（EISDIR/ENOENT 等）→ 记一条违规并继续（fail-closed 语义不变：
+  // 扫不了的路径必须可见可数，不许静默漏扫也不许整测崩溃）。
+  const violations = targets.flatMap((abs) => {
+    try {
+      return lintAblationMarkers(readFileSync(abs, 'utf8'), { file: abs });
+    } catch (e) {
+      return [{ file: abs, line: 0, text: `不可读（${e.code || e.message}）——L9 扫描集含非常规路径` }];
+    }
+  });
   const detail = violations.map((v) => `${v.file}:${v.line} ${v.text}`).join('\n  ');
   assert.deepEqual(
     violations,
@@ -426,14 +533,37 @@ test('L9 真文件扫描：.claude/skills/** 与 .claude/agents/** 无 ablation:
   );
 });
 
-test('L8 真文件扫描：protocol-baseline keep 注释 ≥15 且 gate 名不再作 SKILL 散文锚', () => {
+test('L8 lint 函数：形状无关——SKILL 断言三形态均抓，spec 锚与失败消息放行', () => {
+  const bad = [
+    `assert.match(SKILL, /E2E_MISSING/);`,
+    `assert.doesNotMatch(SKILL, /review_retry/);`,
+    `assert.ok(SKILL.includes('fixer_exhausted'));`,
+    `assert.ok(SKILL.includes("TRAILER_MISSING"));`,
+  ].join('\n');
+  const hits = lintSkillGateAnchors(bad);
+  assert.equal(hits.length, 4, '临时副本含禁用形态 → 检测函数应逐处返回违规');
+  assert.deepEqual(hits.map((h) => h.gate), ['E2E_MISSING', 'review_retry', 'fixer_exhausted', 'TRAILER_MISSING']);
+  assert.deepEqual(
+    lintSkillGateAnchors([
+      `assert.match(spec, /E2E_MISSING/);`, // spec 锚不禁
+      `assert.match(SKILL, /baseline=clean-cut/, '缺 E2E_MISSING');`, // gate 名在失败消息参数 → 放行
+      `assert.ok(SKILL.includes('not_a_gate'));`,
+    ].join('\n')),
+    [],
+    'spec 锚 / 非禁词 / 消息参数里的 gate 名均放行',
+  );
+});
+
+test('L8 真文件扫描：protocol-baseline keep 注释 ≥15 且 gate 名不再作 SKILL 散文锚（形状无关）', () => {
   const src = readFileSync(path.join(root, 'test-fixtures/protocol-baseline.test.mjs'), 'utf8');
   const keepCount = (src.match(/\/\/ keep:/g) ?? []).length;
   assert.ok(keepCount >= 15, `判断铁律锚必须带 // keep: 理由：实际 ${keepCount} < 15`);
-  const banned = L8_GATE_ANCHORS.filter((g) => new RegExp(`assert\\.match\\(SKILL,\\s*/${g}/`).test(src));
+  const violations = lintSkillGateAnchors(src);
   assert.deepEqual(
-    banned,
+    violations,
     [],
-    `gate 名不得再作 SKILL 散文锚（行为测试在 socai-batch.test.mjs）：${banned.join(', ')}`,
+    `gate 名不得再作 SKILL 散文锚（行为测试在 socai-batch.test.mjs；spec 锚 assert.match(spec,…) 不禁）：\n  ${violations
+      .map((v) => `:${v.line} ${v.gate}`)
+      .join('\n  ')}`,
   );
 });

@@ -292,6 +292,30 @@ function runPlanNext(opts, { env, out, err }) {
       err.write(`plan-next: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
       return 2;
     }
+    // C3 doctor↔plan-next 一致性：JSON 命中后先过 doctor 同款两查，防「plan-next 放行、doctor 一身 issue」口径分裂。
+    // 查一：五件套存在性（feature_list.json 是本命令入口，查其余三件）。
+    const FIVE = ['init.sh', 'repo-notes.md', '00-master.md'];
+    const missing = FIVE.filter((f) => !existsSync(path.join(dir, f)));
+    if (missing.length) {
+      err.write(`plan-next: 五件套缺 ${missing.join(', ')}（先跑 socai-batch doctor --slug ${opts.slug} 看全量 issues）\n`);
+      return 2;
+    }
+    // 查二：tamper（I8 同款：orig 存在才查——orig 缺失保持旧行为，不在此拦）。
+    const origPath = path.join(dir, 'feature_list.orig.json');
+    if (existsSync(origPath)) {
+      let orig;
+      try {
+        orig = JSON.parse(readFileSync(origPath, 'utf8'));
+      } catch (e) {
+        err.write(`plan-next: feature_list.orig.json 不是合法 JSON: ${e.message}\n`);
+        return 2;
+      }
+      const tampered = tamperDiff(data, orig);
+      if (tampered.length) {
+        err.write(`plan-next: FEATURE_LIST_TAMPERED（${tampered.slice(0, 3).join('; ')}；先跑 socai-batch doctor --slug ${opts.slug} 看 issues）\n`);
+        return 2;
+      }
+    }
     const remaining = data.filter((e) => e.passes === false).length;
     const next = selectNextEntry(data);
     if (!next) {
@@ -1765,6 +1789,10 @@ export function runResume(opts, { env, out, err }) {
   }
   const cwd = path.resolve(opts.cwd || process.cwd());
   const dir = slugDirOf(cwd, opts.slug);
+  if (!existsSync(dir)) {
+    err.write(`${USAGE}\nresume: .socai/${opts.slug}/ 不存在（无此 run 可恢复）\n`);
+    return 2;
+  }
   const lines = [];
   const runId = readRunId(env, opts.slug);
   const events = runId ? (readEvents(env, opts.slug) || []) : [];
@@ -1796,8 +1824,12 @@ export function runResume(opts, { env, out, err }) {
     } catch (e) {
       lines.push(`features: feature_list.json 解析失败（${e.message}）`);
     }
+    lines.push('恢复动作：编排者读 progress.md 对齐叙事 → plan-next 续跑；carry open ≠ 0 → 收尾前 sweep 清零');
   } else {
+    // C5：Markdown 批次表退路已删（债 #1 已还）——旧格式 run 给迁移四步，不再假称能续跑。
     lines.push('features: 无 feature_list.json');
+    lines.push('⚠️ Markdown 批次表退路已删（债 #1 已还）：本 run 是旧格式。转 JSON：按 B1 schema（_runtime/feature-list.mjs 顶部注释）把 progress.md 批次表翻成 .socai/<slug>/feature_list.json → node $SOCAI_HOME/runtime/feature-list.mjs 校验 → socai-batch doctor --slug <slug> 确认 → 再 resume。');
+    lines.push('恢复动作：编排者读 progress.md 对齐叙事；carry open ≠ 0 → 收尾前 sweep 清零');
   }
   const carry = carryStats(path.join(dir, 'carry.md'));
   if (carry.exists && (carry.open.length || carry.deferred || carry.unreviewed.length)) {
@@ -1807,7 +1839,6 @@ export function runResume(opts, { env, out, err }) {
     const prog = readFileSync(path.join(dir, 'progress.md'), 'utf-8').split('\n').filter((l) => l.includes('batch_base='));
     if (prog.length) lines.push(`batch_base: ${prog[prog.length - 1].trim().replace(/^.*?batch_base=/, '').split(/\s/)[0]}（progress.md 最后一条）`);
   } catch { /* 无 progress.md 静默 */ }
-  lines.push('恢复动作：编排者读 progress.md 对齐叙事 → plan-next 续跑；carry open ≠ 0 → 收尾前 sweep 清零');
   for (const l of lines.slice(0, 40)) out.write(`${l}\n`);
   return 0;
 }
@@ -1824,6 +1855,10 @@ export function runAnchor(opts, { env, out, err }) {
   }
   const cwd = path.resolve(opts.cwd || process.cwd());
   const dir = slugDirOf(cwd, opts.slug);
+  if (!existsSync(dir)) {
+    err.write(`${USAGE}\nanchor: .socai/${opts.slug}/ 不存在（无此 run 可锚定）\n`);
+    return 2;
+  }
   const lines = [`# anchor ${opts.slug}`];
   const events = (() => { try { return readEvents(env, opts.slug) || []; } catch { return []; } })();
   const start = events.find((e) => e.type === 'run_start');
@@ -1850,8 +1885,9 @@ export function runAnchor(opts, { env, out, err }) {
  *   2 feature_list.json 过 validateFeatureList({initial:false}) → DOCTOR_INVALID_LIST（detail 列 errors 前 3 条）
  *   3 orig vs 当前 list 过 tamperDiff（本就忽略 passes|commit）非空 → DOCTOR_TAMPERED
  *   4 init.sh 可执行（任一 x 位）→ DOCTOR_INIT_NOT_EXEC
- *   5 repo-notes.md ≤60 行 → DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>
- *   6 00-master.md 禁批次表（(/^\|\s*(批次|[Bb]atch)/ 命中）→ DOCTOR_MASTER_HAS_BATCH_TABLE
+ *   5 repo-notes.md ≤150 行（对齐 executor.md 契约；≤60 行为软性建议）→ DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>
+ *   6 00-master.md 禁批次表（(/^\|\s*(批次|[Bb]atch)\s*\|/ 命中——首列恰是「批次/Batch」才算表头，
+ *     '| Batch size | 32 |' 这类参数表首列是「Batch size」不命中）→ DOCTOR_MASTER_HAS_BATCH_TABLE
  * stdout 恒单行 JSON { ok, issues:[{code,file,detail}] }；ok=false → exit 1。
  * 只读：不写文件 / 不记 run-log / 不 spawn；缺 --slug 或目录不存在 → exit 2（stderr 用法）。
  */
@@ -1907,19 +1943,20 @@ export function runDoctor(opts, { env, out, err }) {
       issues.push({ code: 'DOCTOR_INIT_NOT_EXEC', file: 'init.sh', detail: `mode ${(mode & 0o777).toString(8)} 无 x 位` });
     }
   }
-  // 检查 5：repo-notes.md ≤60 行（initializer 常识弹药库应保持精炼）
+  // 检查 5：repo-notes.md ≤150 行（对齐 executor.md「>150 行先压缩最旧」契约；≤60 行为软性建议）
   if (present.get('repo-notes.md')) {
     const lines = readFileSync(path.join(dir, 'repo-notes.md'), 'utf-8').split('\n');
     if (lines[lines.length - 1] === '') lines.pop();
-    if (lines.length > 60) {
-      issues.push({ code: `DOCTOR_REPO_NOTES_TOO_LONG:${lines.length}`, file: 'repo-notes.md', detail: `超 60 行上限（实际 ${lines.length}）` });
+    if (lines.length > 150) {
+      issues.push({ code: `DOCTOR_REPO_NOTES_TOO_LONG:${lines.length}`, file: 'repo-notes.md', detail: `超 150 行上限（实际 ${lines.length}；≤60 行为软性建议）` });
     }
   }
-  // 检查 6：00-master.md 是目标锚不是进度账——批次表只许进 progress.md
+  // 检查 6：00-master.md 是目标锚不是进度账——批次表只许进 progress.md。
+  // 首列须恰是「批次/Batch」单元格（尾随 \s*\|）：'| Batch size | 32 |' 的首列是「Batch size」（参数表），不命中。
   if (present.get('00-master.md')) {
     const hit = readFileSync(path.join(dir, '00-master.md'), 'utf-8')
       .split('\n')
-      .find((l) => /^\|\s*(批次|[Bb]atch)/.test(l));
+      .find((l) => /^\|\s*(批次|[Bb]atch)\s*\|/.test(l));
     if (hit) {
       issues.push({ code: 'DOCTOR_MASTER_HAS_BATCH_TABLE', file: '00-master.md', detail: `批次表混入 master（进度账归 progress.md）: ${hit.trim().slice(0, 40)}` });
     }
@@ -2863,6 +2900,11 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   const err = hooks.stderr || process.stderr;
 
   const [cmd, ...rest] = argv;
+  // N1：--help/-h 无论有无子命令都打 USAGE 到 stdout、exit 0（进 dispatch 前拦，免被 parseFlags 当未知 flag）。
+  if (cmd === '--help' || cmd === '-h' || rest.includes('--help') || rest.includes('-h')) {
+    out.write(`${USAGE}\n`);
+    return 0;
+  }
   if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor') {
     err.write(`${USAGE}\n`);
     return 2;

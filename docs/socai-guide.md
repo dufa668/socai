@@ -50,7 +50,7 @@
 ## 怎么用
 
 ### 前置
-- `socai verify` 探各 backend 连通。
+- `socai-call verify` 探各 backend 连通。
 - **executor（写码）**：默认原生；换后端配 `~/.config/socai/config.json` 的 `roles.executor`（cursor / claude-deepseek / claude-glm…）。deepseek/glm 鉴权三件套与 env 名细节见 `socai-backends.mjs` 顶部注释（已内置，无需手配）。
 - **reviewer（审码）**：跨模型推荐配 `roles.reviewer`（如 kimi/k3）；不配就全会话模型——review 变同模型 theater，gate 照常工作。
 - **★ 跨模型铁律**：executor 与 reviewer 必须**异模型族**（executor=glm 原生 → reviewer 必须 kimi/codex via socai-call；其余族可用原生 glm reviewer）。
@@ -82,7 +82,7 @@
 - `doctor` — 五件套六检查（只读，stdout 单行 JSON）
 - `report` — 从 run jsonl 实算指标出表，对照 `docs/socai-eval-baseline.md`
 
-`node socai-call.mjs <动词>`（bin：`socai-call`）：`plan-review` / `diff-review`（跨模型审）+ `exec`（外部 executor spawn）。
+`node socai-call.mjs <动词>`（bin：`socai-call`）：`plan-review` / `diff-review`（跨模型审）+ `exec`（外部 executor spawn）+ `verify`（探各 backend 连通，逐行 ok/fail 表）。
 
 runtime（源 `.claude/skills/socai/_runtime/`，装到 `$SOCAI_HOME/runtime/`）：
 

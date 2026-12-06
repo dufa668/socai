@@ -62,7 +62,8 @@ git clone <repo> socai && cd socai && ./install.sh
 | `.claude/skills/socai-spike/` | `/socai-spike` 证伪前置快速试错（方向未证专用；确定性任务不强制走 spike，直接 `/socai`） |
 | `.claude/agents/socai-executor.md` | 批次执行 subagent |
 | `.claude/agents/socai-reviewer.md` | 对抗 review subagent |
-| `socai-call.mjs` | `plan-review` / `diff-review` / `exec` |
+| `socai-call.mjs` | `plan-review` / `diff-review` / `exec` / `verify` |
+| `socai-batch.mjs` | 机械 gate 记账：plan-next / verify / review-done / finish / doctor / report |
 | `install.sh` | 全局安装（软链优先，失败则 copy） |
 
 ## 测试
