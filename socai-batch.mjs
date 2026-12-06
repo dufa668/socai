@@ -18,6 +18,8 @@
  *     **仍不 spawn 任何 agent**。stdout 单行 JSON：
  *       {next:"<id>", source:"json", feature:{…}, remaining:N, spawn_prompt_path, paradigm_review?}
  *       / {next:"none", remaining:N}
+ *       / --ready-set: {next:["<id>",…], source:"json", remaining:N, spawn_prompt_paths:[…]}
+ *         （并行候选集：依赖满足 + 白名单互斥，全 entry 有 wave 时取最小 wave 集；next 为数组）
  *
  *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
  *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
@@ -100,6 +102,8 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const USAGE = [
   '用法: node socai-batch.mjs plan-next --slug S [--cwd P]',
+  '      node socai-batch.mjs plan-next --slug S --ready-set [--max N] [--cwd P]',
+  '        （并行候选集：next 为数组 + spawn_prompt_paths，形状与单条模式不同；互斥规则以 socai-batch.test.mjs 为准）',
   '      node socai-batch.mjs plan-revise --slug S --feature <id> [--whitelist "f1,f2"]',
   '                                      [--spec-sync-exempt <token>] [--cwd P]',
   '      node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]',
@@ -153,6 +157,7 @@ function writeJson(out, obj) {
 
 const FLAG_KEYS = new Set([
   'slug', 'base', 'feature', 'batch', 'test-cmd', 'gate-timeout', 'cwd',
+  'ready-set', 'max', // plan-next --ready-set [--max N]（并行候选集）
   'whitelist', 'spec-sync-exempt', // plan-revise（whitelist 逗号分隔多文件）
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
@@ -204,6 +209,41 @@ export function selectNextEntry(entries) {
     if (deps.every((d) => byId.get(d)?.passes === true)) return e;
   }
   return null;
+}
+
+const hasValidWave = (e) => typeof e.wave === 'number' && Number.isInteger(e.wave) && e.wave >= 1;
+
+/**
+ * 并行候选集（ready-set-selector）：passes:false 且 depends_on 全 passes:true 的 entry，
+ * 白名单两两无交集（字符串相等），按数组序贪心，结果长度 ≤ max（默认 1）。
+ * wave 优先：全部 entry 都有合法 wave → 取依赖满足的最小 wave 集（同波互斥由 feature-list
+ * validator 的 wave 契约保证，cap max 超出留下一轮）；部分/全部无 wave → 贪心互斥回退。
+ * 互斥口径：任一方 whitelist 为空或缺失视为与全部相交（无法证明不相交就不许并行）。
+ */
+export function selectReadySet(entries, { max = 1 } = {}) {
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const candidates = entries.filter((e) => {
+    if (e.passes) return false;
+    const deps = Array.isArray(e.depends_on) ? e.depends_on : [];
+    return deps.every((d) => byId.get(d)?.passes === true);
+  });
+  if (candidates.length === 0) return [];
+  if (entries.length > 0 && entries.every(hasValidWave)) {
+    const minWave = Math.min(...candidates.map((e) => e.wave));
+    return candidates.filter((e) => e.wave === minWave).slice(0, max);
+  }
+  const whitelistOf = (e) => (Array.isArray(e.whitelist) ? e.whitelist : []);
+  const selected = [];
+  for (const c of candidates) {
+    if (selected.length >= max) break;
+    const wl = whitelistOf(c);
+    const conflict = selected.some((s) => {
+      const other = whitelistOf(s);
+      return wl.length === 0 || other.length === 0 || wl.some((p) => other.includes(p));
+    });
+    if (!conflict) selected.push(c);
+  }
+  return selected;
 }
 
 /**
@@ -273,6 +313,10 @@ function runPlanNext(opts, { env, out, err }) {
     err.write(`${USAGE}\nplan-next: 缺 --slug\n`);
     return 2;
   }
+  if (opts.max !== undefined && !opts['ready-set']) {
+    err.write(`${USAGE}\nplan-next: --max 须与 --ready-set 同用\n`);
+    return 2;
+  }
   const cwd = path.resolve(opts.cwd || process.cwd());
   const dir = path.join(cwd, '.socai', opts.slug);
   const flPath = path.join(dir, 'feature_list.json');
@@ -317,6 +361,31 @@ function runPlanNext(opts, { env, out, err }) {
       }
     }
     const remaining = data.filter((e) => e.passes === false).length;
+    // --ready-set：并行候选集（依赖满足 + 白名单互斥）。仍只读 feature_list、不 spawn；
+    // 唯一写行为同单条模式（每个 id 一个 feature-<id>.prompt.md）。next 为数组——与单条模式形状不同。
+    if (opts['ready-set']) {
+      const max = Number(opts.max === undefined ? 1 : opts.max);
+      if (!Number.isInteger(max) || max < 1) {
+        err.write(`${USAGE}\nplan-next: --max 须为正整数\n`);
+        return 2;
+      }
+      const set = selectReadySet(data, { max });
+      const paradigmReview = paradigmHit(path.join(dir, 'bug-memory.md'));
+      const paths = [];
+      for (const entry of set) {
+        const promptPath = path.join(dir, `feature-${entry.id}.prompt.md`);
+        try {
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(promptPath, buildSpawnPrompt(opts.slug, entry, { cwd, paradigmReview }));
+        } catch (e) {
+          err.write(`plan-next: spawn prompt 写入失败 ${promptPath}: ${e.message}\n`);
+          return 1;
+        }
+        paths.push(promptPath);
+      }
+      writeJson(out, { next: set.map((e) => e.id), source: 'json', remaining, spawn_prompt_paths: paths });
+      return 0;
+    }
     const next = selectNextEntry(data);
     if (!next) {
       writeJson(out, { next: 'none', source: 'json', remaining });
@@ -2912,7 +2981,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   let opts;
   try {
     // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
-    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : []);
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : []);
   } catch (e) {
     err.write(`${USAGE}\n${e.message}\n`);
     return 2;

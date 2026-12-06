@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { computeRunMetrics, computeSummary, detectEventDrift } from '../socai-batch.mjs';
+import { computeRunMetrics, computeSummary, detectEventDrift, selectReadySet } from '../socai-batch.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -363,6 +363,123 @@ test('plan-next: 五件套齐 + orig 同构 → 正常出 next（C3 不误伤合
     const j = JSON.parse(r.stdout);
     assert.equal(j.next, 'a');
     assert.equal(j.source, 'json');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------- plan-next --ready-set（并行候选集：依赖满足 + 白名单两两无交集；wave 优先） ----------
+
+/** ready-set 固定 fixture：a/b 白名单相交、c 独立、d depends_on a、e 无 whitelist。 */
+function rsEntries() {
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: false };
+  return [
+    { id: 'a', ...base, whitelist: ['a.mjs', 'shared.mjs'] },
+    { id: 'b', ...base, whitelist: ['b.mjs', 'shared.mjs'] },
+    { id: 'c', ...base, whitelist: ['c.mjs'] },
+    { id: 'd', ...base, depends_on: ['a'], whitelist: ['d.mjs'] },
+    { id: 'e', ...base }, // 无 whitelist 字段：与全部相交，只能单独成波
+  ];
+}
+
+test('selectReadySet: 贪心互斥——a/b 相交不同批、c 独立、d 依赖 a、e 无 whitelist 只能单独成波', () => {
+  const data = rsEntries();
+  const set = selectReadySet(data, { max: 4 });
+  assert.deepEqual(set.map((e) => e.id), ['a', 'c'], 'max:4 → 含其一（a 或 b）+ c，长度 ≤4');
+  assert.ok(!set.some((e) => e.id === 'b'), 'a 与 b 白名单相交，不得同批');
+  assert.ok(!set.some((e) => e.id === 'e'), 'e 无 whitelist → 与全部相交，不得与 a/c 同批');
+  assert.ok(set.length <= 4, '结果长度 ≤ max');
+
+  const one = selectReadySet(data, { max: 1 });
+  assert.equal(one.length, 1, 'max:1 → 长度 1');
+  assert.equal(one[0].id, 'a', '数组序贪心，首个候选先进');
+
+  assert.ok(!selectReadySet(data, { max: 4 }).some((e) => e.id === 'd'), 'd 在 a passes:true 前不进');
+  const afterA = structuredClone(data);
+  afterA[0].passes = true;
+  assert.deepEqual(selectReadySet(afterA, { max: 4 }).map((e) => e.id), ['b', 'c', 'd'], 'a 完成后 d 进（b/c/d 互不交集）');
+
+  const onlyE = structuredClone(data);
+  for (const e of onlyE.slice(0, 4)) e.passes = true;
+  assert.deepEqual(selectReadySet(onlyE, { max: 4 }).map((e) => e.id), ['e'], 'e 是唯一候选时可单独成波');
+
+  const empty = selectReadySet([], { max: 4 });
+  assert.deepEqual(empty, [], '空列表 → 空集');
+});
+
+test('selectReadySet: wave 优先——全 entry 有 wave → 依赖满足的最小 wave 集（cap max）；部分无 wave → 贪心回退', () => {
+  const base = { title: 'T', steps: ['s'], test_cmd: 'true', risk: 'low', passes: false };
+  const waveList = [
+    { id: 'p', ...base, wave: 1, whitelist: ['p.mjs'] },
+    { id: 'q', ...base, wave: 1, whitelist: ['q.mjs'] },
+    { id: 'r', ...base, wave: 2, depends_on: ['p'], whitelist: ['r.mjs'] },
+    { id: 's', ...base, wave: 2, whitelist: ['s.mjs'] },
+  ];
+  assert.deepEqual(selectReadySet(waveList, { max: 4 }).map((e) => e.id), ['p', 'q'], 'wave 1 集（r 依赖 p 未满足）');
+  assert.deepEqual(selectReadySet(waveList, { max: 1 }).map((e) => e.id), ['p'], 'cap max=1，超出留下一轮');
+  const doneW1 = structuredClone(waveList);
+  for (const e of doneW1.filter((x) => x.wave === 1)) e.passes = true;
+  assert.deepEqual(selectReadySet(doneW1, { max: 4 }).map((e) => e.id), ['r', 's'], 'wave 1 全完成后取 wave 2');
+  assert.deepEqual(selectReadySet(doneW1, { max: 1 }).map((e) => e.id), ['r'], 'wave 2 也受 cap');
+
+  // 依赖未满足的 wave-1 entry 不进候选 → 最小 wave 在剩余候选里算
+  const depBlocked = [
+    { id: 'x', ...base, wave: 1, depends_on: ['y'], whitelist: ['x.mjs'] },
+    { id: 'y', ...base, wave: 2, whitelist: ['y.mjs'] },
+    { id: 'z', ...base, wave: 1, whitelist: ['z.mjs'] },
+  ];
+  assert.deepEqual(selectReadySet(depBlocked, { max: 4 }).map((e) => e.id), ['z'], 'x 依赖未满足 → 只取 z');
+
+  // 部分 entry 无 wave → validator wave 契约不适用，回退贪心互斥（不按 wave 过滤）
+  const partial = [
+    { id: 'm', ...base, wave: 2, whitelist: ['m.mjs'] },
+    { id: 'n', ...base, whitelist: ['n.mjs'] },
+  ];
+  assert.deepEqual(selectReadySet(partial, { max: 4 }).map((e) => e.id), ['m', 'n'], '部分无 wave → 贪心回退，两独立 entry 同批');
+});
+
+test('plan-next --ready-set: next 为数组、每个 id 写 prompt 文件；不带 flag 行为不变；用法错 exit 2', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'rs');
+  mkdirSync(sdir, { recursive: true });
+  writeScaffold(sdir);
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify(rsEntries()));
+  const before = snapDir(dir);
+  try {
+    const r = runBatch(['plan-next', '--slug', 'rs', '--ready-set', '--max', '4', '--cwd', dir]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trimEnd().split('\n').length, 1, 'stdout 必须单行可 JSON.parse');
+    const j = JSON.parse(r.stdout);
+    assert.deepEqual(j.next, ['a', 'c'], '--ready-set 时 next 为数组（与单条模式形状不同）');
+    assert.equal(j.source, 'json');
+    assert.equal(j.remaining, 5);
+    assert.deepEqual(j.spawn_prompt_paths?.map((p) => path.basename(p)), ['feature-a.prompt.md', 'feature-c.prompt.md'], '每个 id 一个 prompt 路径');
+    const added = snapDir(dir).split('|').filter((x) => !before.split('|').includes(x));
+    assert.equal(added.length, 2, `只许新增两个 prompt 文件，实际: ${added.join(', ')}`);
+    for (const p of j.spawn_prompt_paths) {
+      const prompt = readFileSync(p, 'utf8');
+      assert.match(prompt.split('\n')[0], /^risk: low$/, 'prompt 首行 risk:（复用 buildSpawnPrompt）');
+      assert.match(prompt, /^# feature /m, 'prompt 含 feature 标题（buildSpawnPrompt 同款）');
+    }
+
+    // 不带 --ready-set：行为不变（next 是字符串 id，单 prompt 路径）
+    const single = runBatch(['plan-next', '--slug', 'rs', '--cwd', dir]);
+    assert.equal(single.status, 0, single.stderr);
+    const sj = JSON.parse(single.stdout);
+    assert.equal(sj.next, 'a', '不带 --ready-set → 单条模式形状不变');
+    assert.equal(typeof sj.spawn_prompt_path, 'string');
+
+    // 全部完成 → 空数组
+    writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify(rsEntries().map((e) => ({ ...e, passes: true }))));
+    const none = runBatch(['plan-next', '--slug', 'rs', '--ready-set', '--cwd', dir]);
+    assert.equal(none.status, 0, none.stderr);
+    const nj = JSON.parse(none.stdout);
+    assert.deepEqual(nj.next, [], '无可并行候选 → 空数组');
+    assert.equal(nj.remaining, 0);
+
+    // 用法错
+    assert.equal(runBatch(['plan-next', '--slug', 'rs', '--ready-set', '--max', '0', '--cwd', dir]).status, 2, '--max 须正整数');
+    assert.equal(runBatch(['plan-next', '--slug', 'rs', '--max', '2', '--cwd', dir]).status, 2, '--max 须与 --ready-set 同用');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

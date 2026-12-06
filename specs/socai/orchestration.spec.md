@@ -164,6 +164,7 @@ When 编排者跑 `socai-batch.mjs plan-next` 选下一批，或跑 `verify --ba
 Then 编排者只读 stdout 单行 JSON 的 `next` 决策，不自己翻 JSON / 读 progress 记账；validator 非 0 不得进 executor
 And 无 .socai/<slug>/feature_list.json → plan-next exit 2（stderr 指向 initializer 五件套）；Markdown 批次表退路已删，不再 source:markdown
 And 选批 / 前置 gate / tamper / 事件字段等机械口径以 test-fixtures/socai-batch.test.mjs 为准
+And plan-next --ready-set 按依赖 + 白名单互斥选并行候选（全 entry 有 wave 时取最小 wave 集），互斥规则以 socai-batch.test.mjs 为准；此时 next 为数组，与单条模式形状不同
 ```
 
 ## initializer 产物（五件套，mechanical-loop B6）
