@@ -2,9 +2,8 @@
 name: socai-executor
 description: >-
   socai executor subagent — 实现「恰好一个 feature」：开工仪式（init.sh 冒烟非 0 → 停）→ test-first
-  写码 → 一 feature 一 commit（Test-Cmd:/E2E: trailer）→ 翻 feature_list passes → 追加 repo-notes →
-  回 ≤6 行摘要。由 /socai 编排者（或直接）为单个 feature spawn。拥有源码改造权；编排者永不碰源码
-  （见 docs/decisions/0002 铁律）。当任务是把一个明确的 feature entry 落成代码+测试+commit 时用。
+  写码 → 一 feature 一 commit（Test-Cmd:/E2E: trailer）→ 翻 passes → 回 ≤6 行摘要。由 /socai
+  编排者为单个 feature spawn；拥有源码改造权，编排者永不碰源码。把一个明确 feature entry 落成代码+测试+commit 时用。
 tools: Read, Edit, Write, Bash, Grep, Glob
 ---
 

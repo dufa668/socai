@@ -151,11 +151,13 @@ test('空仓 / root 读不到 → exit 2 + stderr 用法，stdout 干净', () =>
   assert.equal(rMissing.stdout, '');
 });
 
-test('真仓 smoke：check(仓库根) over.length ≥ 3；warn 模式 CLI exit 0', () => {
+test('真仓 smoke：check(仓库根) over.length ≥ 2；warn 模式 CLI exit 0', () => {
   const result = check(repoRoot, BUDGETS);
   assert.equal(result.ok, false);
-  // ≥4 → ≥3：socai-plan 改 JSON-first 后 tier:2 回预算内，快照少一条 over
-  assert.ok(result.over.length >= 3, `over=${result.over.length}`);
+  // ≥4 → ≥3：socai-plan 改 JSON-first 后 tier:2 回预算内；≥3 → ≥2：pru-agents-md-descriptions
+  // 把 AGENTS/desc/tier:0 剪进预算，常驻税 over 清零，只剩 desc:max（休眠 socai-attack 760B，
+  // 不在 whitelist 不可剪）与 sum:specs 两条遗留 warn。
+  assert.ok(result.over.length >= 2, `over=${result.over.length}`);
   for (const o of result.over) {
     assert.equal(typeof o.key, 'string');
     assert.equal(typeof o.bytes, 'number');
@@ -164,7 +166,7 @@ test('真仓 smoke：check(仓库根) over.length ≥ 3；warn 模式 CLI exit 0
   }
   const cli = runCliIn([], repoRoot);
   assert.equal(cli.status, 0);
-  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 3);
+  assert.ok((cli.stdout.match(/TEXT_BUDGET_WARN:/g) ?? []).length >= 2);
 });
 
 test('真仓 agent md 字节预算：executor ≤3072B / reviewer ≤6144B（pru-executor-reviewer 剪枝红线）', () => {
@@ -194,6 +196,41 @@ test('真仓 gates/README.md 字节预算：≤2048B（ret-socai-run 退役后�
     readFileSync(path.join(repoRoot, '.claude/skills/socai-run/references/gates/README.md'), 'utf8'),
   );
   assert.ok(bytes <= 2048, `gates/README.md=${bytes}B 超预算 2048B`);
+});
+
+// --- pru-agents-md-descriptions：system prompt 常驻税红线（AGENTS ≤2K / 四 desc ≤400B / tier:0 ≤1.5K） ---
+
+const PRU_DESC_FILES = [
+  '.claude/skills/socai/SKILL.md',
+  '.claude/skills/socai-spike/SKILL.md',
+  '.claude/agents/socai-executor.md',
+  '.claude/agents/socai-reviewer.md',
+];
+
+test('真仓常驻税：AGENTS.md ≤2048B（pru-agents-md-descriptions 剪枝红线）', () => {
+  const bytes = Buffer.byteLength(readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8'));
+  assert.ok(bytes <= 2048, `AGENTS.md=${bytes}B 超预算 2048B（system prompt 常驻税）`);
+});
+
+test('真仓常驻税：四个 whitelist description 各 ≤400B（pru-agents-md-descriptions）', async () => {
+  // 断言口径 = whitelist 四文件各自 ≤400，而非全局 desc:max 键——desc:max 含休眠 skill
+  // （socai-attack 现 760B），它不在本 entry whitelist 内不可剪，全局键永远 warn（遗留 sum:specs 同理）。
+  const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
+  const inv = collect(repoRoot);
+  for (const rel of PRU_DESC_FILES) {
+    const f = inv.files.find((x) => x.path === rel);
+    assert.ok(f, `inventory 丢文件: ${rel}`);
+    assert.ok(
+      f.description_bytes !== null && f.description_bytes <= 400,
+      `${rel} description=${f.description_bytes}B 超预算 400B`,
+    );
+  }
+});
+
+test('真仓常驻税：tier:0 ≤1536B（非 disable skill/agent description 合计，pru-agents-md-descriptions）', async () => {
+  const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
+  const inv = collect(repoRoot);
+  assert.ok(inv.by_tier[0] <= 1536, `tier:0=${inv.by_tier[0]}B 超预算 1536B`);
 });
 
 test('真仓 docs/socai-guide.md ≤8192B + attempts 口径迁 eval-baseline（pru-guide 剪枝红线）', () => {

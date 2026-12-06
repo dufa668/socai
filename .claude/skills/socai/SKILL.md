@@ -1,9 +1,9 @@
 ---
 name: socai
 description: >-
-  SoCai 薄编排：目标 → initializer 五件套（feature_list.json 执行单元）→ 每批 spawn socai-executor
-  → socai-batch 机械 gate（plan-next/verify/review-done/finish 循环四动词）→ fixer/reviewer（高风险）
-  → 每批一 commit → 按 merge target 收口；编排者永不碰源码（铁律）。
+  SoCai 薄编排：initializer 产 feature_list.json 执行单元 → 每批 spawn socai-executor
+  → socai-batch 机械 gate 循环 → 高风险 reviewer → 一批一 commit；编排者永不碰源码（铁律）。
+
   触发：/socai，「socai / v3 流程 / subagent 流水线 / 放手跑」。
 ---
 

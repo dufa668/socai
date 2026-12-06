@@ -1,12 +1,12 @@
 ---
 name: socai-spike
 description: >-
-  Use /socai-spike for fast falsification when the direction is unproven: requirement
-  ambiguous, key technical premise untested, or plan-review first gate failed (SPIKE_REQUIRED).
-  Low governance: no五件套, no spec-sync, no whitelist; single hypothesis + objective pass/fail
-  criteria on spike/<slug> branch (never merge/squash to main); verdict GO/PIVOT/KILL logged
-  via run-log.sh spike. Clear/deterministic tasks skip this and go /socai directly.
-  Trigger terms: 证伪, spike, 方向未证, 快速试错, 假设没验证, SPIKE_REQUIRED.
+  Use for fast falsification when the direction is unproven: ambiguous requirement, untested
+  technical premise, or plan-review SPIKE_REQUIRED. Low governance: single hypothesis +
+  objective pass/fail on spike/<slug> branch (never merge to main); verdict GO/PIVOT/KILL.
+  Deterministic tasks go /socai directly.
+
+  Triggers: /socai-spike, 证伪, 方向未证, 快速试错, SPIKE_REQUIRED.
 disable-model-invocation: true
 ---
 
