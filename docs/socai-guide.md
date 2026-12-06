@@ -33,7 +33,7 @@
  ├─ 3. 跑：socai-batch run --slug <slug> —— 波循环：ready-set → 每 entry 独立 worktree spawn
  │        executor backend → verify 机械 gate → fixer ≤3 轮 → cherry-pick 合入任务分支；
  │        六停点 exit 1 留证（fixer 满 3 / INFRA≥2 / MERGE_CONFLICT / 产物验收失败 /
- │          波末 wave_cmd 全量门非 0 → WAVE_GATE_FAILED:<n>，cherry-pick 不回滚 / review_waves 阶段审 blocker → REVIEW_CHECKPOINT:<n>，检查点非门）；
+ │          波末 wave_cmd 全量门非 0 → WAVE_GATE_FAILED:<n>，cherry-pick 不回滚 / review_waves 阶段审 blocker → REVIEW_CHECKPOINT:<n>，检查点非门（reviewer 挂才 warn 继续，blocker 照停））；
  │        attended = --max-waves 1 看状态卡再跑，auto 不带直接跑到底
  └─ 4. 报告：socai-batch report --slug <slug> --json，对照 docs/socai-eval-baseline.md
 ```
@@ -54,7 +54,7 @@ executor = config `roles.executor` 的外部 backend（`socai-backends.mjs` `EXT
 ```
 /socai <你的目标>
 ```
-- 默认 **attended**：每批停问 y/n。说「放手跑 / auto」→ yes 闸门全跳；停点仅 BLOCKER / 产物验收失败 / fixer 满 3 / infra_fails≥2。
+- 默认 **attended**：每批停问 y/n。说「放手跑 / auto」→ yes 闸门全跳；停点=上述六停点（:35 清单），不另问。
 - 硬约束：在**新窗口 / 新 session** 里敲 `/socai`（agent 类型只在 session 启动时加载）；挑中等偏大、需求有点模糊的真任务。
 
 ### 跨项目用 — 跑 install.sh

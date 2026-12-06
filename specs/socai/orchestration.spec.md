@@ -30,7 +30,7 @@ When run 波循环自跑
 Then 跳过每批 y/n；gate+fixer 自跑；spawn fixer 的唯一触发 = verdict.blocker 非空 ∨ 任一 gate exit≠0（I5，含内置 gate tree_clean/wip_head；concern/nit 永不触发 fixer——disposition fix-now|accept|defer 只 fix-now 进 carry `- [ ]`，defer 进 `- [~]`，accept 只进事件）
 And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，双通道封顶——gate:*/blocker:* 各 cap 3，任一类满 → STOP fixer_exhausted:<类>）→ delta 重审；concern 按 disposition 落 carry 或只进事件
 And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续，finish 拒 done（--accept-unreviewed 接受）
-And 停点仅四：review BLOCKER 连续未清（并入 fixer 类满 3：STOP fixer_exhausted:review）/ 本批或收尾产物验收失败 / 任一 fixer 通道满 3（gate 类 STOP fixer_exhausted:gate）/ infra_fails≥2
+And 停点以 run-loop 节六停点为准（fixer 类满 3 / 产物验收失败 / infra_fails≥2 / MERGE_CONFLICT / WAVE_GATE_FAILED:<n> / REVIEW_CHECKPOINT:<n>）
 And 不停：仅因 is-high-risk 命中或 risk: high
 And attended = --max-waves 1：波末出状态卡 exit 0 等人看过再跑，不在波内问 y/n
 ```
@@ -186,7 +186,7 @@ Then 四动词机械推进：plan-next（选下一条 + 落 .socai/<slug>/featur
 Given 五件套齐且 goal 可得（--goal 或 run.json），要脚本跑循环
 When `socai-batch.mjs run --slug <slug> --parallel 1`（非 dry-run）
 Then 初始化（--from 拷五件套 / doctor / run-log start / 分支）后进波循环：启动清「已无分支」残留 worktree；每波重读 feature_list.json 取 ready-set，波头记 batch_base 追 progress wave 行；逐 entry worktree → spawn → verify（账本面主仓 cwd，git/gate 面 worktree）→ fixer ≤3 轮换 prompt 重验（attempt 真源 = jsonl fixer 事件）→ cherry-pick + merge + teardown → artifact 走 check-artifact
-And 六停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1：波内四停点 worktree 留证（spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（cherry-pick --abort 回滚）/ artifact_failed）；波末 WAVE_GATE_FAILED:<n>（wave_cmd 全量门非 0，cherry-pick 不回滚）/ REVIEW_CHECKPOINT:<n>（review_waves 阶段审 blocker，检查点非门 infra/warn 继续）；--max-waves 到 → 状态卡 exit 0 不收口
+And 六停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1：波内四停点 worktree 留证（spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（cherry-pick --abort 回滚）/ artifact_failed）；波末 WAVE_GATE_FAILED:<n>（wave_cmd 全量门非 0，cherry-pick 不回滚）/ REVIEW_CHECKPOINT:<n>（review_waves 阶段审 blocker，cherry-pick 同不回滚，检查点非门 infra/warn 继续）；--max-waves 到 → 状态卡 exit 0 不收口
 And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点
 ```
 
