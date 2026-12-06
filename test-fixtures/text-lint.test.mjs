@@ -11,8 +11,13 @@
 //
 // L4 lint：install.sh 的 v1/v2 残留禁令（ma-call 软链 / .config/ma 迁移 / lt-* 退役 skill 名）。
 // v1/v2 入口已删，installer 再产出它们就是复活死链——装了打不开，用户照文案敲必失败。
+//
+// L5 lint：.claude/skills/ 一级目录名 allowlist（防手造孤儿 skill 目录——没进 installer 就是不存在的能力）。
+// L6 lint：install.sh SKILLS= 列表 == README「仓库里有什么」表 skill 行（装的和宣传的必须同一份清单）。
+// L7 lint：docs 手抄测试计数禁令（/\d+ (测试绿|pass|tests)/）——计数随提交即过期，读者无从核对。
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -139,6 +144,134 @@ test('L4 真文件扫描：install.sh 无 v1/v2 残留', () => {
   const violations = lintLegacyResidue(readFileSync(path.join(root, 'install.sh'), 'utf8'), { file: 'install.sh' });
   const detail = violations.map((v) => `install.sh:${v.line} ${v.tokens.join(',')}`).join('\n  ');
   assert.deepEqual(violations, [], `install.sh v1/v2 残留（ma-call/.config/ma/lt-*）：\n  ${detail}`);
+});
+
+/** L5 allowlist：.claude/skills/ 允许的一级目录名（后续收窄在此改） */
+export const SKILLS_ALLOWLIST = [
+  'socai',
+  'socai-spike',
+  'socai-plan',
+  'socai-attack',
+  'socai-run',
+  'lexi-find-skills',
+  'lexi-reskill-usage',
+  'lexi-skill-creator',
+];
+
+/**
+ * L5 lint：扫 skillsDir 一级目录名，返回不在 allowlist 的 [{ dir }]。
+ */
+export function lintSkillsAllowlist(skillsDir) {
+  return readdirSync(skillsDir, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .filter((name) => !SKILLS_ALLOWLIST.includes(name))
+    .map((dir) => ({ dir }));
+}
+
+test('L5 lint 函数：fixture 临时多造 foo/ 目录 → 抓到', () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'text-lint-l5-'));
+  try {
+    mkdirSync(path.join(tmp, 'foo'));
+    mkdirSync(path.join(tmp, 'socai'));
+    assert.deepEqual(lintSkillsAllowlist(tmp), [{ dir: 'foo' }], 'allowlist 外目录应被抓');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('L5 真文件扫描：.claude/skills/ 一级目录全在 allowlist', () => {
+  const violations = lintSkillsAllowlist(path.join(root, '.claude/skills'));
+  assert.deepEqual(
+    violations,
+    [],
+    `allowlist 外的 skill 目录（补 SKILLS=/README 或删目录）：${violations.map((v) => v.dir).join(', ')}`,
+  );
+});
+
+/** L6：install.sh 的 SKILLS="..." 列表 → [name] */
+export function parseSkillsList(installShText) {
+  const m = installShText.match(/^SKILLS="(.+)"$/m);
+  return m ? m[1].trim().split(/\s+/) : [];
+}
+
+/** L6：README「仓库里有什么」节表格里首列含 .claude/skills/<name>/ 的行 → [name]（容忍反引号） */
+export function parseReadmeSkillRows(readmeText) {
+  const lines = readmeText.split('\n');
+  const start = lines.findIndex((l) => l.includes('仓库里有什么'));
+  if (start === -1) return [];
+  const names = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (lines[i].startsWith('## ')) break; // 节到下一个标题止
+    const m = lines[i].match(/\.claude\/skills\/([a-z0-9-]+)\//);
+    if (m) names.push(m[1]);
+  }
+  return names;
+}
+
+test('L6 lint 函数：fixture README 少一行 → SKILLS 与 README 集合不等被抓', () => {
+  const installSh = 'SKILLS="socai socai-plan socai-run socai-attack socai-spike"\n';
+  const readmeFull = [
+    '## 仓库里有什么',
+    '',
+    '| 路径 | 角色 |',
+    '|------|------|',
+    '| `.claude/skills/socai/` | 编排 |',
+    '| `.claude/skills/socai-plan/` | 计划 |',
+    '| `.claude/skills/socai-run/` | gates |',
+    '| `.claude/skills/socai-attack/` | review |',
+    '| `.claude/skills/socai-spike/` | 证伪 |',
+  ].join('\n');
+  const readmeMissingOne = readmeFull.replace('| `.claude/skills/socai-spike/` | 证伪 |', '');
+  const full = new Set(parseReadmeSkillRows(readmeFull));
+  const missing = new Set(parseReadmeSkillRows(readmeMissingOne));
+  assert.deepEqual(parseSkillsList(installSh), ['socai', 'socai-plan', 'socai-run', 'socai-attack', 'socai-spike']);
+  assert.ok(full.size === 5, '完整 README 应解析出 5 行');
+  assert.ok(missing.size === 4, '少一行的 README 应解析出 4 行');
+  assert.notDeepEqual(
+    [...new Set(parseSkillsList(installSh))].sort(),
+    [...missing].sort(),
+    'README 少一行 → 两边集合不等（lint 应报）',
+  );
+  assert.deepEqual([...full].sort(), [...new Set(parseSkillsList(installSh))].sort(), '完整时相等');
+});
+
+test('L6 真文件扫描：install.sh SKILLS == README「仓库里有什么」skill 行', () => {
+  const installed = [...new Set(parseSkillsList(readFileSync(path.join(root, 'install.sh'), 'utf8')))].sort();
+  const documented = [...new Set(parseReadmeSkillRows(readFileSync(path.join(root, 'README.md'), 'utf8')))].sort();
+  assert.deepEqual(
+    installed,
+    documented,
+    `SKILLS= 与 README 表不同步——install=${installed.join(',')} readme=${documented.join(',')}`,
+  );
+});
+
+const HAND_COPIED_COUNT_RE = /\d+ (?:测试绿|pass|tests)/;
+
+/**
+ * L7 lint：扫手抄测试计数（/\d+ (测试绿|pass|tests)/），返回命中 [{ file, line, text }]。
+ */
+export function lintHandCopiedCounts(text, { file = '<inline>' } = {}) {
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    if (HAND_COPIED_COUNT_RE.test(line)) hits.push({ file, line: i + 1, text: line.trim() });
+  });
+  return hits;
+}
+
+test('L7 lint 函数：内联 fixture 抓「329 测试绿」', () => {
+  const hits = lintHandCopiedCounts('全部完成，329 测试绿。\n');
+  assert.equal(hits.length, 1, '手抄计数应被抓');
+  assert.equal(hits[0].line, 1);
+  assert.deepEqual(lintHandCopiedCounts('跑 node --test 看 pass/fail（计数以命令输出为准）'), [], '无数字前缀的提及放行');
+});
+
+test('L7 真文件扫描：docs/socai-guide.md 无手抄测试计数', () => {
+  const violations = lintHandCopiedCounts(readFileSync(path.join(root, 'docs/socai-guide.md'), 'utf8'), {
+    file: 'docs/socai-guide.md',
+  });
+  const detail = violations.map((v) => `${v.file}:${v.line} ${v.text}`).join('\n  ');
+  assert.deepEqual(violations, [], `手抄测试计数必过期（改指测试命令）：\n  ${detail}`);
 });
 
 test('lint 函数：内联 fixture 抓「见 B05」', () => {
