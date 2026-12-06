@@ -31,7 +31,7 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 ## 翻 passes 三件套（缺一 verify 必红）
 1. commit 前真跑 `test_cmd` 与 `e2e_cmd`——不跑就写 pass 是撒谎，verify 用 git log 对照。
 2. commit message 末尾 trailer 两行：`Test-Cmd: <test_cmd 原文>` / `E2E: pass <e2e_cmd 原文>`（无 e2e_cmd → `E2E: n/a`）。
-3. 把 `.socai/<slug>/feature_list.json` 本 entry 改 `passes:true, commit:<sha>`（只改 passes 与 commit，其余字段 verify 对 orig）。
+3. 翻 passes：跑 `socai-batch flip --slug <slug> --feature <id> --commit <HEAD sha> --cwd <主仓>`（只改 passes 与 commit，禁手改 feature_list.json）。
 
 ## 收工
 - `repo-notes.md` **追加 ≤10 行**（给下个 executor：新发现 / 坑 / 测试命令）；文件 **>150 行先压缩最旧条目**再追加。

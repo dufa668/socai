@@ -4082,6 +4082,12 @@ test('flip 真并发（B1）: 两子进程并发翻不同 entry 多轮——两 
   assert.equal(readdirSync(dir).filter((f) => f !== 'feature_list.json').length, 0, '锁/临时文件用后即清，目录不残留');
 });
 
+test('executor.md 翻 passes 条文与 flip 动词契约一致：点名 flip 命令、无手改 ledger 句式（runbook 与 prompt 矛盾则真实 executor 在 --parallel≥2 下手改账本）', () => {
+  const executor = readFileSync(path.join(root, '.claude/agents/socai-executor.md'), 'utf8');
+  assert.match(executor, /socai-batch flip --slug <slug> --feature <id> --commit <HEAD sha> --cwd <主仓>/, '翻 passes 条文必须点名 flip 命令（与 spawn/fixer prompt `- ledger:` 行同口径）');
+  assert.doesNotMatch(executor, /改 `?passes:true/, '手改 ledger 句式不得回流（无锁 RMW 是丢更新根因，唯一写入口是 flip）');
+});
+
 test('run loop: B1 真实链路——prompt 契约与 worktree 流程一致（branch/init.sh/ledger），闭环照常全过', async (t) => {
   const fx = mkRunFixture(t, { list: LOOP_LIST });
   const hooks = mkLoopHooks(fx, LOOP_LIST);
