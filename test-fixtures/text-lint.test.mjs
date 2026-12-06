@@ -1,12 +1,15 @@
-// text-lint.test.mjs — L2 lint：批次 ID 断链禁令（\bB\d{2}\b / \bI\d{1,2}\b）。
-// B05/I8 这类内部批次编号随批次推进即成死重（读者无从查证），文案一律改指 spec 节名或描述词。
-// 词边界语义：\bB\d{2}\b 要求两位数——「B1 schema」这类一位数不违规；\bI\d{1,2}\b 一/两位都算。
-// 豁免：命中行同时含 specs/ 或 ADR 字样 → 是合法引用，放行。
+// text-lint.test.mjs — L2 lint：批次 ID 断链禁令（\b[Bb]\d{2,3}\b / \bI\d{1,2}\b）。
+// B05/b12/B123 这类内部批次编号随批次推进即成死重（读者无从查证），文案一律改指 spec 节名或描述词。
+// 词边界语义：\b[Bb]\d{2,3}\b 两到三位数、大小写都算（B05/b05/B123）——「B1 schema」一位数不违规；\bI\d{1,2}\b 一/两位都算。
+// 豁免（token 级，不是行级）：命中 token 紧邻 specs/ 路径才放行——同子句内 token 前是 specs/ 路径收尾（specs/…spec.md（B05））
+//   或 token 后 20 字符内出现 specs/（B05 详见 specs/…）。孤立的『重构见 B05；specs/ 目录另有说明』两个独立子句不豁免。
+//   含 ADR 字样的行整行放行（ADR 编号体系另有治理）。
 //
 // L1 lint：gate 脚本 stderr/注释里的 v1/v2 slash-command 引用禁令（/socai-plan、/socai-run、/socai-attack）。
 // 这些是退役流程的入口名，跟着文案走进用户终端就是断链（命令不存在）。v3 动词是 socai-batch plan-revise / reviewer 复核。
 // 边界：只禁 slash 引用形态（以 /socai- 开头的 skill 命令引用，注释和 stderr 都算）。
 //   裸词「socai-run commit 前写」、目录路径「.socai/**」、「socai commit」不带 slash，不算 skill 命令引用，放行。
+//   路径形态「.claude/skills/socai-run/references/…」带 slash 但前面是路径字符（负向后行断言排除），放行。
 // 扫描集 = 六个运行时 gate 脚本；install-pre-commit.sh 是安装引导脚本非运行时 gate，不在扫描集。
 //
 // L4 lint：install.sh 的 v1/v2 残留禁令（ma-call 软链 / .config/ma 迁移 / lt-* 退役 skill 名）。
@@ -27,9 +30,28 @@ import test from 'node:test';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 
-const TOKEN_RE = /\b(?:B\d{2}|I\d{1,2})\b/g;
+const TOKEN_RE = /\b[Bb]\d{2,3}\b|\bI\d{1,2}\b/g;
 
-const GATE_CMD_RE = /\/socai-(?:plan|run|attack)\b/g;
+/**
+ * 命中 token 是否紧邻 specs/ 路径（在该子句内）：token 前是 specs/ 路径收尾（可带开括号），
+ * 或 token 后 20 字符内出现 specs/。子句已按 [；;。] 切开，跨子句不算紧邻。
+ */
+function tokenAdjacentSpecs(clause, token) {
+  let from = 0;
+  for (;;) {
+    const i = clause.indexOf(token, from);
+    if (i === -1) return false;
+    from = i + token.length;
+    const before = clause.slice(0, i);
+    const after = clause.slice(i + token.length, i + token.length + 20);
+    if (/specs\/[^\s（）()]*\s*[（(]\s*$/.test(before)) return true;
+    if (after.includes('specs/')) return true;
+  }
+}
+
+// 负向后行断言 (?<![\w.])：排除路径形态（.claude/skills/socai-run/references/… 前一字符是路径字符），
+// 只留真正的 slash 命令引用（行首或空格/标点后的 /socai-*）。
+const GATE_CMD_RE = /(?<![\w.])\/socai-(?:plan|run|attack)\b/g;
 
 /** L1 扫描集：六个运行时 gate 脚本（references/gates/ 下） */
 export const GATE_SCRIPTS = [
@@ -61,9 +83,13 @@ export function lintSlashCommandRefs(text, { file = '<inline>' } = {}) {
 export function lintBatchIdRefs(text, { file = '<inline>' } = {}) {
   const hits = [];
   text.split('\n').forEach((line, i) => {
-    if (line.includes('specs/') || line.includes('ADR')) return; // 指向 spec/ADR 的引用合法
-    const tokens = line.match(TOKEN_RE);
-    if (tokens) hits.push({ file, line: i + 1, tokens });
+    if (line.includes('ADR')) return; // ADR 引用合法（整行豁免）
+    const raw = line.match(TOKEN_RE);
+    if (!raw) return;
+    // token 级豁免：紧邻 specs/ 路径的 token 放行，孤立的照报（按 [；;。] 切子句防跨子句误豁免）
+    const clauses = line.split(/[；;。]/);
+    const tokens = raw.filter((t) => !clauses.some((c) => tokenAdjacentSpecs(c, t)));
+    if (tokens.length) hits.push({ file, line: i + 1, tokens });
   });
   return hits;
 }
@@ -96,6 +122,15 @@ test('L1 lint 函数：边界——裸词 socai-run / .socai/ 路径 / socai com
     [],
     'socai 是顶层命令，不带 -plan/-run/-attack 后缀',
   );
+});
+
+test('L1 lint 函数：边界——路径形态 .claude/skills/socai-run/… 不算命令引用，裸 slash 仍命中', () => {
+  assert.deepEqual(
+    lintSlashCommandRefs('see .claude/skills/socai-run/references/gates'),
+    [],
+    '路径形态（/socai-* 前是路径字符）不是 slash 命令引用',
+  );
+  assert.equal(lintSlashCommandRefs('回 /socai-plan 修订').length, 1, '裸 slash 引用仍命中');
 });
 
 test('L1 真文件扫描：gate 脚本 stderr/注释无退役 slash-command 引用', () => {
@@ -197,7 +232,7 @@ export function parseSkillsList(installShText) {
   return m ? m[1].trim().split(/\s+/) : [];
 }
 
-/** L6：README「仓库里有什么」节表格里首列含 .claude/skills/<name>/ 的行 → [name]（容忍反引号） */
+/** L6：README「仓库里有什么」节表格里首列含 .claude/skills/<name>/ 的行 → [name]（容忍反引号；只认 | 开头的表格行，节内 prose 提及不算） */
 export function parseReadmeSkillRows(readmeText) {
   const lines = readmeText.split('\n');
   const start = lines.findIndex((l) => l.includes('仓库里有什么'));
@@ -205,6 +240,7 @@ export function parseReadmeSkillRows(readmeText) {
   const names = [];
   for (let i = start + 1; i < lines.length; i++) {
     if (lines[i].startsWith('## ')) break; // 节到下一个标题止
+    if (!lines[i].startsWith('|')) continue; // 只认表格行——prose 提及 .claude/skills/<name>/ 不是 skill 清单行
     const m = lines[i].match(/\.claude\/skills\/([a-z0-9-]+)\//);
     if (m) names.push(m[1]);
   }
@@ -236,6 +272,18 @@ test('L6 lint 函数：fixture README 少一行 → SKILLS 与 README 集合不�
     'README 少一行 → 两边集合不等（lint 应报）',
   );
   assert.deepEqual([...full].sort(), [...new Set(parseSkillsList(installSh))].sort(), '完整时相等');
+});
+
+test('L6 lint 函数：节内 prose 提及 .claude/skills/<name>/ 不算 skill 行', () => {
+  const readme = [
+    '## 仓库里有什么',
+    '',
+    '统一入口在 `.claude/skills/socai/`，下表是完整清单。',
+    '| 路径 | 角色 |',
+    '|------|------|',
+    '| `.claude/skills/socai/` | 编排 |',
+  ].join('\n');
+  assert.deepEqual(parseReadmeSkillRows(readme), ['socai'], 'prose 行不计入 skill 清单，表格行计 1');
 });
 
 test('L6 真文件扫描：install.sh SKILLS == README「仓库里有什么」skill 行', () => {
@@ -283,17 +331,26 @@ test('lint 函数：内联 fixture 抓「见 B05」', () => {
   assert.equal(hits[0].line, 1);
 });
 
-test('lint 函数：词边界——B1 一位数不违规，B05/B10/I8/I12 违规', () => {
+test('lint 函数：词边界——B1 一位数不违规，B05/b05/B10/B123/I8/I12 违规', () => {
   assert.deepEqual(lintBatchIdRefs('按 B1 schema 处理，v3 与 schema:2 均不涉及。'), [], 'B1/杂token 不该命中');
   assert.deepEqual(lintBatchIdRefs('见 B05').map((h) => h.tokens), [['B05']]);
+  assert.deepEqual(lintBatchIdRefs('见 b05').map((h) => h.tokens), [['b05']], '小写 b 前缀同样算批次 ID');
   assert.deepEqual(lintBatchIdRefs('B10 前').map((h) => h.tokens), [['B10']]);
+  assert.deepEqual(lintBatchIdRefs('见 B123').map((h) => h.tokens), [['B123']], '三位批次号也抓');
+  assert.deepEqual(lintBatchIdRefs('B1234 批'), [], '四位数字不是批次 ID（词边界挡住）');
   assert.deepEqual(lintBatchIdRefs('（I8 tamper 基线）').map((h) => h.tokens), [['I8']]);
   assert.deepEqual(lintBatchIdRefs('不计 infra_fails（I12）').map((h) => h.tokens), [['I12']]);
 });
 
-test('lint 函数：命中行含 specs/ 或 ADR → 豁免', () => {
-  assert.deepEqual(lintBatchIdRefs('协议见 specs/socai/orchestration.spec.md（B05）'), [], 'specs/ 行豁免');
+test('lint 函数：命中 token 紧邻 specs/ 路径 → 豁免；ADR 行豁免', () => {
+  assert.deepEqual(lintBatchIdRefs('协议见 specs/socai/orchestration.spec.md（B05）'), [], 'token 前是 specs/ 路径收尾 → 豁免');
+  assert.deepEqual(lintBatchIdRefs('B05 详见 specs/socai/orchestration.spec.md'), [], 'token 后 20 字符内出现 specs/ → 豁免');
   assert.deepEqual(lintBatchIdRefs('守卫设计见 ADR 0007（I8）'), [], 'ADR 行豁免');
+});
+
+test('lint 函数：孤立的 specs/ 独立子句不豁免——『重构见 B05；specs/ 目录另有说明』照抓', () => {
+  const hits = lintBatchIdRefs('重构见 B05；specs/ 目录另有说明');
+  assert.deepEqual(hits.map((h) => h.tokens), [['B05']], '两个独立子句（；分隔）不构成紧邻，B05 应被抓');
 });
 
 test('L2 真文件扫描：编排者文案无批次 ID 断链 token', () => {

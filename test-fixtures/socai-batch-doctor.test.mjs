@@ -143,6 +143,14 @@ test('doctor: 00-master.md 混入批次表 → DOCTOR_MASTER_HAS_BATCH_TABLE', (
   assert.ok(j.issues.some((i) => i.code === 'DOCTOR_MASTER_HAS_BATCH_TABLE' && i.file === '00-master.md'), JSON.stringify(j.issues));
 });
 
+test('doctor: 00-master.md 小写 batch 表头也抓 → DOCTOR_MASTER_HAS_BATCH_TABLE', (t) => {
+  const fx = mkFixture(t, { master: '# demo\n\n| batch 1 | x |\n' });
+  const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });
+  assert.equal(r.status, 1);
+  const j = parseSingleLineJson(r);
+  assert.ok(j.issues.some((i) => i.code === 'DOCTOR_MASTER_HAS_BATCH_TABLE' && i.file === '00-master.md'), JSON.stringify(j.issues));
+});
+
 test('doctor: init.sh 0644 无 x 位 → DOCTOR_INIT_NOT_EXEC', (t) => {
   const fx = mkFixture(t, { initMode: 0o644 });
   const r = runDoctor(['--slug', 'demo', '--cwd', fx.cwd], { cwd: fx.cwd });

@@ -24,7 +24,7 @@
 Given 一个多批任务（≥3 批）
 When 编排者每批 spawn 一个 executor subagent（隔离 context），subagent commit 后只回摘要
 Then 主 context 增长 ≈ 恒定（每批只 + 摘要 + 文件指针），不随批数线性膨胀
-And 总 token 相比 v2（同任务）显著下降（实证见 docs/decisions/0002）
+And 编排者 context 每批只增长摘要量级；系统总 token 未必降（docs/decisions/0002 措辞修正节）
 And 任一批的代码细节不在主 context（grep 主 transcript 不含该批源码）
 ```
 

@@ -1907,7 +1907,7 @@ export function runAnchor(opts, { env, out, err }) {
  *   3 orig vs 当前 list 过 tamperDiff（本就忽略 passes|commit）非空 → DOCTOR_TAMPERED
  *   4 init.sh 可执行（任一 x 位）→ DOCTOR_INIT_NOT_EXEC
  *   5 repo-notes.md ≤60 行 → DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>
- *   6 00-master.md 禁批次表（(/^\|\s*(批次|Batch)/ 命中）→ DOCTOR_MASTER_HAS_BATCH_TABLE
+ *   6 00-master.md 禁批次表（(/^\|\s*(批次|[Bb]atch)/ 命中）→ DOCTOR_MASTER_HAS_BATCH_TABLE
  * stdout 恒单行 JSON { ok, issues:[{code,file,detail}] }；ok=false → exit 1。
  * 只读：不写文件 / 不记 run-log / 不 spawn；缺 --slug 或目录不存在 → exit 2（stderr 用法）。
  */
@@ -1975,7 +1975,7 @@ export function runDoctor(opts, { env, out, err }) {
   if (present.get('00-master.md')) {
     const hit = readFileSync(path.join(dir, '00-master.md'), 'utf-8')
       .split('\n')
-      .find((l) => /^\|\s*(批次|Batch)/.test(l));
+      .find((l) => /^\|\s*(批次|[Bb]atch)/.test(l));
     if (hit) {
       issues.push({ code: 'DOCTOR_MASTER_HAS_BATCH_TABLE', file: '00-master.md', detail: `批次表混入 master（进度账归 progress.md）: ${hit.trim().slice(0, 40)}` });
     }
