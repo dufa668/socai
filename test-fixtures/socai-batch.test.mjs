@@ -3436,8 +3436,11 @@ function mkRunFixture(t, { runJson = RUN_JSON, list = RUN_LIST } = {}) {
   return { repo, src, logRoot };
 }
 
+/** run-loop-serial 起非 dry-run 的 run 会真进波循环 spawn——子进程测试用 fake backend
+ * （角色级 env override 不查 BACKENDS 白名单）快速 INFRA×2 → STOP，init 副作用断言不受影响；
+ * 循环行为测试走 in-process hooks（mkLoopHooks），不经此 env。 */
 function runRunEnv(fx) {
-  return { SOCAI_LOG_ROOT: fx.logRoot };
+  return { SOCAI_LOG_ROOT: fx.logRoot, SOCAI_EXECUTOR_BACKEND: 'fake' };
 }
 
 function currentRunId(fx) {
@@ -3447,7 +3450,8 @@ function currentRunId(fx) {
 test('run: --from 拷五件套到位 + orig 字节副本 + init.sh 可执行；重跑 --from 不覆盖已存在 list', (t) => {
   const fx = mkRunFixture(t);
   let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`); // init 完成后进波循环：fake backend INFRA×2 → STOP exit 1
+  assert.match(r.stderr, /infra_fails/, '循环 STOP（init 副作用已全部发生）');
   const dir = path.join(fx.repo, '.socai', 's');
   for (const f of ['00-master.md', 'feature_list.json', 'init.sh', 'repo-notes.md', 'run.json']) {
     assert.equal(existsSync(path.join(dir, f)), true, `五件套到位: ${f}`);
@@ -3465,7 +3469,7 @@ test('run: --from 拷五件套到位 + orig 字节副本 + init.sh 可执行；�
   cur[0].commit = 'feed';
   writeFileSync(path.join(dir, 'feature_list.json'), JSON.stringify(cur, null, 2));
   r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`);
   assert.deepEqual(
     JSON.parse(readFileSync(path.join(dir, 'feature_list.json'), 'utf8')),
     cur,
@@ -3547,7 +3551,8 @@ test('run: current 指针不可读（目录占位）→ exit 1 受控报错不�
 test('run: run-log start——current/s 指针 + 首条 run_start 含 goal/mode/baseline/merge；已有指针不重复 start', (t) => {
   const fx = mkRunFixture(t);
   let r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`); // init 后进波循环：fake INFRA×2 STOP；start 副作用照断
+  assert.match(r.stderr, /infra_fails/);
   const runId = currentRunId(fx);
   assert.match(runId, /-s$/, '指针写出 run_id');
   const events = readEvents(fx.logRoot, runId);
@@ -3560,7 +3565,7 @@ test('run: run-log start——current/s 指针 + 首条 run_start 含 goal/mode/
   assert.equal(events[0].host, 'script');
 
   r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], { cwd: fx.repo, env: runRunEnv(fx) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`);
   assert.equal(currentRunId(fx), runId, 'current/s 指针不变');
   assert.equal(
     readEvents(fx.logRoot, runId).filter((e) => e.type === 'run_start').length,
@@ -3582,7 +3587,8 @@ test('run: 脏树 baseline=clean-cut → exit 1 不切分支；wip-anchor-then-b
   const fx2 = mkRunFixture(t, { runJson: { ...RUN_JSON, baseline: 'wip-anchor-then-branch' } });
   writeFileSync(path.join(fx2.repo, 'app.js'), 'console.log("changed");\n');
   r = runBatch(['run', '--slug', 's', '--from', fx2.src, '--cwd', fx2.repo], { cwd: fx2.repo, env: runRunEnv(fx2) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`); // 分支切完后进波循环：fake INFRA×2 STOP；anchor/分支断言不受影响
+  assert.match(r.stderr, /infra_fails/);
   assert.equal(git(fx2.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim(), 'socai/s', '切到任务分支');
   assert.equal(git(fx2.repo, ['log', '-1', '--format=%s']).stdout.trim(), 'wip(anchor): s', 'anchor commit message');
   assert.equal(git(fx2.repo, ['status', '--porcelain']).stdout.trim(), '', 'anchor commit 后树净');
@@ -3619,12 +3625,12 @@ test('run: --dry-run 输出 ready-set 计划（--parallel 取前 N）且零 hook
   assert.deepEqual(j2.next, ['run-a'], '--parallel 1 → 单 entry');
 });
 
-test('run: 非 dry-run 初始化完成 → --json 单行 JSON（branch/run_id/next/remaining + wave_cmd/review_waves 读入）', (t) => {
+test('run: 非 dry-run 初始化完成 → stdout 首行 init JSON（branch/run_id/next/remaining + wave_cmd/review_waves 读入）', (t) => {
   const fx = mkRunFixture(t);
   const r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo, '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
-  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(r.status, 1, `stderr: ${r.stderr}`); // init JSON 之后进波循环：fake INFRA×2 → STOP exit 1
   const lines = r.stdout.split('\n').filter(Boolean);
-  const j = JSON.parse(lines[lines.length - 1]);
+  const j = JSON.parse(lines[0]);
   assert.equal(j.ok, true);
   assert.equal(j.phase, 'init');
   assert.equal(j.branch, 'socai/s');
@@ -3634,4 +3640,217 @@ test('run: 非 dry-run 初始化完成 → --json 单行 JSON（branch/run_id/ne
   assert.equal(j.wave_cmd, 'node --test socai.test.mjs test-fixtures/*.test.mjs', 'run.json.wave_cmd 读入');
   assert.deepEqual(j.review_waves, [2], 'run.json.review_waves 读入');
   assert.equal(j.parallel, 1);
+  const stop = JSON.parse(lines[lines.length - 1]);
+  assert.equal(stop.next, 'STOP', '末行 = 循环 STOP 单行 JSON');
+  assert.equal(stop.reason, 'infra_fails:2');
+});
+
+// ---------- run loop（run-loop-serial：波循环 worktree→spawn→verify→fixer→cherry-pick→finish，--parallel 1） ----------
+// 循环里不放判断：run 只读 verify 的 next 与四停点（INFRA / fixer_exhausted / MERGE_CONFLICT / artifact_failed）。
+
+const checkCmd = (file, needle) =>
+  `node -e "process.exit(require('fs').readFileSync('${file}','utf8').includes('${needle}')?0:1)"`;
+
+const LOOP_LIST = [
+  { id: 'loop-a', title: 'a', steps: ['loop-a step'], test_cmd: checkCmd('a.ts', 'loop-a'), risk: 'low', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['loop'], passes: false },
+  { id: 'loop-b', title: 'b', steps: ['loop-b step'], test_cmd: checkCmd('b.ts', 'loop-b'), risk: 'low', whitelist: ['b.ts'], spec_sync: { exempt: 'tooling' }, tags: ['loop'], passes: false },
+];
+
+// 冲突对：两 entry 改同一文件同一行（串行下逐个 ready；冲突由主仓并发漂移制造）
+const CONFLICT_LIST = [
+  { id: 'loop-a', title: 'a', steps: ['a'], test_cmd: checkCmd('a.ts', 'loop-a'), risk: 'low', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['loop'], passes: false },
+  { id: 'loop-b', title: 'b', steps: ['b'], test_cmd: checkCmd('a.ts', 'loop-b'), risk: 'low', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['loop'], passes: false },
+];
+
+/**
+ * run-loop executor mock（按 entry 约定）：按 prompt 首部 `# feature <id>` / `# fixer <id>` 识别，
+ * 在 worktree（opts.cwd）写白名单文件 → git add → commit（带 Test-Cmd/E2E trailer）→ 翻主仓
+ * .socai/s/feature_list.json 的 passes/commit（I8 只许这两个字段）。变体：
+ *   - noFlip：照常干活但不翻 passes → verify 恒 next:fixer（fixer_exhausted 路径）
+ *   - throwAll：每次 throw ETIMEDOUT → spawn INFRA（infra_fails 路径）
+ *   - drift {entry,file,worktreeContent,mainContent}：该 entry 在 worktree 写 worktreeContent，
+ *     并向主仓任务分支 commit mainContent（模拟并发漂移 → cherry-pick 冲突）
+ */
+function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null } = {}) {
+  const calls = [];
+  return {
+    calls,
+    runAgent: async (_backend, prompt, opts = {}) => {
+      const m = /^# (?:feature|fixer) (\S+)/m.exec(prompt);
+      const id = m ? m[1] : '?';
+      calls.push(id);
+      if (throwAll) {
+        const e = new Error('ETIMEDOUT');
+        e.code = 'ETIMEDOUT';
+        throw e;
+      }
+      const cwd = opts.cwd;
+      const entry = list.find((e) => e.id === id);
+      const file = entry.whitelist[0];
+      writeFileSync(path.join(cwd, file), drift && id === drift.entry ? drift.worktreeContent : `${id}\n`);
+      const gitIn = (args) => spawnSync('git', args, { cwd, encoding: 'utf8' });
+      if (gitIn(['add', file]).status !== 0) throw new Error(`mock git add ${file} 失败`);
+      if (gitIn(['commit', '--allow-empty', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a']).status !== 0) {
+        throw new Error(`mock git commit ${id} 失败`);
+      }
+      if (!noFlip) {
+        const sha = gitIn(['rev-parse', 'HEAD']).stdout.trim();
+        const flPath = path.join(fx.repo, '.socai', 's', 'feature_list.json');
+        const cur = JSON.parse(readFileSync(flPath, 'utf8'));
+        const me = cur.find((e) => e.id === id);
+        me.passes = true;
+        me.commit = sha;
+        writeFileSync(flPath, JSON.stringify(cur, null, 2));
+      }
+      if (drift && id === drift.entry) {
+        writeFileSync(path.join(fx.repo, drift.file), drift.mainContent);
+        const d = spawnSync('git', ['commit', '-am', `drift: ${id}`], { cwd: fx.repo, encoding: 'utf8' });
+        if (d.status !== 0) throw new Error(`mock drift commit 失败: ${d.stderr}`);
+      }
+      return { content: 'done', usage: {} };
+    },
+  };
+}
+
+async function runLoop(fx, hooks, extra = {}) {
+  const out = [];
+  const errT = [];
+  const code = await runRun(
+    { slug: 's', from: fx.src, cwd: fx.repo, goal: 'demo goal', parallel: '1', ...extra },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => out.push(s) },
+      err: { write: (s) => errT.push(s) },
+      hooks,
+    },
+  );
+  return { code, out: out.join(''), err: errT.join('') };
+}
+
+test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺序=entry 序；wt 清空；残留清；事件含 spawn/gate/merge/run_finish；report 2/2', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  // 上次 run 的残留：分支已删的 worktree（update-ref -d 绕过 checked-out 守卫）→ 本次启动应清
+  const staleDir = path.join(fx.repo, '.socai', 's', 'wt', 'stale');
+  mkdirSync(path.dirname(staleDir), { recursive: true });
+  git(fx.repo, ['worktree', 'add', staleDir, '-b', 'socai/s-stale-loop']);
+  git(fx.repo, ['update-ref', '-d', 'refs/heads/socai/s-stale-loop']);
+  assert.equal(existsSync(staleDir), true, '前置：无分支的残留 worktree 在');
+
+  const hooks = mkLoopHooks(fx, LOOP_LIST);
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+
+  const outLines = out.split('\n').filter(Boolean);
+  const init = JSON.parse(outLines[0]);
+  assert.equal(init.phase, 'init');
+  assert.deepEqual(init.next, ['loop-a'], '波 1 ready-set 单 entry');
+  const fin = JSON.parse(outLines[outLines.length - 1]);
+  assert.equal(fin.next, 'finish', '全过 → runFinish done 透传');
+  assert.equal(fin.status, 'done');
+  assert.equal(fin.waves, 2);
+  assert.equal(fin.infra_fails, 0);
+  assert.equal(fin.features_passed, 2);
+  assert.equal(fin.features_total, 2);
+
+  const subjects = git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n');
+  assert.deepEqual(subjects, ['feat: loop-b', 'feat: loop-a', 'base'], '恰 2 个 cherry-pick，顺序=entry 序');
+  const wtRoot = path.join(fx.repo, '.socai', 's', 'wt');
+  assert.equal(existsSync(wtRoot) ? readdirSync(wtRoot).length : 0, 0, 'wt/ 清空（teardown）');
+  assert.equal(existsSync(staleDir), false, '启动时清掉已无分支的残留 worktree');
+  assert.equal(git(fx.repo, ['branch', '--list', 'socai/s-loop-*']).stdout.trim(), '', 'entry 分支已删');
+  const slugDir = path.join(fx.repo, '.socai', 's');
+  assert.equal(existsSync(path.join(slugDir, 'feature-loop-a.prompt.md')), true, 'spawn prompt 落盘');
+  assert.equal(existsSync(path.join(slugDir, 'fixer-loop-a.prompt.md')), false, '全绿无 fixer prompt');
+  const progress = readFileSync(path.join(slugDir, 'progress.md'), 'utf8');
+  assert.match(progress, /wave=1 batch_base=[0-9a-f]{40} entries=loop-a/);
+  assert.match(progress, /wave=2 batch_base=[0-9a-f]{40} entries=loop-b/);
+
+  const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  const events = readEvents(fx.logRoot, runId);
+  const types = events.map((e) => e.type);
+  for (const ty of ['spawn', 'gate', 'merge', 'run_finish']) {
+    assert.equal(types.includes(ty), true, `jsonl 含 ${ty}`);
+  }
+  const merges = events.filter((e) => e.type === 'merge');
+  assert.equal(merges.length, 2);
+  assert.equal(merges[0].feature, 'loop-a', 'merge 按 entry 序');
+  assert.match(merges[0].src, /^[0-9a-f]{40}$/, 'merge.src = entry commit');
+  assert.match(merges[0].dst, /^[0-9a-f]{40}$/, 'merge.dst = merge 后 HEAD');
+
+  const rep = runBatch(['report', '--slug', 's', '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(rep.status, 0, rep.stderr);
+  const rj = JSON.parse(rep.stdout);
+  assert.equal(rj.runs[0].features_passed, 2, 'report features_passed 2');
+  assert.equal(rj.runs[0].features_total, 2, 'report features_total 2');
+});
+
+test('run loop: spawn INFRA 两次 → STOP infra_fails exit 1，worktree 留证', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  const hooks = mkLoopHooks(fx, LOOP_LIST, { throwAll: true });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /infra_fails/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.next, 'STOP');
+  assert.equal(stop.reason, 'infra_fails:2', '第 2 次 INFRA 触发 STOP');
+  assert.equal(stop.feature, 'loop-a');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, 'STOP worktree 不清（留证）');
+});
+
+test('run loop: 不翻 passes → verify next:fixer → fixer spawn（prompt 换 fixer-）→ 3 轮仍红 → STOP fixer_exhausted exit 1', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  const hooks = mkLoopHooks(fx, LOOP_LIST, { noFlip: true });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /fixer_exhausted/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.next, 'STOP');
+  assert.equal(stop.reason, 'fixer_exhausted:gate');
+  assert.equal(stop.feature, 'loop-a');
+  assert.deepEqual(hooks.calls, ['loop-a', 'loop-a', 'loop-a'], 'executor 1 次 + fixer 2 次（attempt 4 > cap 3 停）');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'fixer-loop-a.prompt.md')), true, 'fixer prompt 落盘');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, 'STOP worktree 不清');
+});
+
+test('run loop: cherry-pick 冲突 → STOP MERGE_CONFLICT exit 1，worktree 留证，主仓回滚干净', async (t) => {
+  const fx = mkRunFixture(t, { list: CONFLICT_LIST });
+  const hooks = mkLoopHooks(fx, CONFLICT_LIST, {
+    drift: { entry: 'loop-b', file: 'a.ts', worktreeContent: 'loop-b\n', mainContent: 'loop-b-main\n' },
+  });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /MERGE_CONFLICT/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.next, 'STOP');
+  assert.equal(stop.reason, 'MERGE_CONFLICT:loop-b');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-b')), true, '冲突 worktree 留证');
+  assert.equal(git(fx.repo, ['status', '--porcelain']).stdout.trim(), '', '主仓 cherry-pick 已回滚（树净）');
+  assert.equal(readFileSync(path.join(fx.repo, 'a.ts'), 'utf8'), 'loop-b-main\n', '主仓停在漂移 commit（人工处置入口）');
+  const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  assert.equal(readEvents(fx.logRoot, runId).filter((e) => e.type === 'merge').length, 1, '只有 loop-a 成功 merge');
+});
+
+test('run loop: entry.artifact 验收红 → merge 后 STOP artifact_failed exit 1', async (t) => {
+  const list = [{ ...LOOP_LIST[0], artifact: 'kind=app-size max=10M' }];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list);
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /artifact_failed/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.next, 'STOP');
+  assert.equal(stop.reason, 'artifact_failed:loop-a');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt')) ? readdirSync(path.join(fx.repo, '.socai', 's', 'wt')).length : 0, 0,
+    'f7 merge（含 teardown）先于 f8 artifact——STOP 时 wt 已清');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: loop-a', 'base'], 'merge 已落');
+});
+
+test('run loop: --max-waves 1 → 波末状态卡 exit 0（passes/next/waves/infra_fails；不 finish 指针保留）', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  const hooks = mkLoopHooks(fx, LOOP_LIST);
+  const { code, out, err } = await runLoop(fx, hooks, { 'max-waves': '1' });
+  assert.equal(code, 0, `err: ${err}`);
+  const card = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.deepEqual(card, { next: ['loop-b'], passes: '1/2', waves: 1, infra_fails: 0 });
+  assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), true, '未 finish，指针保留（下轮 run 续跑）');
 });

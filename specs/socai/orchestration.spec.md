@@ -191,6 +191,16 @@ When 编排者跑每批循环
 Then 四动词机械推进：plan-next（选下一条 + 落 .socai/<slug>/feature-<id>.prompt.md）→ spawn executor（开工仪式）→ verify（gate）→ review-done（verdict 消费）；gate 序列 / trailer 检查 / gate-summary 落盘以 test-fixtures/socai-batch.test.mjs 为准
 ```
 
+## run 脚本循环（socai-script-orchestrator：run-init 初始化 + run-loop-serial 串行闭环）
+
+```GWT
+Given 五件套齐且 goal 可得（--goal 或 run.json），编排者要脚本跑循环
+When `socai-batch.mjs run --slug <slug> --parallel 1`（非 dry-run）
+Then 初始化（--from 拷五件套 / doctor / run-log start / 分支）后进波循环：启动清「已无分支」的残留 worktree；每波重读 feature_list.json 取 ready-set，波头记 batch_base 并向 progress.md 追加 wave 行；逐 entry worktree → spawn → verify（账本面主仓 cwd，git/gate 面 worktree）→ fixer ≤3 轮换 prompt 重验（attempt 真源 = jsonl fixer 事件）→ cherry-pick + merge 事件 + teardown → entry.artifact 走 check-artifact
+And 四停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1 且 worktree 留证：spawn INFRA ≥2 / fixer_exhausted / MERGE_CONFLICT（主仓 cherry-pick --abort 回滚）/ artifact_failed；波末 --max-waves 到 → 状态卡 exit 0 不收口
+And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点，不解读 executor 摘要、不调 plan-revise；机械口径以 test-fixtures/socai-batch.test.mjs 为准
+```
+
 ```GWT
 Given executor 收到 spawn prompt（entry + 分支 + 仓目录 + repo-notes/init.sh 路径）
 When executor 开工仪式

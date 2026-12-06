@@ -91,13 +91,14 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync,
+  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 import { resolveRouting, runAgent, backendFamily } from './socai-backends.mjs';
+import { setupWorktree, teardownWorktree, listWorktrees } from './socai-worktree.mjs';
 import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff } from './socai-call.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -2321,23 +2322,65 @@ function dirtyPaths(cwd, env) {
     .filter((p) => p && !p.startsWith('.socai/'));
 }
 
+/** 上次 run STOP/中断留下的 worktree 清理：只清「已无分支」的——STOP 留证的不动（分支还在）。
+ * 先 git worktree prune 清 admin 残档（目录已删的注册项）；盘上还在但分支被删的目录 rm 掉再 prune。 */
+function pruneOrphanWorktrees(repo, slug, env) {
+  const wtRoot = path.join(repo, '.socai', slug, 'wt');
+  if (!existsSync(wtRoot)) return;
+  spawnSync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' });
+  let items = [];
+  try {
+    items = listWorktrees(repo);
+  } catch {
+    return;
+  }
+  let dirty = false;
+  const realWtRoot = realpathSync(wtRoot); // git 输出真实路径（macOS /var → /private/var），前缀比对须同一 realpath
+  for (const w of items) {
+    let rel = null;
+    try {
+      rel = path.relative(realWtRoot, realpathSync(w.path));
+    } catch {
+      rel = null; // 目录已被删 → admin 残档，prune 兜底
+    }
+    if (rel === null || !rel || rel.startsWith('..') || path.isAbsolute(rel)) continue; // 只看 .socai/<slug>/wt/ 下
+    if (w.branch
+      && spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${w.branch}`], { cwd: repo, encoding: 'utf8' }).status === 0) {
+      continue; // 分支还在 = STOP 留证，不动
+    }
+    rmSync(w.path, { recursive: true, force: true });
+    dirty = true;
+  }
+  if (dirty) spawnSync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' });
+}
+
 /**
- * run（run-init）：把「编排者跑命令读 next」的初始化段脚本化——
+ * run（run-init + run-loop-serial）：把「编排者跑命令读 next」的初始化段与串行波循环脚本化——
  *   A --from：目标 feature_list.json 不存在且给了 --from → 拷五件套到 .socai/<slug>/（任一缺失 exit 2 点名）
  *     + feature_list.orig.json 字节副本 + init.sh chmod +x；目标 list 已存在 → 整段跳过（重跑不覆盖）。
  *   B doctor：复用 doctorIssues 六检查，issues 非空 → stderr 列 issues、exit 2。
  *   C run-log start：读 run.json（flag 覆盖），缺 goal → exit 2；current/<slug> 无指针 → run-log.sh start
- *     --slug --goal --mode --baseline --merge --executor <backend/model> --host=script --target-repo <cwd>，
+ *     --slug --goal --mode --baseline --merge --executor <backend/model> --host script --target-repo <cwd>，
  *     随后 snapshot-plans --slug --from .socai/<slug>（快照失败 warn 不阻塞）；已有指针 → 不重复 start。
  *   D 分支 socai/<slug>：不在其上才动；切前脏树按 baseline——reuse-head 照切 / wip-anchor-then-branch 先
  *     `git commit -am 'wip(anchor): <slug>'` 再切 / 其余（含缺省 clean-cut）→ exit 1 列脏路径；merge 收口由人。
  *   E --dry-run：selectReadySet(entries, {max: parallel}) → stdout 单行 {next:[ids],remaining,waves:"preview"}，
  *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
- * 退出码：0 完成 / 1 前置拒绝与 git·run-log 失败 / 2 用法错与 doctor 红。--json → stdout 单行结果
- * {ok,phase:"init",branch,run_id,next,remaining,parallel,max_waves,wave_cmd?,review_waves?}；缺省人读行走 stderr。
+ *   F 波循环（--parallel 1 串行；真并行扇出归 run-loop-parallel）：启动先清「已无分支」的残留 worktree；
+ *     每波重读 feature_list.json（passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD +
+ *     progress.md 追加 wave 行；逐 entry：f1 setupWorktree(batch_base) → f2 buildSpawnPrompt 落盘 →
+ *     f3 spawnFeature（INFRA 计数，≥2 STOP）→ f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）读
+ *     stdout next → f5 next=fixer 双通道计数 ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走 →
+ *     f7 cherry-pick（冲突 → MERGE_CONFLICT STOP，worktree 留证）+ merge 事件 + teardown →
+ *     f8 entry.artifact → check-artifact（红 → artifact_failed STOP）。
+ *   L 停点：波末 --max-waves 到 → stdout 状态卡 exit 0；readySet 空 → runFinish done（distill 要求则
+ *     打印 distill required 后 exit 0；finish 拒绝透传 exit 1）；其余 STOP 一律 stdout 单行
+ *     {next:"STOP",reason,feature} + exit 1，worktree 不清。
+ * 退出码：0 完成 / 1 前置拒绝、git·run-log 失败与循环 STOP / 2 用法错与 doctor 红。--json → stdout
+ * 首行 {ok,phase:"init",branch,run_id,next,remaining,parallel,max_waves,wave_cmd?,review_waves?}；
+ * 缺省人读行走 stderr。
  */
 export async function runRun(opts, { env, out, err, hooks = {} }) {
-  void hooks; // 本段零模型调用（spawn/verify 归 run-loop-serial / run-loop-parallel entry）
   if (!opts.slug) {
     err.write(`${USAGE}\nrun: 缺 --slug\n`);
     return 2;
@@ -2487,6 +2530,142 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
   if (cfg.reviewWaves !== undefined) result.review_waves = cfg.reviewWaves;
   if (opts.json === true || opts.json === 'true') writeJson(out, result);
   else err.write(`run ${opts.slug}: init ok branch=${branch} run=${runId} ready=${result.next.length} remaining=${remaining}\n`);
+
+  // ---------- 步骤 F：波循环（run-loop-serial）。循环里不放判断：每波重读 feature_list.json
+  // （executor 收工翻的是盘上文件），run 只消费 verify stdout 的 next 与四停点。
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  const flPath = path.join(slugDir, 'feature_list.json');
+  const readList = () => JSON.parse(readFileSync(flPath, 'utf-8'));
+  pruneOrphanWorktrees(cwd, opts.slug, env); // 上次 STOP/中断残留：分支已删的才清
+
+  const stopExit = (reason, feature) => {
+    writeJson(out, { next: 'STOP', reason, feature });
+    err.write(`run STOP ${feature}: ${reason}\n  worktree 不清（.socai/${opts.slug}/wt/ 留证）；处置后重跑 run 续\n`);
+    return 1;
+  };
+
+  // f1–f8 单 entry（串行段；--parallel>1 时同波仍顺序跑，真扇出归 run-loop-parallel）。
+  // 返回 {ok:true}（merge 完成）| {infra:true}（spawn 失败一次，调用方计数）| {stop:{reason,feature}}。
+  const runEntryWave = async (entry, batchBase) => {
+    const stop = (reason) => ({ stop: { reason, feature: entry.id } });
+    // f1 worktree（base=波头 batch_base；INVALID_BASE 等 → STOP）
+    let wt;
+    try {
+      wt = setupWorktree(cwd, opts.slug, entry.id, batchBase).worktree;
+    } catch {
+      return stop(`worktree_failed:${entry.id}`);
+    }
+    // f2 spawn prompt（仓目录 = worktree——executor 在隔离分支干活）
+    let promptPath = path.join(slugDir, `feature-${entry.id}.prompt.md`);
+    writeFileSync(promptPath, buildSpawnPrompt(opts.slug, entry, { cwd: wt }));
+    for (;;) {
+      // f3 spawn executor / fixer（throw 一律 INFRA——真假由计数与封顶兜，循环里不判读）
+      try {
+        await spawnFeature({ slug: opts.slug, entry, promptPath, worktree: wt, env, hooks });
+      } catch {
+        return { infra: true };
+      }
+      // f4 verify：账本面（.socai/<slug>/、事件、tamper）=主仓 cwd；git/gate 面=worktree repo
+      const vout = [];
+      const vcode = await runVerify(
+        { slug: opts.slug, base: batchBase, feature: entry.id, cwd, repo: wt },
+        { env, out: { write: (s) => vout.push(s) }, err },
+      );
+      if (vcode !== 0) return stop(`verify_exit:${vcode}`);
+      const v = JSON.parse(vout.join(''));
+      if (v.next === 'STOP') return stop(v.reason || 'verify_stop');
+      if (v.next === 'fixer') {
+        // f5 klass 双通道（P2-10）：attempt 真源 = jsonl fixer 事件，封顶 FIXER_CAP
+        const klass = String(v.reason || '').startsWith('gate:') ? 'gate' : 'blocker';
+        const attempt = countFixerEvents(env, opts.slug, entry.id, klass) + 1;
+        if (attempt > FIXER_CAP) return stop(`fixer_exhausted:${klass}`);
+        promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
+        writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt }));
+        continue; // 回 f4：fixer 产物再过一轮 verify（prompt 已换）
+      }
+      break; // f6：next=next / next=review（本 entry 占位——review 接入在 run-loop-review-fixer）→ 可合并
+    }
+    // f7 merge：entry.commit 以盘上 list 为准（executor 收工翻的是文件，内存 entry 没有它）
+    let fresh = null;
+    try {
+      fresh = readList().find((e) => e && e.id === entry.id) || null;
+    } catch { /* 落盘被外部动过 → commit_missing */ }
+    const commit = fresh && typeof fresh.commit === 'string' && fresh.commit ? fresh.commit : null;
+    if (!commit) return stop(`commit_missing:${entry.id}`);
+    const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit], { encoding: 'utf8', env });
+    if (cp.status !== 0) {
+      const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
+      spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
+      return stop(/conflict/i.test(msg) ? `MERGE_CONFLICT:${entry.id}` : `merge_failed:${entry.id}`);
+    }
+    logEvent('merge', {
+      schema: 2,
+      origin: 'batch',
+      feature: entry.id,
+      src: commit,
+      dst: git(['rev-parse', 'HEAD'], cwd, env).stdout.trim(),
+    }, { slug: opts.slug, cwd, env, err });
+    teardownWorktree(cwd, opts.slug, entry.id);
+    // f8 artifact 验收（entry.artifact 声明了才跑）
+    if (fresh.artifact) {
+      const specPath = path.join(slugDir, '.verify', `${entry.id}.spec.md`);
+      writeFileSync(specPath, synthesizeSpec(entry.id, fresh, fresh.test_cmd));
+      const checker = resolveRuntime('check-artifact.sh', cwd, env);
+      if (!checker || (spawnSync('bash', [checker, specPath], { cwd, encoding: 'utf8', env }).status ?? 1) !== 0) {
+        return stop(`artifact_failed:${entry.id}`);
+      }
+    }
+    return { ok: true };
+  };
+
+  let waves = 0;
+  let infraFails = 0;
+  for (;;) {
+    let cur;
+    try {
+      cur = readList();
+    } catch (e) {
+      err.write(`run: 重读 feature_list.json 失败: ${e.message}\n`);
+      return 1;
+    }
+    const ready = selectReadySet(cur, { max: cfg.parallel });
+    if (ready.length === 0) break; // 空 → 跳收尾
+    waves += 1;
+    const batchBase = git(['rev-parse', 'HEAD'], cwd, env).stdout.trim();
+    if (!batchBase) {
+      err.write('run: git rev-parse HEAD 失败，波循环停\n');
+      return 1;
+    }
+    appendFileSync(path.join(slugDir, 'progress.md'), `wave=${waves} batch_base=${batchBase} entries=${ready.map((e) => e.id).join(',')}\n`);
+    for (const entry of ready) {
+      const outcome = await runEntryWave(entry, batchBase);
+      if (outcome.stop) return stopExit(outcome.stop.reason, outcome.stop.feature);
+      if (outcome.infra) {
+        infraFails += 1;
+        if (infraFails >= 2) return stopExit(`infra_fails:${infraFails}`, entry.id);
+        // 单次 infra：entry 留在盘上（passes 仍 false），下一波重试——不解读不重判
+      }
+    }
+    if (cfg.maxWaves > 0 && waves >= cfg.maxWaves) {
+      const after = readList();
+      const nxt = selectReadySet(after, { max: cfg.parallel }).map((e) => e.id);
+      const passed = after.filter((e) => e.passes === true).length;
+      writeJson(out, { next: nxt, passes: `${passed}/${after.length}`, waves, infra_fails: infraFails });
+      err.write(`run ${opts.slug}: --max-waves ${cfg.maxWaves} 到——passes ${passed}/${after.length} next=[${nxt.join(',') || '∅'}] infra_fails=${infraFails}\n`);
+      return 0;
+    }
+  }
+
+  // ---------- 收尾：readySet 空 → runFinish done（I4 前置由 runFinish 把关，拒绝即透传 exit 1）
+  const fout = [];
+  const fcode = runFinish({ slug: opts.slug, status: 'done', cwd }, { env, out: { write: (s) => fout.push(s) }, err });
+  if (fcode !== 0) return fcode; // finish 的 stderr 已直连透传
+  const fj = JSON.parse(fout.join('') || '{}');
+  if (fj.next === 'distill') {
+    out.write(`distill required: ${fj.prompt}（蒸馏由人会话 spawn）\n`);
+    return 0;
+  }
+  writeJson(out, { ...fj, slug: opts.slug, waves, infra_fails: infraFails });
   return 0;
 }
 
