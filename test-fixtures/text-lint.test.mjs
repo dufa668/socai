@@ -2,6 +2,12 @@
 // B05/I8 这类内部批次编号随批次推进即成死重（读者无从查证），文案一律改指 spec 节名或描述词。
 // 词边界语义：\bB\d{2}\b 要求两位数——「B1 schema」这类一位数不违规；\bI\d{1,2}\b 一/两位都算。
 // 豁免：命中行同时含 specs/ 或 ADR 字样 → 是合法引用，放行。
+//
+// L1 lint：gate 脚本 stderr/注释里的 v1/v2 slash-command 引用禁令（/socai-plan、/socai-run、/socai-attack）。
+// 这些是退役流程的入口名，跟着文案走进用户终端就是断链（命令不存在）。v3 动词是 socai-batch plan-revise / reviewer 复核。
+// 边界：只禁 slash 引用形态（以 /socai- 开头的 skill 命令引用，注释和 stderr 都算）。
+//   裸词「socai-run commit 前写」、目录路径「.socai/**」、「socai commit」不带 slash，不算 skill 命令引用，放行。
+// 扫描集 = 六个运行时 gate 脚本；install-pre-commit.sh 是安装引导脚本非运行时 gate，不在扫描集。
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -12,6 +18,31 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 
 const TOKEN_RE = /\b(?:B\d{2}|I\d{1,2})\b/g;
+
+const GATE_CMD_RE = /\/socai-(?:plan|run|attack)\b/g;
+
+/** L1 扫描集：六个运行时 gate 脚本（references/gates/ 下） */
+export const GATE_SCRIPTS = [
+  'check-contract-change.sh',
+  'check-file-whitelist.sh',
+  'check-invariant.sh',
+  'check-spec-sync.sh',
+  'check-test-gate.sh',
+  'pre-commit.sh',
+].map((f) => path.join('.claude/skills/socai-run/references/gates', f));
+
+/**
+ * L1 lint：逐行扫退役 slash-command 引用，返回命中 [{ file, line, tokens }]。
+ * 独立导出——内联 fixture 先验证行为，再扫真文件。
+ */
+export function lintSlashCommandRefs(text, { file = '<inline>' } = {}) {
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    const tokens = line.match(GATE_CMD_RE);
+    if (tokens) hits.push({ file, line: i + 1, tokens });
+  });
+  return hits;
+}
 
 /**
  * L2 lint：逐行扫批次 ID token，返回命中 [{ file, line, tokens }]。
@@ -35,6 +66,36 @@ export function l2ScanTargets() {
     .map((f) => path.join('.claude/agents', f));
   return ['AGENTS.md', '.claude/skills/socai/SKILL.md', 'docs/socai-guide.md', ...agents];
 }
+
+test('L1 lint 函数：内联 fixture 抓「回 /socai-plan」', () => {
+  const hits = lintSlashCommandRefs('要改范围请回 /socai-plan 修订白名单。\n');
+  assert.equal(hits.length, 1, '应抓到 1 处');
+  assert.deepEqual(hits[0].tokens, ['/socai-plan']);
+  assert.equal(hits[0].line, 1);
+});
+
+test('L1 lint 函数：边界——裸词 socai-run / .socai/ 路径 / socai commit 放行', () => {
+  assert.deepEqual(
+    lintSlashCommandRefs('# 有 .lt-current 指针时（socai-run commit 前写）：额外跑 gate\n'),
+    [],
+    '裸词 socai-run 不带 slash，不是 skill 命令引用',
+  );
+  assert.deepEqual(lintSlashCommandRefs('plans/*|.socai/*) return 0 ;;'), [], '.socai/ 是目录路径');
+  assert.deepEqual(
+    lintSlashCommandRefs('# socai commit 后跑 gate'),
+    [],
+    'socai 是顶层命令，不带 -plan/-run/-attack 后缀',
+  );
+});
+
+test('L1 真文件扫描：gate 脚本 stderr/注释无退役 slash-command 引用', () => {
+  const violations = GATE_SCRIPTS.flatMap((rel) => {
+    const abs = path.join(root, rel);
+    return lintSlashCommandRefs(readFileSync(abs, 'utf8'), { file: rel });
+  });
+  const detail = violations.map((v) => `${v.file}:${v.line} ${v.tokens.join(',')}`).join('\n  ');
+  assert.deepEqual(violations, [], `退役流程 slash 引用（改 v3 动词：socai-batch plan-revise / reviewer）：\n  ${detail}`);
+});
 
 test('lint 函数：内联 fixture 抓「见 B05」', () => {
   const hits = lintBatchIdRefs('产物验收走 check-artifact.sh（协议见 B05；非 0 → 停）。\n');

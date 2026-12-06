@@ -60,7 +60,7 @@ else
   delta=$(( after - before ))
   if (( delta > 0 )); then
     echo "⚠ hack 标记新增 ${delta} 处（before=${before} after=${after}）——无 spec 指针，无法验债登记，warn-only"
-    echo "  走 /socai-run 流程时 .lt-current 指针会让此 gate 变硬（未登记 arch-debt 则拒）"
+    echo "  走 /socai 流程时 .lt-current 指针会让此 gate 变硬（未登记 arch-debt 则拒）"
   fi
 fi
 
@@ -85,7 +85,7 @@ fi
 if (( failed == 1 )); then
   echo ""
   echo "✗ lt pre-commit gate 失败。"
-  echo "  修到绿再 commit，或回 /socai-plan 修订 spec/invariant。"
+  echo "  修到绿再 commit，或回 plan 修订 spec/invariant。"
   echo "  紧急绕过：git commit --no-verify（review 报告 vs diff 互审会兜底，勿常用）"
   exit 1
 fi
