@@ -1,6 +1,6 @@
 # socai 用户手册
 
-> 薄编排器：给一个目标，拆成批次，每批派一个独立 subagent 写码；编排者只跑测试/规范门禁、绝不碰源码；末尾压成一个 commit 合回主干。
+> 薄编排器：计划会话（`/socai-plan`）拆五件套 + run.json → 脚本 `socai-batch run` 波循环 spawn 外部 executor backend 写码；计划会话不碰源码；收口按 merge target（不自动合 main）。
 >
 > 相关：入口 `AGENTS.md` · 行为契约 `specs/ma-v3-architecture.spec.md` · 方向决策 `docs/decisions/0001` · 原型验证 `docs/decisions/0002` · 编排 skill `.claude/skills/socai/SKILL.md`
 
@@ -14,44 +14,38 @@
 
 | 层 | 机制 | 治什么 |
 |----|------|--------|
-| **执行** | 每批 spawn `socai-executor`（全新隔离上下文）→ 写码+测试+commit+回摘要，内部上下文返回即丢 | 一个 session 戴多 hat → 上下文单调膨胀 |
+| **执行** | `socai-batch run` 每波 spawn 外部 executor backend（全新隔离上下文 + 独立 worktree）→ 写码+测试+commit+回摘要 | 一个 session 戴多 hat → 上下文单调膨胀 |
 | **持久（spine）** | 状态全在 `.socai/<slug>/`（相对 cwd，不进 git）+ git commit | 会话断了能续（session 无关） |
 | **自治** | 机械 gate + fixer 封顶 3 + 高风险 escalation | 不靠人盯也能放手跑 |
 
 ## ★ 铁律（让它 work 的那一条）
 
-> **编排者永不 Read / Edit / Write 源码。** 源码改造 100% 由 `socai-executor` 做（initializer 五件套是 `.socai/<slug>/` 脚手架，不算碰源码）。编排者只：写自己的 `.socai/` 脚手架（goal / master / feature_list / progress，相对 cwd）、**spawn** subagent、**Bash** 跑 gate（`git` / `node --test` / gate 脚本）。
+> **计划会话不碰源码；编排者是脚本（`socai-batch run`），零渗漏结构性成立。** 源码改造 100% 由 run spawn 的 executor backend 做；计划会话只写 `.socai/<slug>/` 五件套（脚手架，不算源码）。
 
-**为什么**：原型实测（ADR 0002）——编排者一用 Read/Write 碰源码，CC harness 就把后续 diff 自动注入编排者上下文（每批 ~20-42 行），「恒定上下文」当场破。零触碰 = 零渗漏 = 编排者真的薄、可跨窗口续。
+**为什么**：原型实测（ADR 0002）——LLM 编排者一碰源码，harness 就把后续 diff 自动注入其上下文，「恒定上下文」当场破；编排者降级为脚本后，结构上不存在可被注入的 LLM 上下文。
 
-## 跑一次发生了什么（attended 模式）
+## 跑一次发生了什么（四步）
 
 ```
-/socai "目标"
- ├─ 0. 开工 6 步：钉 baseline/merge target → bug-memory recall → initializer 产五件套
- │     → validator 门（非 0 → STOP 不降级）→ 判 executor 模式 → run-log start
- └─ 1. 每批（循环四动词）：
-      ├─ ① socai-batch plan-next → 下一 feature + 写 spawn prompt
-      ├─ ② spawn socai-executor → test-first 写码 → commit → 翻 passes → 回 ≤6 行  ← 编排者不读源码
-      ├─ ③ socai-batch verify → 机械 gate → next: fixer|review|next（fixer 封顶 3）
-      └─ ④ review → spawn socai-reviewer（跨模型）→ socai-batch review-done
-             → blocker→fixer ｜ concern→carry ｜ APPROVE→回 ①
- └─ 2. socai-batch finish（收尾守卫 + distill）→ 按 merge target 收口
+/socai <目标>
+ ├─ 1. 计划：/socai-plan → .socai/<slug>/ 五件套 + run.json（baseline / merge 三选一写进 run.json）
+ ├─ 2. 校验：feature-list.mjs validator + socai-batch doctor（非 0 = 计划未完成，不进 run）
+ ├─ 3. 跑：socai-batch run --slug <slug> —— 波循环：ready-set → 每 entry 独立 worktree spawn
+ │        executor backend → verify 机械 gate → fixer ≤3 轮 → cherry-pick 合入任务分支；
+ │        四停点 exit 1 留证（fixer 满 3 / INFRA≥2 / MERGE_CONFLICT / 产物验收失败）；
+ │        attended = --max-waves 1 看状态卡再跑，auto 不带直接跑到底
+ └─ 4. 报告：socai-batch report --slug <slug> --json，对照 docs/socai-eval-baseline.md
 ```
 
-跑 10 批编排者上下文仍扁平：每批只吸收 executor ~6 行摘要 + gate 命令输出，不背源码。收口后 `socai-batch report` 从 run jsonl 实算指标出表（`--json` 单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏；口径（attempts / infra_fails / review_unavailable）也在该文件。
+编排者是脚本，跑多少波都不占 LLM 上下文，人只在停点介入。收口后 `socai-batch report` 从 run jsonl 实算指标出表（`--json` 单行），对照 `docs/socai-eval-baseline.md` 看这次比基线好还是坏；口径（attempts / infra_fails / review_unavailable）也在该文件。
 
-## Executor 模式（三选一）
-
-- **原生**：未配 `roles.executor` → 宿主会话模型 spawn `socai-executor`。
-- **Cursor 宿主（cursor-host）**：`backend:"cursor"` **且** 编排者在 Cursor IDE 里 → Task spawn `socai-executor` + 显式 `model`（**不**跑 `socai-call exec`，避开 CLI ~20–30s 冷启动）。
-- **外部**：`claude-deepseek` / `codex` / `claude-glm`，或 cursor 配置但不在 Cursor（Claude Code / CI）→ `socai-call exec .socai/<slug>/feature-<id>.prompt.md`（prompt 由 plan-next 写好：首行 `risk:` / 次行 `tags:`，不手拼）。gate / fixer / review / squash 不变。
+executor = config `roles.executor` 的外部 backend（`socai-backends.mjs` `EXTERNAL_EXECUTOR_BACKENDS`：claude-deepseek / cursor / codex / claude-glm / dsh）；原生 subagent 路径退役。
 
 ## 怎么用
 
 ### 前置
 - `socai-call verify` 探各 backend 连通。
-- **executor（写码）**：默认原生；换后端配 `~/.config/socai/config.json` 的 `roles.executor`（cursor / claude-deepseek / claude-glm…）。deepseek/glm 鉴权三件套与 env 名细节见 `socai-backends.mjs` 顶部注释（已内置，无需手配）。
+- **executor（写码）**：默认 `claude`；换后端配 `~/.config/socai/config.json` 的 `roles.executor`（EXTERNAL 列表内任一）。deepseek/glm 鉴权三件套与 env 名细节见 `socai-backends.mjs` 顶部注释（已内置，无需手配）。
 - **reviewer（审码）**：跨模型推荐配 `roles.reviewer`（如 kimi/k3）；不配就全会话模型——review 变同模型 theater，gate 照常工作。
 - **★ 跨模型铁律**：executor 与 reviewer 必须**异模型族**（executor=glm 原生 → reviewer 必须 kimi/codex via socai-call；其余族可用原生 glm reviewer）。
 
@@ -74,6 +68,7 @@
 
 - `plan-next` — 选下一条 `passes:false` 且依赖齐的 feature，写 `feature-<id>.prompt.md`（spawn 直接引用，不手拼）
 - `plan-revise` — plan 修订一条命令：whitelist 追加 / spec_sync 换 exempt + orig 重快照 + validator + 事件
+- `run` — 脚本编排者：`socai-batch run --slug <slug> [--parallel N] [--max-waves N] [--from <dir>]`，波循环 spawn / verify / merge（五件套 + run.json 先齐）
 - `verify` — 机械 gate + tamper + trailer 三查 + 风险判定 → `next: fixer|review|next`
 - `review-done` — 消费 reviewer verdict：blocker→fixer / concern→carry / APPROVE→next
 - `finish` — done 收尾守卫（拒绝撒谎）+ distill prepare/done 收口

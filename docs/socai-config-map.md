@@ -46,12 +46,24 @@
 
 | 角色 | 链接 | 触发 |
 |------|------|------|
-| **编排者** | [`.claude/skills/socai/SKILL.md`](../.claude/skills/socai/SKILL.md) | `/socai <目标>` |
+| **编排者** | [`../socai-batch.mjs`](../socai-batch.mjs) `run`（脚本） | `/socai` 四步：计划 → 校验 → run → report |
 | **计划者** | [`.claude/skills/socai-plan/SKILL.md`](../.claude/skills/socai-plan/SKILL.md) | `/socai-plan`（拆总纲 + 子 plan） |
-| **执行者** | [`.claude/agents/socai-executor.md`](../.claude/agents/socai-executor.md) | 每批 spawn；唯一可改源码 |
+| **执行者** | [`.claude/agents/socai-executor.md`](../.claude/agents/socai-executor.md) | run 每波 spawn 外部 backend；唯一可改源码 |
 | **审查者** | [`.claude/agents/socai-reviewer.md`](../.claude/agents/socai-reviewer.md) | 高风险 / 交互 UI → plan 或 diff review |
 
-v3 里计划常由编排者写 `.socai/<slug>/00-master.md`（gitignore）；`config.json` 的 `roles.planner` 主要给 `socai-call` / 旧路由用。
+v3 里计划会话（`/socai-plan`）写 `.socai/<slug>/` 五件套 + run.json（gitignore）；`config.json` 的 `roles.planner` 主要给 `socai-call` / 旧路由用。
+
+**run.json 字段**（全可选，flag 可覆盖 goal / mode / parallel / max-waves）：
+
+| 字段 | 说明 |
+|------|------|
+| `goal` | 目标原文（run 状态卡用） |
+| `mode` | `attended` / `auto` |
+| `baseline` | 三选一 `clean-cut`（缺省，脏树 run exit 1）/ `wip-anchor-then-branch` / `reuse-head`；仅 json 无 flag |
+| `merge` | 三选一 `main` / `integration:<branch>` / `keep-branch` |
+| `executor` / `reviewer` | `{backend, model}` 路由（同 A 表 roles） |
+| `parallel` / `max_waves` | 波内并发（默认 1）/ 波数上限（0 = 不限） |
+| `wave_cmd` / `review_waves` | 波末全量门命令 / 阶段审查波号数组 |
 
 ---
 

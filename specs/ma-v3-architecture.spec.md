@@ -2,41 +2,37 @@
 
 > 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 
-> 目标架构 = **subagent 执行 + spine 持久 + 机械 gate 自治**。本文件是行为契约（GWT）。
+> 目标架构 = **run 波循环执行 + spine 持久 + 机械 gate 自治**（行为契约 GWT）。
 > WHY 见 `docs/decisions/0001`；状态见 `AGENTS.md`。
 
 ## 设计目标与范围
 
 - 设计目标：v2 单 session 多顶 hat 的 context 复利由 subagent 隔离+spine+机械 gate 打破，价值锚点 = reliability；为什么见 `docs/decisions/0001`。
-- 范围：in = 编排者+executor/reviewer+spine+机械 gate+risk escalation；out = v1 已否决项（见 `docs/decisions/0001`），不复活。
+- 范围：in = 计划会话+run（脚本编排者）+executor/reviewer backend+spine+机械 gate+risk escalation；out = v1 已否决项（见 `docs/decisions/0001`），不复活。
 
-### 执行层：subagent context 隔离
+### 执行层：run 波循环 + 外部 backend context 隔离
 
 ```GWT
 Given 一个多批任务（≥3 批）
-When 编排者每批 spawn 一个 executor subagent（隔离 context），commit 后只回摘要
-Then 主 context 每批只 +摘要+文件指针，增长≈恒定（总 token 未必降，docs/decisions/0002）
-And 任一批的代码细节不在主 context
+When socai-batch run 每波 spawn executor backend（外部，隔离 context + 独立 worktree），commit 后只回摘要
+Then LLM 侧不吸收任何源码——run 是脚本无 context（token 账见 docs/decisions/0002）
+And 任一批的代码细节不在任何 LLM 上下文
 ```
 
 ```GWT
 Given executor 完成一个 feature，返回前
-Then 必须先 commit 到 socai/<slug> 分支（trailer `Test-Cmd:` + `E2E: pass <cmd>`|`E2E: n/a`）+ 翻 feature_list.json 该 entry `passes:true, commit:<sha>`（只改这两个字段）+ repo-notes.md ≤10 行
+Then 必须先 commit 到 socai/<slug> 分支（trailer `Test-Cmd:` + `E2E: pass <cmd>`|`E2E: n/a`）+ 用 `socai-batch flip` 翻 passes:true, commit:<sha>（只改 passes 与 commit，禁手改账本）+ repo-notes.md ≤10 行
 Otherwise 状态丢失 — spine 强制项，非建议
 ```
 
 ```GWT
-Given roles.executor.backend=cursor 且宿主是 Cursor IDE
-Then Task/Agent spawn socai-executor 显式传 model（cursor-host），不调 socai-call exec / cursor-agent CLI；progress.md 记 executor=cursor-host
-Or 宿主非 Cursor（Claude Code/CI/仅 Bash）
-Then 走外部 socai-call exec（cursor-cli），progress.md 可记 executor=cursor-cli
-Or backend=dsh（或 SOCAI_EXECUTOR_BACKEND=dsh）
-Then 走外部 socai-call exec，spawn dsh --profile headless -- <prompt>（`--` 防 `---` 被当 option；--patch 关内部 subagent/ralph）；progress.md 记 executor=dsh
+Given roles.executor.backend 是外部 backend（EXTERNAL_EXECUTOR_BACKENDS：claude-deepseek / cursor / codex / claude-glm / dsh）
+Then run 经 resolveRouting → runAgent spawn（cursor 走 cursor-agent CLI，dsh 用 `--` 防 `---` 被当 option）；原生宿主 Task spawn socai-executor 路径退役
 ```
 
 ### 持久层：spine（durable + resumable）
 
-中间产物在 `.socai/<slug>/`（不进 git）：总纲 `00-master.md` 只留意图（不含批次清单）；执行单元 `feature_list.json`（+ `.orig.json` 快照）每条 entry 一个可独立验证行为（≤300 行/≤8 文件）；可选 NN-spec 仅 risk:high 时写（entry.spec_path）。executor 只读本批。
+中间产物在 `.socai/<slug>/`（不进 git）：总纲 `00-master.md` 只留意图（不含批次清单）；执行单元 `feature_list.json`（+ `.orig.json` 快照）每条 entry 一个可独立验证行为（≤300 行/≤8 文件）；可选 NN-spec 仅 risk:high 时写（entry.spec_path）。executor 只读本批。run 每波记 wave / batch_base；每 entry 一个 worktree，cherry-pick 合入任务分支。
 
 ```GWT
 Given 第 N 批中断（context 满 / 进程死 / 关窗）
@@ -49,8 +45,8 @@ Then 每批 commit + test 把幻觉钉在 git + 测试上，爆炸半径限在�
 ### 自治层：机械 gate + escalation
 
 ```GWT
-Given 放手模式（auto），每批 executor commit 后
-Then 自动跑机械 gate：test / lint / spec-sync / commit-msg（确定性命令）；全过 → 进下一批
+Given 放手模式（auto），run 波内每 entry commit 后
+Then run 跑机械 gate：test / lint / spec-sync / commit-msg（确定性命令）；全过 → cherry-pick 进下一 entry/波
 And test gate FAIL_TO_PASS：revert 后 fail / 恢复后 pass；实现前已绿（假先行）→ WEAK_VERIFY 拒 commit（暂存 diff + 前后双跑判定）
 And auto 停点 / baseline / merge target 见 specs/socai/orchestration.spec.md（不因 is-high-risk 停；收尾不默认 squash）
 ```
@@ -82,8 +78,8 @@ And 无 contract: 块 → 退出 0；risk: high 且 tags 含 tauri 且无 contra
 ```
 
 ```GWT
-Given 编排者开批、spawn 写手之前
-When Bash 抽子 plan 第一处 ^risk: high$ 或 ^risk: low$
+Given run 开波、spawn 写手之前
+When 抽子 plan 第一处 ^risk: high$ 或 ^risk: low$
 Then 写手模型按 risk 选定（resolveRouting / roles.executor_high_risk）；high 未配 executor_high_risk → 静默回落默认写手（当前无记账事件；progress 记账是 TODO(socai-debt)）；low/缺字段 → 静默回落默认写手（同上无记账）
 And 不得用 is-high-risk.sh / diff 行数 / 宽关键词派写手（那是审稿信号）
 ```
@@ -92,12 +88,12 @@ And 不得用 is-high-risk.sh / diff 行数 / 宽关键词派写手（那是审�
 Given 一批 diff 经 is-high-risk.sh 机械判定（关键词 → exit 0 打 rule=kw:<word>；路径命中 high-risk-paths.txt → exit 0 打 rule=path:<glob>）
 Or git diff --stat >300 行
 Then spawn 异模型 reviewer（socai-reviewer + socai-call diff-review）；trivial diff（exit 1 且非大 diff）自动过；exit 2 = infra 错不判险
-And 关键词基线只含项目无关项（目标仓可放 high-risk-keywords.txt 追加）；编排者不解读 diff --stat 判险
+And 关键词基线只含项目无关项（目标仓可放 high-risk-keywords.txt 追加）；run 不解读 diff --stat 判险
 ```
 
 ### bug-memory：life-kb 召回 + frontmatter 范式
 
-编排者步骤 0.3 调 `bug-memory.sh recall` → `.socai/<slug>/bug-memory.md` 供 executor 读（只 redirect）；见 `⚠️ 降级` 标须在 progress.md 复述（exit 0 不阻塞）。content 头部可选 frontmatter（英文 trigger_keywords 绕 CJK 分词）：
+计划会话第 0 步调 `bug-memory.sh recall` → `.socai/<slug>/bug-memory.md` 供 executor 读（只 redirect）；见 `⚠️ 降级` 标须在 progress.md 复述（exit 0 不阻塞）。content 头部可选 frontmatter（英文 trigger_keywords 绕 CJK 分词）：
 
 ```yaml
 ---
@@ -142,4 +138,4 @@ And 显式早停且第一关 2 维齐 → 不误报（第二关有意跳过）�
 
 ## 已知边界
 
-- 机械 gate 抓机械不抓语义 → 异模型 reviewer 兜语义层（不保证全抓）；auto-fix 会螺旋 → N 封顶 + 兜底到人；跨模型 review 仍要 shell out（原生 subagent 继承父模型）。
+- 机械 gate 抓机械不抓语义 → 异模型 reviewer 兜语义层（不保证全抓）；auto-fix 会螺旋 → N 封顶 + 兜底到人；跨模型 review 仍要 shell out。

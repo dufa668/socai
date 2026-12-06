@@ -7,17 +7,17 @@
 
 | 入口 | 说明 |
 |------|------|
-| `/socai <目标>` | 编排 skill（`.claude/skills/socai/`） |
+| `/socai <目标>` | 编排 skill：四步——计划（`/socai-plan`）→ 校验 → `socai-batch run` 脚本波循环 → report（`.claude/skills/socai/`） |
 | `/socai-spike <假设>` | 证伪前置快速试错（`.claude/skills/socai-spike/`）；方向未证/SPIKE_REQUIRED 时用，清晰确定性任务不强制，直接走 /socai |
 | `/socai-plan` | 计划 skill：拆总纲 + 子 plan（`.claude/skills/socai-plan/`） |
 | `/socai-attack` | 计划 review：两层 5 维方向一票否决（`.claude/skills/socai-attack/`） |
 | `socai-executor` / `socai-reviewer` | subagent（`.claude/agents/`） |
 | `socai-call` | 多模型薄壳：`plan-review` / `diff-review` / `exec` |
-| `socai-batch` | 机械 gate 记账：plan-next / verify / review-done / finish / doctor / report |
+| `socai-batch` | 机械 gate 记账 + 脚本编排者 `run`：plan-next / verify / review-done / finish / doctor / report |
 | `socai-backends.mjs` | `runAgent` / `resolveRouting` spawn 单点 |
 
 手册：`docs/socai-guide.md` · 契约：`specs/ma-v3-architecture.spec.md` · 决策：`docs/decisions/0001` + `0002`。
-三层 = subagent 执行 + spine 持久 + 机械 gate（详见 docs/socai-guide.md）。
+三层 = run 波循环 spawn 外部 backend 执行 + spine 持久 + 机械 gate（详见 docs/socai-guide.md）。
 **价值**：不是「想得更深」，是「**坏得更慢、能续命**」——弱模型 + 短 context + 会话会断时，靠 durable 产物 + 每批 commit 跨窗口续。
 
 ## 已删除（勿复活）
