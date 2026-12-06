@@ -209,7 +209,7 @@ export function loadRouting(role, { env = process.env, cwd, risk = null } = {}) 
 }
 
 /** 两层 5 维（direction-first-slim）：前 2 维=第一关（方向生死，任一 ❌ 早停），后 3 维=第二关（执行防翻车）。
- *  模板原文出处：.claude/skills/socai-attack/SKILL.md 模式 1「review plan」。用于覆盖自检。 */
+ *  模板 SSOT = 本文件 PLAN_REVIEW_DIMS + buildPlanReviewPrompt；.claude/skills/socai-attack/SKILL.md 只镜像维度名与会话模型回落流程。 */
 export const PLAN_REVIEW_DIMS = [
   '方向与更简解', '致命假设与试错',
   '依赖与隐藏影响面', '验证真值力', '不可逆/高危边界',
@@ -223,7 +223,7 @@ export function detectPlanReviewEarlyStop(report) {
 }
 
 /**
- * 拼 plan-review prompt：锚定 socai-attack plan 的两层 5 维模板原文，要求逐行对应。
+ * 拼 plan-review prompt：按本文件 PLAN_REVIEW_DIMS 的两层 5 维模板（SSOT），要求逐行对应。
  * 前两维是第一关（方向生死）：任一 ❌ 直接早停（输出「第一关不通过」/「SPIKE_REQUIRED」），
  * 不展开第二关——把强模型的注意力先压在「该不该做」而非「写得细不细」。
  * 不强求强模型吐结构化 JSON（易漂移），只要 markdown 维度覆盖即可。

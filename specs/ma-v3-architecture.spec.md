@@ -240,7 +240,7 @@ And 召回不退化
 
 ### plan-review：两层 5 维（方向一票否决）+ plan_review 机械记事件
 
-`PLAN_REVIEW_DIMS` 从 15 维收敛为两层 2+3 五维：第一关（方向生死，任一 ❌ 直接早停）= 方向与更简解 / 致命假设与试错；第二关（执行防翻车，第一关全 ✅ 才审）= 依赖与隐藏影响面 / 验证真值力 / 不可逆（高危）边界。维度表与输出模板的 SSOT 在 `.claude/skills/socai-attack/SKILL.md` 模式 1；`socai-call` 的 `buildPlanReviewPrompt` 锚定同一模板。
+`PLAN_REVIEW_DIMS` 从 15 维收敛为两层 2+3 五维：第一关（方向生死，任一 ❌ 直接早停）= 方向与更简解 / 致命假设与试错；第二关（执行防翻车，第一关全 ✅ 才审）= 依赖与隐藏影响面 / 验证真值力 / 不可逆（高危）边界。维度表与输出模板的 SSOT 是 `socai-call.mjs` 的 `PLAN_REVIEW_DIMS` 常量与 `buildPlanReviewPrompt`；`.claude/skills/socai-attack/SKILL.md` 模式 1 只镜像维度名与回落流程。
 
 ```GWT
 Given socai-call plan-review <master.md> [spec.md...]
@@ -265,6 +265,12 @@ Then 自动调 run-log.sh event --slug <slug> --type plan_review，向 $SOCAI_LO
 And 事件含 schema:2 / origin:"call" / verdict:"APPROVE"|"CONCERNS"（reportHasConcerns 判定）/ early_stop 布尔（detectPlanReviewEarlyStop 判定）/ reviewer:"<backend>/<model>"
 And 未传 slug 或无活跃 run → 静默跳过（CLI 独立可用）
 And run-log.sh 不可用或写事件失败 → 仅 stderr warn，不把成功的 plan-review 变成 exit 1
+```
+
+```GWT
+Given plan-review 模板需求变更
+When 改 socai-call.mjs 的 PLAN_REVIEW_DIMS 或 buildPlanReviewPrompt
+Then .claude/skills/socai-attack/SKILL.md 模式 1 的维度名同步镜像（protocol-baseline 镜像断言保证）；skill 文档不是 SSOT。
 ```
 
 被删维度归位表（零能力丢失——原 15 维里被删的格子由谁接住）：

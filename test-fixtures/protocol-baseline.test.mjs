@@ -3,10 +3,13 @@
 // + executor 开工仪式 / e2e trailer / 翻 passes。
 // 协议批：对 SKILL.md、executor.md 与 specs/ 做字符串锚点校验，机械验条文，不验模型是否遵守。
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+
+import { PLAN_REVIEW_DIMS, buildPlanReviewPrompt } from '../socai-call.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -268,13 +271,27 @@ test('B7: ma-v3 spec 执行层改「commit + 翻 passes」；持久层改 00-mas
 
 // --- direction-first-slim B1: plan-review 两层 5 维（零能力丢失反例锚点：被删计划维由机械门禁/事后 review 接住） ---
 
+// SSOT = socai-call.mjs 的 PLAN_REVIEW_DIMS + buildPlanReviewPrompt；attack SKILL.md 只镜像维度名。
 test('attack 模式1: plan-review 两层 5 维（方向一票否决）+ 被删维度下线', () => {
-  const attack = readFileSync(path.join(root, '.claude/skills/socai-attack/SKILL.md'), 'utf8');
-  for (const d of ['方向与更简解', '致命假设与试错', '依赖与隐藏影响面', '验证真值力', '不可逆/高危边界']) {
-    assert.ok(attack.includes(d), `attack 模式1 缺维度 ${d}`);
+  assert.equal(PLAN_REVIEW_DIMS.length, 5, 'PLAN_REVIEW_DIMS 应为两层 2+3 五维');
+  const dir = mkdtempSync(path.join(tmpdir(), 'protocol-pr-'));
+  try {
+    writeFileSync(path.join(dir, 'master.md'), '# MASTER_CONTENT_X\n');
+    writeFileSync(path.join(dir, '01.spec.md'), '# SPEC_CONTENT_Y\n');
+    const p = buildPlanReviewPrompt(path.join(dir, 'master.md'), [path.join(dir, '01.spec.md')]);
+    for (const d of PLAN_REVIEW_DIMS) {
+      assert.ok(p.includes(d), `prompt 应含维度 ${d}`);
+    }
+    assert.ok(p.includes('第一关不通过'), 'prompt 缺「第一关不通过」早停锚点');
+    assert.ok(p.includes('SPIKE_REQUIRED'), 'prompt 缺 SPIKE_REQUIRED 早停锚点');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
-  assert.ok(attack.includes('SPIKE_REQUIRED'), '缺 SPIKE_REQUIRED 早停锚点');
-  assert.ok(attack.includes('第一关不通过'), '缺「第一关不通过」早停锚点');
+  // 镜像检查：SSOT（代码）改维度名时，attack SKILL.md 必须同步镜像，由这里抓。
+  const attack = readFileSync(path.join(root, '.claude/skills/socai-attack/SKILL.md'), 'utf8');
+  for (let i = 0; i < PLAN_REVIEW_DIMS.length; i++) {
+    assert.ok(attack.includes(PLAN_REVIEW_DIMS[i]), `attack 模式1 缺维度镜像 ${PLAN_REVIEW_DIMS[i]}`);
+  }
   for (const gone of ['架构层归属', '现状拓扑', '批次大小']) {
     assert.ok(!attack.includes(gone), `attack 仍含被删维度 ${gone}`);
   }
