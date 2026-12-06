@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // agent-text-inventory.mjs — inv-inventory-collect：agent-facing 文本盘点（文件/tier/字节/JSON）
-// 零依赖（node 内建 fs/path/url）。CLI：无参 = 人读表（bytes 降序）；--json = stdout 单行 JSON。
+//                             + inv-inventory-anchors：--anchors 文本锚点盘点（哪个 md 被哪个 test 钉几行）
+// 零依赖（node 内建 fs/path/url）。CLI：无参 = 人读表（bytes 降序）；--json = stdout 单行 JSON；--anchors = 附带锚点。
 //
 // 口径：
 // - files[].bytes = 整文件字节；by_tier['0'] 只累计非 disable 的 skill/agent 的 description 值字节，
@@ -202,9 +203,128 @@ function computeRefs(rel, refContents) {
   return { script_refs: scriptRefs, test_refs: testRefs };
 }
 
+// ---- anchors（--anchors 模式：文本锚点盘点——哪个 md 被哪个 test 钉几行）----
+// 启发式、已知局限（文档化）：
+// - 只扫 socai.test.mjs + test-fixtures/*.test.mjs 的源码文本；变量→路径映射仅认两种字面形态
+//   （readFileSync(path.join(EXPR,'x.md')) / path.join(EXPR,'x.md')），模板串、解构、动态拼接不认。
+// - 不做作用域/控制流分析：同名变量重复赋值按最后一次映射归属；断言行按"出现行"计数（同行多处算 1）。
+// - pattern b 的路径常量再经 `const X = readFileSync(VAR, …)` 解引用出内容变量 X 后计数。
+// - 解析出的 md 相对路径逃出仓库根（../…）或不在候选集里（如 REPORT.md）→ 丢弃该锚。
+
+const ANCHOR_MAIN_TEST = 'socai.test.mjs';
+const ANCHOR_TEST_DIR = 'test-fixtures';
+
+/** 锚点扫描的 test 源：socai.test.mjs 优先，其余 test-fixtures/*.test.mjs 按名字序。 */
+function anchorTestSources(root) {
+  const out = [];
+  try {
+    out.push({ rel: ANCHOR_MAIN_TEST, text: readFileSync(path.join(root, ANCHOR_MAIN_TEST), 'utf8') });
+  } catch {
+    /* 无主测试文件，跳过 */
+  }
+  let entries;
+  try {
+    entries = readdirSync(path.join(root, ANCHOR_TEST_DIR));
+  } catch {
+    return out;
+  }
+  for (const name of entries.sort()) {
+    if (!name.endsWith('.test.mjs')) continue;
+    try {
+      out.push({ rel: `${ANCHOR_TEST_DIR}/${name}`, text: readFileSync(path.join(root, ANCHOR_TEST_DIR, name), 'utf8') });
+    } catch {
+      /* 读不到的 test 文件，跳过 */
+    }
+  }
+  return out;
+}
+
+// <VAR> = readFileSync(path.join(<EXPR>, '<rel.md>'[, …])[, 'utf8'])
+const MD_READ_DIRECT_RE =
+  /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*readFileSync\(\s*path\.join\(\s*[A-Za-z_$][\w$.]*\s*,\s*(['"])([^'"]+\.md)\2\s*(?:,[^()]*)?\)\s*(?:,\s*[^()]+)?\)\s*[,;]?\s*$/;
+// <VAR> = path.join(<EXPR>, '<rel.md>')  （路径常量）
+const MD_PATH_CONST_RE =
+  /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*path\.join\(\s*[A-Za-z_$][\w$.]*\s*,\s*(['"])([^'"]+\.md)\2\s*\)\s*[,;]?\s*$/;
+// <VAR> = readFileSync(<PATHVAR>[, 'utf8'])  （pattern b 解引用出内容变量）
+const MD_READ_INDIRECT_RE = /^(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*readFileSync\(\s*([A-Za-z_$][\w$]*)\s*(?:,\s*[^()]+)?\)\s*[,;]?\s*$/;
+
+/** 仓根相对路径归一化；逃出根（../ 开头）→ null。 */
+function normalizeMdRel(rel) {
+  const norm = path.posix.normalize(rel.replace(/\\/g, '/'));
+  if (norm.startsWith('..') || path.posix.isAbsolute(norm)) return null;
+  return norm.startsWith('./') ? norm.slice(2) : norm;
+}
+
+/** 单个 test 文件 → md 相对路径 → 锚点（count + 升序行号）。 */
+function anchorsFromTestSource(text) {
+  const linesArr = text.split('\n');
+  const mdToVars = new Map(); // mdRel → Set(内容变量名)
+  const varToMd = new Map(); // 变量名 → mdRel（路径常量或已映射内容变量；同名后写覆盖）
+  for (let i = 0; i < linesArr.length; i++) {
+    const line = linesArr[i].trim();
+    let m = line.match(MD_READ_DIRECT_RE);
+    if (m) {
+      const md = normalizeMdRel(m[3]);
+      if (md) {
+        varToMd.set(m[1], md);
+        if (!mdToVars.has(md)) mdToVars.set(md, new Set());
+        mdToVars.get(md).add(m[1]);
+      }
+      continue;
+    }
+    m = line.match(MD_PATH_CONST_RE);
+    if (m) {
+      const md = normalizeMdRel(m[3]);
+      if (md) varToMd.set(m[1], md); // 路径常量本身不进 mdToVars，等解引用
+      continue;
+    }
+    m = line.match(MD_READ_INDIRECT_RE);
+    if (m && varToMd.has(m[2])) {
+      const md = varToMd.get(m[2]);
+      varToMd.set(m[1], md);
+      if (!mdToVars.has(md)) mdToVars.set(md, new Set());
+      mdToVars.get(md).add(m[1]);
+    }
+  }
+  const result = new Map(); // mdRel → { count, lines }
+  for (const [md, vars] of mdToVars) {
+    const lines = [];
+    for (let i = 0; i < linesArr.length; i++) {
+      let hit = false;
+      for (const v of vars) {
+        const name = v.replace(/\$/g, '\\$');
+        if (
+          new RegExp(`assert\\.match\\(\\s*${name}(?![\\w$])`).test(linesArr[i]) ||
+          new RegExp(`assert\\.ok\\(\\s*!\\s*${name}\\.includes\\(`).test(linesArr[i]) ||
+          new RegExp(`assert\\.ok\\(\\s*${name}\\.includes\\(`).test(linesArr[i]) ||
+          new RegExp(`assert\\.doesNotMatch\\(\\s*${name}(?![\\w$])`).test(linesArr[i])
+        ) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) lines.push(i + 1);
+    }
+    if (lines.length) result.set(md, { count: lines.length, lines });
+  }
+  return result;
+}
+
+/** 盘点测试源里的锚点：Map(mdRel → [{ test, count, lines }], test 文件序确定性)。 */
+export function collectAnchors(root) {
+  const merged = new Map(); // mdRel → [{ test, count, lines }]
+  for (const { rel, text } of anchorTestSources(root)) {
+    for (const [md, hit] of anchorsFromTestSource(text)) {
+      if (!merged.has(md)) merged.set(md, []);
+      merged.get(md).push({ test: rel, count: hit.count, lines: hit.lines });
+    }
+  }
+  return merged;
+}
+
 // ---- collect ----
 
-export function collect(root) {
+export function collect(root, { anchors = false } = {}) {
   const files = [];
   const skillRecords = new Map(); // skillDir → record（供 references 继承 tier）
 
@@ -250,6 +370,15 @@ export function collect(root) {
   const refContents = hasMd ? collectRefSources(root) : new Map();
   for (const f of files) Object.assign(f, computeRefs(f.path, refContents));
 
+  // 锚点仅显式开启时填充（默认恒 []，现行为不变）
+  if (anchors) {
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    for (const [md, entries] of collectAnchors(root)) {
+      const rec = byPath.get(md);
+      if (rec) rec.anchors = entries;
+    }
+  }
+
   files.sort((a, b) => (b.bytes !== a.bytes ? b.bytes - a.bytes : a.path < b.path ? -1 : 1));
 
   const byTier = { 0: 0, 1: 0, 2: 0, 3: 0 };
@@ -267,10 +396,11 @@ export function collect(root) {
 // ---- CLI ----
 
 const USAGE = `agent-text-inventory — agent-facing 文本盘点
-用法: node scripts/agent-text-inventory.mjs [--json] [root]
-  无参      人读表（bytes 降序：path/tier/kind/bytes/lines）
-  --json    stdout 单行 JSON（stderr 不混入）
-  root      盘点根目录，默认 process.cwd()`;
+用法: node scripts/agent-text-inventory.mjs [--json] [--anchors] [root]
+  无参       人读表（bytes 降序：path/tier/kind/bytes/lines/anchors）
+  --json     stdout 单行 JSON（stderr 不混入）
+  --anchors  额外盘点文本锚点：哪个 md 被哪个 test 文件钉几行（files[].anchors）
+  root       盘点根目录，默认 process.cwd()`;
 
 function renderTable(inv) {
   const rows = inv.files.map((f) => ({
@@ -279,18 +409,20 @@ function renderTable(inv) {
     kind: f.kind,
     bytes: String(f.bytes),
     lines: String(f.lines),
+    anchors: String(f.anchors.reduce((s, a) => s + a.count, 0)),
   }));
-  const w = { path: 4, tier: 4, kind: 4, bytes: 5, lines: 5 };
+  const w = { path: 4, tier: 4, kind: 4, bytes: 5, lines: 5, anchors: 7 };
   for (const r of rows) {
     w.path = Math.max(w.path, Math.min(r.path.length, 70));
     w.tier = Math.max(w.tier, r.tier.length);
     w.kind = Math.max(w.kind, r.kind.length);
     w.bytes = Math.max(w.bytes, r.bytes.length);
     w.lines = Math.max(w.lines, r.lines.length);
+    w.anchors = Math.max(w.anchors, r.anchors.length);
   }
-  const line = (cells) => cells.map((c, i) => (i === 0 ? c.padEnd(w.path) : c.padStart(w[i === 1 ? 'tier' : i === 2 ? 'kind' : i === 3 ? 'bytes' : 'lines']))).join('  ');
-  const out = [line(['path', 'tier', 'kind', 'bytes', 'lines'])];
-  for (const r of rows) out.push(line([r.path, r.tier, r.kind, r.bytes, r.lines]));
+  const line = (cells) => cells.map((c, i) => (i === 0 ? c.padEnd(w.path) : c.padStart(w[i === 1 ? 'tier' : i === 2 ? 'kind' : i === 3 ? 'bytes' : i === 4 ? 'lines' : 'anchors']))).join('  ');
+  const out = [line(['path', 'tier', 'kind', 'bytes', 'lines', 'anchors'])];
+  for (const r of rows) out.push(line([r.path, r.tier, r.kind, r.bytes, r.lines, r.anchors]));
   out.push('');
   out.push(`TOTAL files=${inv.files.length} bytes=${inv.total_bytes}`);
   out.push(`by_tier 0(description)=${inv.by_tier[0]}  1=${inv.by_tier[1]}  2=${inv.by_tier[2]}  3=${inv.by_tier[3]}`);
@@ -299,9 +431,11 @@ function renderTable(inv) {
 
 export function runCli(argv) {
   let json = false;
+  let anchors = false;
   let rootArg = null;
   for (const a of argv) {
     if (a === '--json') json = true;
+    else if (a === '--anchors') anchors = true;
     else if (a === '--help' || a === '-h') {
       process.stderr.write(USAGE + '\n');
       return 0;
@@ -319,7 +453,7 @@ export function runCli(argv) {
     process.stderr.write(`${USAGE}\nroot 不存在或不是目录: ${root}\n`);
     return 2;
   }
-  const inv = collect(root);
+  const inv = collect(root, { anchors });
   if (json) process.stdout.write(JSON.stringify(inv) + '\n');
   else process.stdout.write(renderTable(inv) + '\n');
   return 0;

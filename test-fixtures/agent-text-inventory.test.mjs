@@ -229,6 +229,108 @@ test('空仓：collect → files:[] total_bytes 0；CLI 无参 exit 0', () => {
   }
 });
 
+// ---- --anchors：文本锚点盘点 ----
+
+const ANCHOR_TEST_REL = 'test-fixtures/anchors.test.mjs';
+// 行号锁定：1-3 import、4 const root、5 const SKILL、6-8 三条 assert.match
+const ANCHOR_TEST_SRC = [
+  "import assert from 'node:assert/strict';",
+  "import { readFileSync } from 'node:fs';",
+  "import path from 'node:path';",
+  'const root = process.cwd();',
+  "const SKILL = readFileSync(path.join(root, '.claude/skills/s/SKILL.md'), 'utf8');",
+  'assert.match(SKILL, /one/);',
+  'assert.match(SKILL, /two/);',
+  'assert.match(SKILL, /three/);',
+].join('\n');
+// pattern b（路径常量 + readFileSync(VAR) 解引用）：断言行 4、5
+const PIN_TEST_SRC = [
+  'const ROOT = process.cwd();',
+  "const SKILL_PATH = path.join(ROOT, '.claude/skills/s/SKILL.md');",
+  "const TEXT = readFileSync(SKILL_PATH, 'utf8');",
+  "assert.ok(TEXT.includes('needle'));",
+  "assert.ok(!TEXT.includes('poison'));",
+].join('\n');
+
+/** anchors 专用 fixture：一个 SKILL.md + 两个钉它的 test 文件（pattern a / pattern b 各一）。 */
+function makeAnchorsFixture() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'socai-ati-anchor-'));
+  const w = (rel, content) => {
+    const p = path.join(dir, rel);
+    mkdirSync(path.dirname(p), { recursive: true });
+    writeFileSync(p, content);
+  };
+  w('.claude/skills/s/SKILL.md', '# s\none two three needle\n');
+  w(ANCHOR_TEST_REL, ANCHOR_TEST_SRC + '\n');
+  w('test-fixtures/pin.test.mjs', PIN_TEST_SRC + '\n');
+  return dir;
+}
+
+test('anchors：--anchors 开启时 pattern a 直接映射（count=3、lines 精确、test 路径正确）', () => {
+  const dir = makeAnchorsFixture();
+  try {
+    const inv = collect(dir, { anchors: true });
+    const skill = inv.files.find((f) => f.path === '.claude/skills/s/SKILL.md');
+    const entry = skill.anchors.find((a) => a.test === ANCHOR_TEST_REL);
+    assert.ok(entry, `应含 ${ANCHOR_TEST_REL}，实际 ${JSON.stringify(skill.anchors)}`);
+    assert.equal(entry.count, 3);
+    assert.deepEqual(entry.lines, [6, 7, 8]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('anchors：pattern b 路径常量经 readFileSync(VAR) 解引用后计数；同一 md 多 test 文件多条', () => {
+  const dir = makeAnchorsFixture();
+  try {
+    const inv = collect(dir, { anchors: true });
+    const skill = inv.files.find((f) => f.path === '.claude/skills/s/SKILL.md');
+    const pin = skill.anchors.find((a) => a.test === 'test-fixtures/pin.test.mjs');
+    assert.ok(pin, `应含 pin.test.mjs，实际 ${JSON.stringify(skill.anchors)}`);
+    assert.equal(pin.count, 2);
+    assert.deepEqual(pin.lines, [4, 5]);
+    assert.equal(skill.anchors.length, 2);
+    const total = skill.anchors.reduce((s, a) => s + a.count, 0);
+    assert.equal(total, 5);
+    // 条目形状：只含 test/count/lines 三键，lines 升序且与 count 等长
+    for (const a of skill.anchors) {
+      assert.deepEqual(Object.keys(a).sort(), ['count', 'lines', 'test']);
+      assert.equal(a.lines.length, a.count);
+      assert.deepEqual(a.lines, a.lines.slice().sort((x, y) => x - y));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('anchors：默认（无 opts / 空对象）anchors 恒 []，与现行为完全一致', () => {
+  const dir = makeAnchorsFixture();
+  try {
+    for (const inv of [collect(dir), collect(dir, {}), collect(dir, { anchors: false })]) {
+      const skill = inv.files.find((f) => f.path === '.claude/skills/s/SKILL.md');
+      assert.deepEqual(skill.anchors, []);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('anchors：真仓 smoke——SKILL.md 锚点来源 test 文件含 5 个已知钉 SKILL 的测试中至少 3 个；默认模式全 []', () => {
+  const inv = collect(repoRoot, { anchors: true });
+  const KNOWN = ['protocol-baseline', 'socai-batch', 'check-artifact', 'bug-memory', 'dir-migration'];
+  const sources = new Set();
+  for (const f of inv.files) for (const a of f.anchors) sources.add(a.test);
+  const hit = KNOWN.filter((n) => [...sources].some((t) => t.includes(`/${n}.test.mjs`)));
+  assert.ok(
+    hit.length >= 3,
+    `5 个已知来源至少命中 3 个，实际命中 ${JSON.stringify(hit)}，全部来源 ${JSON.stringify([...sources].sort())}`
+  );
+  const socaiSkill = inv.files.find((f) => f.path === '.claude/skills/socai/SKILL.md');
+  assert.ok(socaiSkill.anchors.length >= 3, `socai/SKILL.md 应被多个 test 文件钉，实际 ${JSON.stringify(socaiSkill.anchors.map((a) => a.test))}`);
+  // 默认模式不变
+  for (const f of collect(repoRoot).files) assert.deepEqual(f.anchors, []);
+});
+
 test('真仓 smoke：collect(repoRoot) files 非空、total_bytes>0、四个 skill 文件 kind/tier 合理', () => {
   const inv = collect(repoRoot);
   assert.ok(inv.files.length > 0);
