@@ -1,7 +1,7 @@
 // socai-batch.test.mjs — mechanical-loop B3: `plan-next` + `verify`（机械 gate / risk / tamper / 决策 / schema:2 事件）
 // 跑法：node --test test-fixtures/socai-batch.test.mjs
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
+import { buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, flipEntry, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
 import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -3728,12 +3728,16 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
       }
       if (!noFlip) {
         if (!ledger) throw new Error('BLOCKER contract: prompt 无 ledger 行——executor 没有 sanctioned 账本路径，不猜不碰主仓');
+        // B1：翻 passes 走 prompt 点名的 flip 命令（真子进程，并发安全唯一写入口）——手改账本文件
+        // 是无锁 RMW + 非原子写，--parallel≥2 时丢更新/半文件读；mock 与真实 executor 同契约。
+        const fcm = /只许跑 socai-batch flip --slug (\S+) --feature (\S+) --commit <HEAD sha> --cwd ([^；\s]+)/.exec(prompt);
+        if (!fcm) throw new Error('BLOCKER contract: prompt 无 flip 命令（收工翻 passes 只许跑 socai-batch flip，不手改账本）');
+        if (fcm[2] !== id) throw new Error(`BLOCKER contract: flip 命令 feature ${fcm[2]} ≠ 本 entry ${id}`);
         const sha = gitIn(['rev-parse', 'HEAD']).stdout.trim();
-        const cur = JSON.parse(readFileSync(ledger, 'utf8'));
-        const me = cur.find((e) => e.id === id);
-        me.passes = true;
-        me.commit = sha;
-        writeFileSync(ledger, JSON.stringify(cur, null, 2));
+        const flipped = spawnSync(process.execPath, [BATCH, 'flip', '--slug', fcm[1], '--feature', fcm[2], '--commit', sha, '--cwd', fcm[3]], { encoding: 'utf8' });
+        if (flipped.status !== 0) throw new Error(`mock flip ${id} 失败(exit ${flipped.status}): ${flipped.stderr}`);
+        const ledgerAfter = JSON.parse(readFileSync(ledger, 'utf8'));
+        if (ledgerAfter.find((e) => e.id === id)?.passes !== true) throw new Error(`mock flip ${id} 后 passes 仍 false`);
       }
       if (drift && id === drift.entry) {
         writeFileSync(path.join(fx.repo, drift.file), drift.mainContent);
@@ -3901,10 +3905,11 @@ test('buildSpawnPrompt/buildFixerPrompt: {branch, ledgerDir} 覆写——worktre
   assert.match(wt, /^- 分支: socai\/s-loop-a$/m, '分支 = worktree 分支（socai-worktree.worktreeBranch 同款），非 socai/<slug>');
   assert.match(wt, /^- repo-notes: \/repo\/\.socai\/s\/repo-notes\.md（/m, 'repo-notes = 主仓正本绝对路径（worktree cwd 下也可读；追加持久）');
   assert.match(wt, /^- init\.sh: \.socai\/s\/init\.sh（/m, 'init.sh = worktree 内拷贝相对路径（开工仪式在 worktree 跑）');
-  assert.match(wt, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json（收工翻 passes\/commit 只许改此文件/m, 'ledger = 主仓绝对路径 + sanctioned 范围');
+  assert.match(wt, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json（收工翻 passes\/commit 只许跑 socai-batch flip --slug s --feature loop-a --commit <HEAD sha> --cwd \/repo/m, 'ledger = 主仓绝对路径 + flip 唯一写入口契约');
+  assert.match(wt, /禁止手改此文件；其余主仓文件一律不碰）$/m, 'flip 契约点名禁手改（B1：无锁 RMW 是丢更新根因）');
   const fxp = buildFixerPrompt('s', entry, {}, { attempt: 1, cap: 3, cwd: '/wt/loop-a', ledgerDir: '/repo/.socai/s' });
   assert.match(fxp, /^- 分支: socai\/s-loop-a$/m, 'fixer prompt 分支 = 同一 worktree 分支');
-  assert.match(fxp, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json/m, 'fixer prompt 也带 ledger 行');
+  assert.match(fxp, /^- ledger: \/repo\/\.socai\/s\/feature_list\.json（收工翻 passes\/commit 只许跑 socai-batch flip/m, 'fixer prompt 也带 ledger 行 + flip 契约');
   // 非 worktree 调用方（plan-next 经典流）不传覆写 → 原形状逐字不变
   const plain = buildSpawnPrompt('s', entry, { cwd: '/repo' });
   assert.match(plain, /^- 分支: socai\/s$/m);
@@ -3975,6 +3980,106 @@ test('run loop 并行: 白名单相交的两 entry 不进同一波——--parall
   assert.match(progress, /wave=2 batch_base=[0-9a-f]{40} entries=par-y\n/);
   const by = Object.fromEntries(hooks.calls.map((c) => [c.id, c]));
   assert.ok(by['par-x'].t1 <= by['par-y'].t0, '不同波 → x 跑完才轮到 y（区间不重叠）');
+});
+
+// ---------- flip（B1 并发安全翻 passes）：唯一写入口 = 锁串行 RMW + rename 原子替换 ----------
+// 回归根因：--parallel≥2 时多 executor 进程并发收工翻同一份主仓账本——手改是无锁 RMW（丢更新 →
+// commit_missing 假 STOP）+ writeFileSync 非原子（并发 verify JSON.parse 撞半文件 → verify_exit:2 假
+// STOP）。进程内同步 mock 单线程不可能交错，gate 结构性看不见——所以这里必须真子进程并发。
+
+function mkLedgerFixture(t, list) {
+  const fx = mkRunFixture(t, { list });
+  const dir = path.join(fx.repo, '.socai', 's');
+  mkdirSync(dir, { recursive: true });
+  const fl = path.join(dir, 'feature_list.json');
+  writeFileSync(fl, `${JSON.stringify(list, null, 2)}\n`);
+  return { fx, dir, fl };
+}
+
+test('flip: 用法错 exit 2 不落盘（--commit 非 sha / entry 不在 / 账本缺失）；成功翻只动 passes/commit；同 commit 重翻幂等', (t) => {
+  const { fx, fl } = mkLedgerFixture(t, PAR_LIST);
+  const env = { ...process.env, SOCAI_LOG_ROOT: fx.logRoot };
+  let r = runBatch(['flip', '--slug', 's', '--feature', 'par-a', '--commit', 'not-a-sha!', '--cwd', fx.repo], { cwd: fx.repo, env });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /--commit 必须是 git sha/);
+  r = runBatch(['flip', '--slug', 's', '--feature', 'nope', '--commit', 'aaaaaaa1', '--cwd', fx.repo], { cwd: fx.repo, env });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /feature "nope" 不在/);
+  assert.equal(JSON.parse(readFileSync(fl, 'utf8')).find((e) => e.id === 'par-a').passes, false, '用法错不落盘');
+
+  r = runBatch(['flip', '--slug', 's', '--feature', 'par-a', '--commit', 'aaaaaaa1', '--cwd', fx.repo], { cwd: fx.repo, env });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.deepEqual(JSON.parse(r.stdout), { ok: true, feature: 'par-a', commit: 'aaaaaaa1' });
+  const after = JSON.parse(readFileSync(fl, 'utf8'));
+  assert.deepEqual(
+    after.map((e) => ({ id: e.id, passes: e.passes, commit: e.commit })),
+    [
+      { id: 'par-a', passes: true, commit: 'aaaaaaa1' },
+      { id: 'par-b', passes: false, commit: undefined },
+      { id: 'par-c', passes: false, commit: undefined },
+    ],
+    '只动目标 entry 的 passes/commit 两字段（I8）',
+  );
+
+  r = runBatch(['flip', '--slug', 's', '--feature', 'par-a', '--commit', 'aaaaaaa1', '--cwd', fx.repo], { cwd: fx.repo, env });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.equal(JSON.parse(r.stdout).idempotent, true, '同 commit 重翻 → 幂等不重写');
+});
+
+test('flip 真并发（B1）: 两子进程并发翻不同 entry 多轮——两 flips 都落盘 + 全程 JSON 可解析（无 torn read/丢更新）', async (t) => {
+  const { fx, dir, fl } = mkLedgerFixture(t, PAR_LIST);
+  const env = { ...process.env, SOCAI_LOG_ROOT: fx.logRoot };
+
+  // 读循环与两个写者同窗口高频 JSON.parse：撞到任何不可解析态（半文件）即记 torn
+  let torn = null;
+  let reads = 0;
+  const stop = { v: false };
+  const reader = (async () => {
+    while (!stop.v) {
+      try {
+        JSON.parse(readFileSync(fl, 'utf8'));
+        reads += 1;
+      } catch (e) {
+        torn = torn || e.message;
+      }
+      await new Promise((r) => setImmediate(r));
+    }
+  })();
+
+  const flipOnce = (id, sha) =>
+    new Promise((resolve) => {
+      const cp = spawn(process.execPath, [BATCH, 'flip', '--slug', 's', '--feature', id, '--commit', sha, '--cwd', fx.repo], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let errs = '';
+      cp.stdout.on('data', (d) => { out += d; });
+      cp.stderr.on('data', (d) => { errs += d; });
+      cp.on('close', (code) => resolve({ code, out, errs }));
+    });
+
+  const ROUNDS = 12;
+  const lane = (id, hex) =>
+    (async () => {
+      let last = null;
+      for (let i = 1; i <= ROUNDS; i += 1) last = await flipOnce(id, `${hex}${String(i).padStart(2, '0')}0000`);
+      return last;
+    })();
+
+  const [ra, rb] = await Promise.all([lane('par-a', 'aaa0000'), lane('par-b', 'bbb0000')]);
+  stop.v = true;
+  await reader;
+
+  assert.equal(ra.code, 0, `par-a stderr: ${ra.errs}`);
+  assert.equal(rb.code, 0, `par-b stderr: ${rb.errs}`);
+  assert.equal(torn, null, `并发写窗口内 feature_list.json 出现不可解析态: ${torn}（reads=${reads}）`);
+  assert.ok(reads > 20, `读循环确有读（reads=${reads}），并发窗口非空`);
+  const after = JSON.parse(readFileSync(fl, 'utf8'));
+  assert.equal(after.find((e) => e.id === 'par-a').passes, true, '并发 flip par-a 落盘（丢更新回归）');
+  assert.equal(after.find((e) => e.id === 'par-b').passes, true, '并发 flip par-b 落盘（丢更新回归）');
+  assert.equal(after.find((e) => e.id === 'par-a').commit, 'aaa0000120000', 'par-a 末轮 sha（不被 par-b 的 RMW 覆盖丢掉）');
+  assert.equal(after.find((e) => e.id === 'par-b').commit, 'bbb0000120000', 'par-b 末轮 sha（不被 par-a 的 RMW 覆盖丢掉）');
+  assert.equal(after.find((e) => e.id === 'par-c').passes, false, '未 flip 的 entry 原样');
+  assert.equal(after.length, 3, 'list 形状不变');
+  assert.equal(readdirSync(dir).filter((f) => f !== 'feature_list.json').length, 0, '锁/临时文件用后即清，目录不残留');
 });
 
 test('run loop: B1 真实链路——prompt 契约与 worktree 流程一致（branch/init.sh/ledger），闭环照常全过', async (t) => {

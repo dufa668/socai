@@ -91,7 +91,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -126,6 +126,8 @@ const USAGE = [
   '      node socai-batch.mjs resume --slug S [--cwd P]   （烂尾恢复状态卡，≤40 行，只读）',
   '      node socai-batch.mjs anchor --slug S [--cwd P]   （每批 goal/非目标/invariants 锚定卡，≤20 行，只读）',
   '      node socai-batch.mjs doctor --slug S [--cwd P]   （五件套六检查，只读，stdout 单行 JSON）',
+  '      node socai-batch.mjs flip --slug S --feature <id> --commit <sha> [--cwd P]',
+  '        （B1：executor 收工翻 passes/commit 的唯一写入口——进程间锁串行 RMW + rename 原子替换，',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
   '      node socai-batch.mjs run --slug S [--from <dir>] [--goal T] [--mode auto|attended]',
   '                               [--parallel N] [--max-waves N] [--dry-run] [--json] [--cwd P]',
@@ -135,6 +137,7 @@ const USAGE = [
   '    clean-cut 拒 exit 1 / reuse-head 照切 / wip-anchor-then-branch 先 anchor commit；merge 收口由人）。',
   '    run.json 另读 wave_cmd / review_waves（波末 checkpoint 消费）。--dry-run 只出 ready-set 预览',
   '    {next:[ids],remaining,waves:"preview"}：不 start / 不切分支 / 零模型调用。本段不 spawn 不 verify。',
+  '    --parallel≥2 时收工翻账本禁手改（无锁 RMW 丢更新/半文件读）——只许走 flip。',
 ].join('\n');
 
 const TAIL_MAX = 20;
@@ -177,6 +180,7 @@ const FLAG_KEYS = new Set([
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
   'run', 'all', 'last', // report (B8)
   'parallel', 'max-waves', 'from', 'goal', 'mode', 'dry-run', // run (run-init：脚本化编排初始化段)
+  'commit', // flip（B1：并发安全翻 passes，executor 收工唯一写入口）
 ]);
 const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
 
@@ -261,6 +265,129 @@ export function selectReadySet(entries, { max = 1 } = {}) {
   return selected;
 }
 
+// ---------- flip（B1）：并发安全翻 passes/commit 的唯一写入口 ----------
+// --parallel≥2 时多个 executor 进程并发收工翻同一份主仓 feature_list.json：手改（read-modify-write
+// + writeFileSync）无锁非原子——① 丢更新（整文件覆盖，后写者抹掉先写者的 passes/commit → merge 找
+// 不到 commit → commit_missing 假 STOP）；② 半文件读（writeFileSync 先截断后写，并发 verify/
+// readList 的 JSON.parse 撞写中文件 → verify_exit:2 假 STOP）。进程内同步 mock 单线程不可能交错，
+// gate 结构性看不见——机制面在此收口：进程间互斥锁串行化 RMW + 临时文件 rename 原子替换（读方要么
+// 见旧完整要么新完整，永不见半文件）。
+
+const LIST_LOCK_TIMEOUT_MS = 15_000; // 等锁上限（锁窗口是毫秒级 JSON RMW，超时 = 有写者僵死）
+const LIST_LOCK_STEAL_MS = 30_000; // 锁文件 mtime 超此龄视为僵锁（持锁进程已死）→ 抢锁
+const LIST_LOCK_RETRY_MS = 25; // EEXIST 退避间隔
+
+/** 睡 ms 毫秒且不空转烧 CPU（Atomics.wait 在主线程可用；超时返回即睡完）。 */
+function sleepMs(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * 进程间互斥锁：openSync 'wx' 独占建 `.socai/<slug>/feature_list.json.lock`（原子，天然 CAS）。
+ * EEXIST → 僵锁（mtime 超 LIST_LOCK_STEAL_MS）抢锁，否则退避重试到 LIST_LOCK_TIMEOUT_MS 抛错。
+ * 返回 release 函数（rmSync 锁文件；已被偷走时静默）。调用方必须 try/finally release。
+ */
+function acquireListLock(lockPath) {
+  const t0 = Date.now();
+  for (;;) {
+    let stolen = false;
+    try {
+      const fd = openSync(lockPath, 'wx');
+      writeSync(fd, `${JSON.stringify({ pid: process.pid, ts: new Date().toISOString() })}\n`);
+      closeSync(fd);
+      return () => {
+        if (stolen) return;
+        stolen = true;
+        try {
+          rmSync(lockPath);
+        } catch {
+          /* 锁已被他人偷走（僵锁回收）→ 不必再删 */
+        }
+      };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      try {
+        if (Date.now() - statSync(lockPath).mtimeMs > LIST_LOCK_STEAL_MS) {
+          rmSync(lockPath); // 僵锁回收：持锁进程死了才可能到龄
+          continue;
+        }
+      } catch {
+        continue; // 锁刚被释放 → 下一轮直接拿到
+      }
+      if (Date.now() - t0 > LIST_LOCK_TIMEOUT_MS) throw new Error(`list lock 等锁超时（>${LIST_LOCK_TIMEOUT_MS}ms）: ${lockPath}`);
+      sleepMs(LIST_LOCK_RETRY_MS);
+    }
+  }
+}
+
+/** 账本原子写：同目录临时文件 + renameSync（POSIX 原子替换）——并发读者永不见半文件。 */
+function writeListAtomic(flPath, data) {
+  const tmp = `${flPath}.tmp.${process.pid}.${Date.now()}`;
+  writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
+  renameSync(tmp, flPath);
+}
+
+/**
+ * flipEntry（executor 收工翻 passes/commit 的机械入口，--parallel 并发安全）。executor 按 prompt
+ * 的 `- ledger:` 行契约跑 `socai-batch flip --slug S --feature <id> --commit <HEAD sha> --cwd <主仓>`；
+ * run 侧 rewindEntry 同锁同写路径。只动 passes/commit 两字段（I8）；同 commit 重翻幂等不重写。
+ * 返回 exit code：0 成功 / 2 用法错（commit 非 sha、entry 不在、账本缺/坏）/ 1 等锁超时。
+ */
+export function flipEntry(opts, { out = process.stdout, err = process.stderr } = {}) {
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const feature = opts.feature;
+  const commit = typeof opts.commit === 'string' ? opts.commit.trim() : '';
+  if (!feature) {
+    err.write('flip: --feature 必填\n');
+    return 2;
+  }
+  if (!/^[0-9a-fA-F]{7,40}$/.test(commit)) {
+    err.write(`flip: --commit 必须是 git sha（7-40 位 hex），得到: ${commit || '∅'}\n`);
+    return 2;
+  }
+  const flPath = path.join(cwd, '.socai', opts.slug, 'feature_list.json');
+  if (!existsSync(flPath)) {
+    err.write(`flip: 账本不在: ${flPath}\n`);
+    return 2;
+  }
+  let release;
+  try {
+    release = acquireListLock(`${flPath}.lock`);
+  } catch (e) {
+    err.write(`flip: ${e.message}\n`);
+    return 1;
+  }
+  try {
+    let list;
+    try {
+      list = JSON.parse(readFileSync(flPath, 'utf8'));
+    } catch (e) {
+      err.write(`flip: feature_list.json 不是合法 JSON: ${e.message}\n`);
+      return 2;
+    }
+    if (!Array.isArray(list)) {
+      err.write('flip: feature_list.json 顶层必须是数组\n');
+      return 2;
+    }
+    const me = list.find((e) => e && e.id === feature);
+    if (!me) {
+      err.write(`flip: feature "${feature}" 不在 ${flPath}\n`);
+      return 2;
+    }
+    if (me.passes === true && me.commit === commit) {
+      writeJson(out, { ok: true, feature, commit, idempotent: true });
+      return 0;
+    }
+    me.passes = true;
+    me.commit = commit;
+    writeListAtomic(flPath, list);
+  } finally {
+    release();
+  }
+  writeJson(out, { ok: true, feature, commit });
+  return 0;
+}
+
 /**
  * bug-memory.md 范式强检（机械信号，B7）：`## 范式保底检索` 段存在且含实质命中行
  * （非标题、非「（…无命中）」「（…跳过）」占位）→ true。文件缺失 / 无该段 → false。
@@ -325,7 +452,7 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false, bra
     `- 分支: ${branch || `socai/${slug}`}`,
     `- repo-notes: ${notesPath}（开工必读；收工追加 ≤10 行${ledgerDir ? '——主仓正本，worktree 内拷贝只读' : ''}）`,
     `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码${ledgerDir ? '；跑 worktree 内拷贝' : ''}）`,
-    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许改此文件——账本面在主仓，源码面在 worktree，其余主仓文件一律不碰）`] : []),
+    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许跑 socai-batch flip --slug ${slug} --feature ${e.id} --commit <HEAD sha> --cwd ${path.dirname(path.dirname(ledgerDir))}；并发安全唯一写入口，禁止手改此文件；其余主仓文件一律不碰）`] : []),
     '',
   ];
   return lines.join('\n');
@@ -375,7 +502,7 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
     `- 分支: socai/${slug}-${e.id}`,
     `- repo-notes: ${ledgerDir ? path.join(ledgerDir, 'repo-notes.md') : `.socai/${slug}/repo-notes.md`}（开工必读；收工追加 ≤10 行${ledgerDir ? '——主仓正本，worktree 内拷贝只读' : ''}）`,
     `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码${ledgerDir ? '；跑 worktree 内拷贝' : ''}）`,
-    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许改此文件——账本面在主仓，源码面在 worktree，其余主仓文件一律不碰）`] : []),
+    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许跑 socai-batch flip --slug ${slug} --feature ${e.id} --commit <HEAD sha> --cwd ${path.dirname(path.dirname(ledgerDir))}；并发安全唯一写入口，禁止手改此文件；其余主仓文件一律不碰）`] : []),
     '## 本轮 gate 红',
     ...(v.reason !== undefined && v.reason !== null ? [`- reason: ${v.reason}`] : []),
     ...(redGates.length
@@ -2580,17 +2707,23 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
 
   // B2 翻回（保重试）：STOP 时 entry 若已被 executor 翻 passes:true，机械翻回 false + 清 commit——
   // 否则重跑被 selectReadySet 排除 → readySet 空 → finish done「未合入却 done」。只动 passes/commit
-  // （I8 同款两字段）；翻回失败不遮蔽原 STOP reason（done 假 done 还有 finish NOT_MERGED 兜底）。
+  // （I8 同款两字段）；与 flipEntry 同锁同原子写（并发读者不见半文件）；翻回失败不遮蔽原 STOP
+  // reason（done 假 done 还有 finish NOT_MERGED 兜底）。
   const rewindEntry = (id) => {
     try {
-      const cur = readList();
-      const me = Array.isArray(cur) ? cur.find((x) => x && x.id === id) : null;
-      if (me && me.passes === true) {
-        me.passes = false;
-        delete me.commit;
-        writeFileSync(flPath, JSON.stringify(cur, null, 2));
+      const release = acquireListLock(`${flPath}.lock`);
+      try {
+        const cur = readList();
+        const me = Array.isArray(cur) ? cur.find((x) => x && x.id === id) : null;
+        if (me && me.passes === true) {
+          me.passes = false;
+          delete me.commit;
+          writeListAtomic(flPath, cur);
+        }
+      } finally {
+        release();
       }
-    } catch { /* 盘上 list 读不了/写不了 → 原样 STOP，兜底在 finish */ }
+    } catch { /* 盘上 list 读不了/写不了/等锁超时 → 原样 STOP，兜底在 finish */ }
   };
 
   // f1–f6 单 entry 可并行段（run-loop-parallel）：worktree→prompt→spawn→verify→fixer 循环。
@@ -3760,7 +3893,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     out.write(`${USAGE}\n`);
     return 0;
   }
-  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor' && cmd !== 'run') {
+  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor' && cmd !== 'run' && cmd !== 'flip') {
     err.write(`${USAGE}\n`);
     return 2;
   }
@@ -3781,6 +3914,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   if (cmd === 'anchor') return runAnchor(opts, { env, out, err });
   if (cmd === 'doctor') return runDoctor(opts, { env, out, err });
   if (cmd === 'run') return runRun(opts, { env, out, err, hooks });
+  if (cmd === 'flip') return flipEntry(opts, { out, err });
   return runFinish(opts, { env, out, err });
 }
 
