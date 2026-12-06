@@ -170,7 +170,7 @@ test('B4a: SKILL 含 review-done 命令引用', () => {
   assert.match(SKILL, /socai-batch\.mjs review-done/, 'SKILL 缺 review-done 动词');
 });
 
-// --- mechanical-loop B4b: finish 守卫 + distill 三段式协议锚点 ---
+// --- mechanical-loop B4b: finish / distill 的 SKILL 命令锚点（spec 侧条文已分流到行为测试 socai-batch.test.mjs） ---
 
 // keep: 编排者必须传的 flag
 test('B4b: SKILL 含 finish 动词 + --accept-unreviewed + --distill=prepare + distill prompt 指针', () => {
@@ -180,21 +180,6 @@ test('B4b: SKILL 含 finish 动词 + --accept-unreviewed + --distill=prepare + d
   assert.match(SKILL, /--distill=done/, 'SKILL 缺 --distill=done 收口锚点');
   assert.match(SKILL, /distill\.prompt\.md/, 'SKILL 缺 distill prompt 模板指针');
   assert.match(SKILL, /不收口、不 spawn|不 spawn 任何 agent/, 'SKILL 缺 socai-batch 不 spawn 铁律锚点');
-});
-
-test('B4b: orchestration.spec 含 finish 守卫 GWT + distill 机械触发 GWT + lesson 断言', () => {
-  const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
-  assert.match(spec, /NO_GATE_EVENT/, 'spec 缺 NO_GATE_EVENT');
-  assert.match(spec, /HEAD_MISMATCH/, 'spec 缺 HEAD_MISMATCH');
-  assert.match(spec, /FIXER_UNRESOLVED/, 'spec 缺 FIXER_UNRESOLVED');
-  assert.match(spec, /--accept-unreviewed/, 'spec 缺 --accept-unreviewed');
-  assert.match(spec, /refuse: unresolved red gate/, 'spec 缺 run-log finish 守卫文案');
-  assert.match(spec, /--distill=done/, 'spec 缺 distill 三段式收口');
-  assert.match(spec, /lesson_assertions/, 'spec 缺 lesson_assertions');
-  for (const id of ['socai-run-finish-completeness', 'socai-dsh-rate-limit-fallback', 'socai-plan-review-default']) {
-    assert.match(spec, new RegExp(id), `spec 缺 lesson 断言 id: ${id}`);
-  }
-  assert.match(spec, /carry\.md/, 'spec 缺 carry.md 条文');
 });
 
 // --- mechanical-loop B6: initializer 五件套（feature_list / orig 快照 / init.sh / repo-notes / 00-master 只留意图） ---
@@ -252,9 +237,7 @@ test('B7: executor.md 开工仪式 + init.sh 冒烟 + trailer + 翻 passes 锚�
 test('B7: orchestration.spec 循环四动词节 + executor 收工 GWT（init.sh 停 / trailer / repo-notes 追加 / I12 补）', () => {
   const spec = readFileSync(ORCH_SPEC_PATH, 'utf8');
   assert.match(spec, /四动词/, 'spec 缺循环四动词节');
-  assert.match(spec, /E2E_MISSING/, 'spec 缺 E2E_MISSING');
-  assert.match(spec, /TRAILER_MISSING/, 'spec 缺 TRAILER_MISSING');
-  assert.match(spec, /PASSES_NOT_FLIPPED/, 'spec 缺 PASSES_NOT_FLIPPED');
+  // E2E_MISSING / TRAILER_MISSING / PASSES_NOT_FLIPPED 属脚本行为，锚已分流到 socai-batch.test.mjs
   assert.match(spec, /init\.sh/, 'spec 缺开工仪式 init.sh GWT');
   assert.match(spec, /repo-notes/, 'spec 缺 repo-notes 追加纪律');
   assert.match(spec, /Test-Cmd:/, 'spec 缺翻 passes 必带 trailer GWT');
