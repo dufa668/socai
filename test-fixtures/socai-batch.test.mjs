@@ -3339,3 +3339,55 @@ test('reviewFeature: executor 与 reviewer 同模型族 → theaterRisk true + s
   assert.equal(r.theaterRisk, true, '返回值带 theaterRisk:true');
   assert.equal(errLines.filter((l) => l.includes('THEATER_RISK=1')).length, 1, 'stderr 恰一行 THEATER_RISK=1');
 });
+
+test('reviewFeature: repo≠ledgerCwd → verdict 落 ledgerCwd 侧（与 review-done --cwd 主仓口径一致，B1）', async () => {
+  // worktree 形态：git diff 跑在 wtDir（repo），.socai/<slug>/.review/ 落主仓 mainDir（ledgerCwd）。
+  // 旧行为锚 repo 会把 verdict 写进 worktree，review-done（锚 cwd 主仓）判缺失 → 机械闭环静默断。
+  const mainDir = mkTmp('socai-batch-rv-ledger-main-');
+  const wtDir = `${mainDir}-wt`;
+  const logRoot = mkTmp('socai-batch-rv-log6-');
+  const runId = startRun(logRoot, 'rv-ledger');
+  try {
+    git(mainDir, ['init', '-q']);
+    writeFileSync(path.join(mainDir, 'f.txt'), 'one\n');
+    git(mainDir, ['add', '-A']);
+    git(mainDir, ['commit', '-qm', 'c0']);
+    const base = git(mainDir, ['rev-parse', 'HEAD']).stdout.trim();
+    git(mainDir, ['worktree', 'add', '-b', 'socai/rv-ledger', wtDir, base]);
+    writeFileSync(path.join(wtDir, 'f.txt'), 'one\ntwo\n');
+    git(wtDir, ['add', '-A']);
+    git(wtDir, ['commit', '-qm', 'c1']);
+    const head = git(wtDir, ['rev-parse', 'HEAD']).stdout.trim();
+
+    const report = '## diff 审核\n\n```socai-verdict\n'
+      + '{"verdict":"APPROVE","blocker":[],"concern":[],"nit":[]}\n'
+      + '```\n';
+    const calls = [];
+    const r = await reviewFeature({
+      slug: 'rv-ledger',
+      entry: { id: 'rv-entry-ledger', risk: 'low' },
+      base,
+      head,
+      repo: wtDir,
+      ledgerCwd: mainDir,
+      env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+      hooks: {
+        runAgent: async (backend, prompt, opts) => {
+          calls.push({ backend, prompt, opts });
+          return { content: report };
+        },
+      },
+    });
+    assert.equal(r.ok, true, `返回 ok:true（${r.reason || ''}）`);
+    assert.equal(calls.length, 1, 'runner 恰被调一次');
+    assert.equal(calls[0].opts.cwd, wtDir, 'runner cwd 仍 = repo（worktree，git 面不变）');
+    const ledgerPath = path.join(mainDir, '.socai', 'rv-ledger', '.review', 'rv-entry-ledger.json');
+    assert.ok(existsSync(ledgerPath), 'verdict 落主仓 ledgerCwd 侧（review-done --cwd 主仓能读到）');
+    assert.deepEqual(JSON.parse(readFileSync(ledgerPath, 'utf8')), parseReviewVerdict(report), '内容 = 归一 verdict');
+    assert.equal(existsSync(path.join(wtDir, '.socai')), false, 'worktree 侧不落 .socai（写 repo 侧即回归）');
+    const spawn = readEvents(logRoot, runId).filter((e) => e.type === 'spawn' && e.role === 'reviewer');
+    assert.equal(spawn.length, 1, 'spawn role:reviewer 事件照记（run-log 也锚主仓账本）');
+  } finally {
+    cleanup(mainDir, wtDir, logRoot);
+  }
+});

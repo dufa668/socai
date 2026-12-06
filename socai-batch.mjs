@@ -421,13 +421,16 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}
  * runner 约定同 spawnFeature（hooks.runAgent 优先，注入测不真调 backend）。
  *  - diff = git -C repo diff <deltaBase || base>..head；deltaBase 给则 prompt 追加「只审增量」约束；
  *  - 超时 = adaptiveReviewTimeoutSec(截断后 diff 行数) 秒 → timeoutMs 毫秒（runAgent 只读 timeoutMs）；
- *  - verdict（parseReviewVerdict 归一对象）落盘 <repo>/.socai/<slug>/.review/<feature>.json——本函数只落盘
+ *  - verdict（parseReviewVerdict 归一对象）落盘 <ledgerCwd>/.socai/<slug>/.review/<feature>.json——本函数只落盘
  *    不消费（消费决策在 review-done）；模型没按契约给围栏 → 文件写 {ok:false, reason}；
+ *  - ledgerCwd：账本锚（缺省 = repo）。git 面可跑 worktree（repo=worktree），verdict 账本面仍走主仓
+ *    cwd——与 review-done --cwd 口径一致（verify/review-done --repo 同款），否则机械闭环静默断；
  *  - 模型挂（runner throw）→ infra 事件（where:review）+ {ok:false, infra:true}，不 throw；
  *  - executor 与 reviewer 同模型族 → stderr 一行 THEATER_RISK=1（非阻塞告警，结果照常返回）。
  * @returns {{ok:true, verdict, theaterRisk}|{ok:false, reason, theaterRisk}|{ok:false, infra:true, reason?}}
  */
-export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, env = {}, hooks = {}, err = process.stderr } = {}) {
+export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, ledgerCwd, env = {}, hooks = {}, err = process.stderr } = {}) {
+  const ledger = ledgerCwd || repo;
   const e = entry || {};
   const routing = resolveRouting({ env, flags: {}, risk: e.risk });
   const { backend, model } = routing.reviewer;
@@ -473,7 +476,7 @@ export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, 
     usage: r && r.usage, duration_ms: Date.now() - started,
   }, { slug, cwd: repo, env, err });
   const verdict = parseReviewVerdict(r && r.content);
-  const dir = path.join(repo, '.socai', slug, '.review');
+  const dir = path.join(ledger, '.socai', slug, '.review');
   mkdirSync(dir, { recursive: true });
   writeFileSync(path.join(dir, `${e.id}.json`), JSON.stringify(verdict));
   return verdict.ok
