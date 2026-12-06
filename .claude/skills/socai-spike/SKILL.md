@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 # socai-spike — 证伪前置快速试错（方向未证专用）
 
-只有用户显式 `/socai-spike <假设>`（或 `/socai-plan` review 判 `SPIKE_REQUIRED`）才用本 skill。
+只有用户显式 `/socai-spike <假设>`（或 `socai-call plan-review` 判 `SPIKE_REQUIRED`）才用本 skill。
 它是 `/socai` 的**证伪前置轨道**：先用最小探针证明「方向可行」，再谈交付。
 
 ## 定位与分流

@@ -50,7 +50,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
       │      → next: fixer|review|next；fixer → spawn executor 修（封顶 3 → 喊人）
       └─ ④ next=review → spawn socai-reviewer（跨模型）→ socai-batch review-done
              → blocker→fixer ｜ concern→carry（disposition: fix-now/defer/accept）｜ APPROVE→回 ①
- └─ 2. socai-batch finish（I4 守卫：passes / gate head / carry / fixer；distill prepare
+ └─ 2. socai-batch finish（收尾守卫：passes / gate head / carry / fixer；distill prepare
       → 编排者 spawn 蒸馏 → --distill=done 收口）→ 按 merge target 收口 + 删分支
 ```
 
@@ -109,7 +109,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 | `.claude/agents/socai-executor.md` | 执行 subagent 类型：一个 feature = 开工仪式（init.sh 冒烟）+ test-first + 一 commit（trailer）+ 翻 passes + 追加 repo-notes + 回摘要 |
 | `.claude/agents/socai-reviewer.md` | review subagent 类型：跨模型审 diff / plan（走 socai-call） |
 | `socai-call.mjs`（`~/.local/bin/socai-call`） | 多模型薄壳：`plan-review` + `diff-review`（审）+ `exec`（外部 executor spawn） |
-| `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账（不 spawn 任何 agent）：`plan-next`（下一 feature + 写 feature-<id>.prompt.md）+ `plan-revise`（plan 修订一条命令：whitelist 追加/spec_sync 换 exempt + orig 重快照 + validator + 事件——取代 jq 手拼）+ `verify`（gate/tamper/risk/trailer → `next` 决策；fixer 双通道封顶 gate:*/blocker:* 各 3）+ `review-done`（verdict 机械消费：blocker→fixer / concern→carry）+ `finish`（I4 守卫 + distill prepare/done + lesson 断言）+ `resume`（烂尾恢复状态卡 ≤40 行）+ `anchor`（每批 goal 锚定卡 ≤20 行），事件 schema:2 直写 run jsonl |
+| `socai-batch.mjs`（`~/.local/bin/socai-batch`） | 批循环机械记账（不 spawn 任何 agent）：`plan-next`（下一 feature + 写 feature-<id>.prompt.md）+ `plan-revise`（plan 修订一条命令：whitelist 追加/spec_sync 换 exempt + orig 重快照 + validator + 事件——取代 jq 手拼）+ `verify`（gate/tamper/risk/trailer → `next` 决策；fixer 双通道封顶 gate:*/blocker:* 各 3）+ `review-done`（verdict 机械消费：blocker→fixer / concern→carry）+ `finish`（收尾守卫 + distill prepare/done + lesson 断言）+ `resume`（烂尾恢复状态卡 ≤40 行）+ `anchor`（每批 goal 锚定卡 ≤20 行），事件 schema:2 直写 run jsonl |
 | `.claude/skills/socai-run/references/gates/*.sh` | 机械 gate 脚本（复用）：test / spec-sync / hack-count / contract-change / whitelist / invariant |
 
 ## 三条设计原理
@@ -128,7 +128,7 @@ v1 自治 CLI、v2 `/ma` role-play skill 已从仓库移除（见 ADR 0001）。
 | review blocker → fixer | +1 | `reason=blocker:<ids>`；concern 按 disposition 落 carry（fix-now → `- [ ]`） |
 | 写手认输或测红放弃 | +1 | 同上 |
 | timeout / 空 stderr 的 CLI 死 | **不计** | 同批 `infra_fails` +1；累计 **2** → 停+喊人 |
-| reviewer 不可用 | **不计** | 不计 infra_fails（I12）：重试 1 次 → carry 记 `⚠️ review_unavailable`；finish 拒 done，需 `--accept-unreviewed` |
+| reviewer 不可用 | **不计** | 不计 infra_fails：重试 1 次 → carry 记 `⚠️ review_unavailable`；finish 拒 done，需 `--accept-unreviewed` |
 
 `socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。收尾 `socai-batch finish` 守卫拒绝撒谎：carry 有 `- [ ]` / `⚠️` 行 / feature 无 gate 事件或 head≠entry.commit / fixer 未收敛 → exit 1；`run-log.sh finish` 兜底（红 gate 未清同批无 pass 拒、`--json` 缺 distill 键拒）。
 

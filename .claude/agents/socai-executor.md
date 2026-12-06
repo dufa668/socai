@@ -43,7 +43,7 @@ tools: Read, Edit, Write, Bash, Grep, Glob
    E2E: pass <e2e_cmd 原文>    （无 e2e_cmd → `E2E: n/a`）
    ```
 3. 然后把 `.socai/<slug>/feature_list.json` 里本 entry 改 `passes:true, commit:<sha>` ——
-   **只改 passes 与 commit 两个字段**（I8：verify 对比 feature_list.orig.json；改 steps / test_cmd /
+   **只改 passes 与 commit 两个字段**（verify 对比 feature_list.orig.json；改 steps / test_cmd /
    e2e_cmd / risk / paths / whitelist 任一 → `FEATURE_LIST_TAMPERED`，直接 fixer）。
 
 ## 收工

@@ -64,7 +64,7 @@ test('SKILL: batch_base 治理收口条文（功能收口后清 base，治理 co
 });
 
 test('SKILL: acceptance.artifact 已落地（B05）——字段存在且收尾指向 check-artifact.sh', () => {
-  assert.match(SKILL, /见 B05/, '缺「见 B05」指针');
+  assert.match(SKILL, /收尾产物测量/, 'SKILL 收尾须指向 orchestration.spec「收尾产物测量」节');
   assert.match(SKILL, /acceptance\.artifact/, 'B05 落地后 SKILL 须含 acceptance.artifact 字段协议');
   assert.match(SKILL, /check-artifact\.sh/, 'SKILL 收尾须指向 check-artifact.sh');
 });
