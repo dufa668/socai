@@ -67,3 +67,17 @@
 3. **各跑一条**：slug 用 `ab-<组>-<任务名>` 区分；每组 finish 收口，不留烂尾。
 4. **出数**：每组 `socai-batch report --last 1 --json` 抄进对照模板一节，三行并排。
 5. **判读**：A vs B 看 `review_rounds`/`fixer_rounds`/`review_min`（记账 LLM→脚本 + JSON verdict 的收益）；B vs C 看总时长与 `human_stops`（编排开销 vs 防回归收益）。单任务样本不下结论，≥3 个任务再谈 00-master 估的 −35~40%。
+
+## 口径：attempts / infra_fails / review_unavailable（从 guide 迁入）
+
+开批时 progress 记 `batch_base=<sha>`；看-diff 的门与 `diff-review` 用它当底，不用 `HEAD~1`（有 `wip(batch):` 时尤其）。**attempts 真源 = run jsonl 的 fixer 事件数**（socai-batch verify / review-done 自动计数，不靠编排者记 progress）；fixer 的唯一触发 = **gate 红**（`reason=gate:<name>`，含内置 tree_clean/wip_head）或 **review blocker**（`reason=blocker:<ids>`）——concern/nit 永不触发 fixer（concern 由 reviewer 判 disposition 进 carry）。
+
+| 事件 | attempts（封顶 3） | 其它 |
+|------|--------------------|------|
+| gate 红 → fixer | +1 | fixer 事件 `reason=gate:<name>` |
+| review blocker → fixer | +1 | `reason=blocker:<ids>`；concern 按 disposition 落 carry（fix-now → `- [ ]`） |
+| 写手认输或测红放弃 | +1 | 同上 |
+| timeout / 空 stderr 的 CLI 死 | **不计** | 同批 `infra_fails` +1；累计 **2** → 停+喊人 |
+| reviewer 不可用 | **不计** | 不计 infra_fails：重试 1 次 → carry 记 `⚠️ review_unavailable`；finish 拒 done，需 `--accept-unreviewed` |
+
+`socai-call exec` 默认等 3600s；`plan-review` / `diff-review` 仍 600s。HEAD 仍是 `wip(batch):` 时不得开下一批。收尾 `socai-batch finish` 守卫拒绝撒谎：carry 有 `- [ ]` / `⚠️` 行 / feature 无 gate 事件或 head≠entry.commit / fixer 未收敛 → exit 1；`run-log.sh finish` 兜底（红 gate 未清同批无 pass 拒、`--json` 缺 distill 键拒）。

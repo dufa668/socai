@@ -194,3 +194,26 @@ test('真仓 gates/README.md 字节预算：≤2048B（ret-socai-run 退役后�
   );
   assert.ok(bytes <= 2048, `gates/README.md=${bytes}B 超预算 2048B`);
 });
+
+test('真仓 docs/socai-guide.md ≤8192B + attempts 口径迁 eval-baseline（pru-guide 剪枝红线）', () => {
+  const guide = readFileSync(path.join(repoRoot, 'docs/socai-guide.md'), 'utf8');
+  const guideBytes = Buffer.byteLength(guide, 'utf8');
+  assert.ok(guideBytes <= 8192, `docs/socai-guide.md=${guideBytes}B 超预算 8192B`);
+
+  // 迁移不丢内容：eval-baseline 必须有新节 + 原 guide「attempts / infra 口径」的关键内容探针
+  const baseline = readFileSync(path.join(repoRoot, 'docs/socai-eval-baseline.md'), 'utf8');
+  for (const probe of [
+    '## 口径：attempts / infra_fails / review_unavailable（从 guide 迁入）',
+    'attempts 真源 = run jsonl 的 fixer 事件数',
+    '| 事件 | attempts（封顶 3） | 其它 |',
+    'reason=blocker:<ids>',
+    '--accept-unreviewed',
+  ]) {
+    assert.ok(baseline.includes(probe), `eval-baseline 缺迁移内容：${probe}`);
+  }
+
+  // 复述节必须真删（ADR 0001 / USAGE / distill.prompt.md / AGENTS.md 各有一句指向兜底）
+  for (const gone of ['## 前身（已删除）', '## 各文件角色', '## 三条设计原理', '## 瘦身细则']) {
+    assert.ok(!guide.includes(gone), `guide 复述节应已删：${gone}`);
+  }
+});
