@@ -3878,10 +3878,15 @@ const CONFLICT_LIST = [
  *     让两条 spawn 区间可判重叠；串行实现下区间必然错开）
  *   - content (id, isFixer) => string：自定义写进白名单文件的内容（缺省 `${id}\n`）——
  *     B2 用例靠它造「executor 大 diff（>300 行进审）→ fixer 缩回阈值内」的复审逃逸场景
+ *   - extraCommit：最终 commit 后再叠一个 wip commit（违反「一 feature 最终一 commit」——
+ *     merge 守卫单 commit 查的攻击面）
+ *   - flipCommit {id: value}：flip 成功后手改账本 commit 字段（'-n' 类 flag 注入——绕过 flip
+ *     机械入口，正是 merge 守卫 sha 格式查要拦的）
+ *   - holdGitLock：flip 后在主仓造 .git/index.lock（模拟另一写者持锁 → cherry-pick 非冲突失败）
  * calls 记录 {id, t0, t1, ...}——t0=runAgent 进入、t1=干活完成（真并发判重叠的直接证据；
  * throw 路径无 t1）
  */
-function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null, reviewer = null, content = null } = {}) {
+function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null, sleepMs = null, reviewer = null, content = null, extraCommit = false, flipCommit = null, holdGitLock = false } = {}) {
   const calls = [];
   let reviewNth = 0;
   return {
@@ -3951,6 +3956,9 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
       if (gitIn(commitArgs).status !== 0) {
         throw new Error(`mock git commit ${id} 失败`);
       }
+      if (extraCommit) {
+        if (gitIn(['commit', '--allow-empty', '-m', `wip: ${id} 未压`]).status !== 0) throw new Error('mock wip commit 失败');
+      }
       if (!noFlip) {
         if (!ledger) throw new Error('BLOCKER contract: prompt 无 ledger 行——executor 没有 sanctioned 账本路径，不猜不碰主仓');
         // B1：翻 passes 走 prompt 点名的 flip 命令（真子进程，并发安全唯一写入口）——手改账本文件
@@ -3963,6 +3971,14 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
         if (flipped.status !== 0) throw new Error(`mock flip ${id} 失败(exit ${flipped.status}): ${flipped.stderr}`);
         const ledgerAfter = JSON.parse(readFileSync(ledger, 'utf8'));
         if (ledgerAfter.find((e) => e.id === id)?.passes !== true) throw new Error(`mock flip ${id} 后 passes 仍 false`);
+      }
+      if (flipCommit && flipCommit[id]) {
+        const cur = JSON.parse(readFileSync(ledger, 'utf8'));
+        cur.find((e) => e.id === id).commit = flipCommit[id];
+        writeFileSync(ledger, JSON.stringify(cur, null, 2)); // 手改账本——绕 flip 机械入口，守卫要拦的注入面
+      }
+      if (holdGitLock) {
+        writeFileSync(path.join(fx.repo, '.git', 'index.lock'), ''); // 另一写者持锁 → pick 非冲突失败
       }
       if (drift && id === drift.entry) {
         writeFileSync(path.join(fx.repo, drift.file), drift.mainContent);
@@ -4421,6 +4437,108 @@ test('finish: B2 NOT_MERGED 兜底——passes:true 但 entry.commit patch 不�
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
   }
+});
+
+test('finish: NOT_MERGED fail-closed——entry.commit 不可解析（40f 假 sha）→ git cherry 非 0 也记 violation，不再静默放行', () => {
+  const dir = mkTmp('socai-finish-cherryfail-');
+  const logRoot = mkTmp('socai-finish-cherryfail-log-');
+  git(dir, ['init', '-q']);
+  git(dir, ['config', 'user.email', 't@t']);
+  git(dir, ['config', 'user.name', 't']);
+  writeFileSync(path.join(dir, 'a.ts'), 'base\n');
+  git(dir, ['add', 'a.ts']);
+  git(dir, ['commit', '-qm', 'base']);
+  writeFeatureList(dir, 'cf', { entries: [doneEntry('f1', 'f'.repeat(40))] });
+  const runId = startRun(logRoot, 'cf');
+  addEvent(logRoot, 'cf', 'gate', { schema: 2, origin: 'batch', feature: 'f1', head: 'f'.repeat(40), exit: 0 }, 1);
+  try {
+    const r = runBatch(['finish', '--slug', 'cf', '--status', 'done'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
+    assert.equal(r.status, 1, 'cherry 非 0（sha 不可解析/gc 后悬空）必须 fail-closed 拒 done');
+    assert.match(r.stderr, /NOT_MERGED:f1/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------- merge guard fail-closed（merge-guard-hardening）：merge 三查（sha 格式 / 单 commit / '--' 分隔）
+// + pick 后树校验 + 非冲突失败翻回（flip 事件）。守卫 fail-closed：不确定一律 STOP/violation，不放行。
+
+test('run loop: worktree 留两 commit（wip 未压）→ STOP NOT_SINGLE_COMMIT，worktree 留证、主仓不落', async (t) => {
+  const list = [LOOP_LIST[0]];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list, { extraCommit: true });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /NOT_SINGLE_COMMIT/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.next, 'STOP');
+  assert.equal(stop.reason, 'NOT_SINGLE_COMMIT:loop-a');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, '守卫 STOP 在 pick 前，worktree 留证');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['base'], '多 commit entry 不 pick，主仓不落');
+});
+
+test('run loop: 手改账本 commit=-n（cherry-pick flag 注入）→ STOP INVALID_COMMIT_SHA，主仓不落', async (t) => {
+  const list = [LOOP_LIST[0]];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list, { flipCommit: { 'loop-a': '-n' } });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /INVALID_COMMIT_SHA/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.reason, 'INVALID_COMMIT_SHA:loop-a');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, '守卫 STOP 在 pick 前，worktree 留证');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['base'], "'-n' 不许当 cherry-pick 参数进主仓");
+});
+
+test('run loop: pick 干净但树校验不等（pick 前主仓同文件被改、改动相隔 ≥2 行）→ STOP MERGE_VERIFY_FAILED，不 teardown、merge 事件不记', async (t) => {
+  const list = [LOOP_LIST[0]];
+  const fx = mkRunFixture(t, { list });
+  // base 带 a.ts：entry 改行 1、drift 改行 5（相隔 ≥2 行——相邻行 3-way 必冲突，pick 根本到不了树校验）
+  writeFileSync(path.join(fx.repo, 'a.ts'), 'r0\nr1\nr2\nr3\nr4\n');
+  git(fx.repo, ['add', 'a.ts']);
+  git(fx.repo, ['commit', '-q', '-m', 'base a.ts']);
+  const hooks = mkLoopHooks(fx, list, {
+    drift: { entry: 'loop-a', file: 'a.ts', worktreeContent: 'r0-loop-a\nr1\nr2\nr3\nr4\n', mainContent: 'r0\nr1\nr2\nr3\nr4-drift\n' },
+  });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /MERGE_VERIFY_FAILED/);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.reason, 'MERGE_VERIFY_FAILED:loop-a');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, '树校验红不 teardown（半合不算合，worktree 留证）');
+  assert.equal(readFileSync(path.join(fx.repo, 'a.ts'), 'utf8'), 'r0-loop-a\nr1\nr2\nr3\nr4-drift\n', 'pick 已落（两改动并存）——人看半合态');
+  const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  assert.equal(readEvents(fx.logRoot, runId).filter((e) => e.type === 'merge').length, 0, '树不等不记 merge 事件（merge 未真成）');
+});
+
+test('run loop: cherry-pick 非冲突失败（另一写者持 index.lock）→ 翻回 passes:false + flip 事件 + STOP merge_failed:<首条 fatal>；处置后重跑不楔死', async (t) => {
+  const list = [LOOP_LIST[0]];
+  const fx = mkRunFixture(t, { list });
+  const hooks = mkLoopHooks(fx, list, { holdGitLock: true });
+  const r1 = await runLoop(fx, hooks);
+  assert.equal(r1.code, 1, `err: ${r1.err}`);
+  assert.match(r1.err, /merge_failed/);
+  const stop = JSON.parse(r1.out.split('\n').filter(Boolean).pop());
+  assert.match(stop.reason, /^merge_failed:.{0,160}index\.lock/, `reason 带根因（首条 fatal 行，非 epilogue 尾行）: ${stop.reason}`);
+  const flPath = path.join(fx.repo, '.socai', 's', 'feature_list.json');
+  const led = JSON.parse(readFileSync(flPath, 'utf8'));
+  assert.equal(led[0].passes, false, '非冲突失败同翻回（重跑可重试）');
+  assert.equal(led[0].commit, undefined);
+  const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  const flipEv = readEvents(fx.logRoot, runId).find((e) => e.type === 'flip');
+  assert.ok(flipEv, '翻回记 flip 事件');
+  assert.equal(flipEv.feature, 'loop-a');
+  assert.equal(flipEv.from, true);
+  assert.equal(flipEv.to, false);
+  assert.equal(flipEv.why, 'merge_failed');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['base'], '锁失败 pick 未落，主仓不动');
+  // 人处置（清锁）后重跑：新波重试 entry → pick 干净 → done，不楔死在 NOT_MERGED 拒绝环
+  rmSync(path.join(fx.repo, '.git', 'index.lock'));
+  const r2 = await runLoop(fx, mkLoopHooks(fx, list));
+  assert.equal(r2.code, 0, `err: ${r2.err}\nout: ${r2.out}`);
+  assert.equal(JSON.parse(readFileSync(flPath, 'utf8'))[0].passes, true, '重试翻真');
+  assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: loop-a', 'base'], '重试 pick 落主仓');
 });
 
 // ---------- run loop review（run-loop-review-fixer）：verify 判 review / entry.risk:high → reviewFeature → review-done → blocker fixer → delta 复审 ----------

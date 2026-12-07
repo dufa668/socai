@@ -2033,16 +2033,21 @@ export function runFinish(opts, { env, out, err }) {
     // worktree sha 永真——拦不住「未合入却 done」。机械真值按 patch-id：cherry-pick 重写 sha
     // （worktree commit ≠ 主仓 commit），merge-base --is-ancestor entry.commit 对已合入 entry 也
     // 恒假；`git cherry HEAD <commit>` 出 `+` 行才是 patch 未进 HEAD。空 commit（重试重写同内容）
-    // 无 patch 可等价 → 单独豁免。非 git 仓 / commit 对象不可解析 → 无从验证，不挡（没有 HEAD 可比）。
+    // 无 patch 可等价 → 单独豁免。非 git 仓不挡（没有 HEAD 可比）；cherry 非 0（commit 不可解析：
+    // 40f 假 sha / gc 后悬空）fail-closed 记 violation——无从验证 ≠ 验证通过（merge 三查拦 pick，
+    // 这里兜账本被手改/绕过）。
     if (features && git(['rev-parse', 'HEAD'], cwd, env).status === 0) {
       for (const e of features) {
         if (e.passes !== true || typeof e.commit !== 'string' || e.commit === '') continue;
         const ch = git(['cherry', 'HEAD', e.commit], cwd, env);
-        const plus = ch.status === 0
-          ? String(ch.stdout || '').split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(2).trim())
-          : [];
+        if (ch.status !== 0) {
+          const tail = String(ch.stderr || ch.stdout || '').trim().split('\n').filter(Boolean).pop();
+          violations.push(`NOT_MERGED:${e.id}（git cherry 失败: ${tail || `exit ${ch.status}`}——commit 不可解析，未合入无法证伪，done 拒）`);
+          continue;
+        }
+        const plus = String(ch.stdout || '').split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(2).trim());
         const unapplied = plus.some((sha) => git(['diff', '--quiet', `${sha}~`, sha], cwd, env).status !== 0);
-        if (ch.status === 0 && unapplied) {
+        if (unapplied) {
           violations.push(`NOT_MERGED:${e.id}（entry.commit patch 不在主仓 HEAD——未合入却 passes，done 即假 done）`);
         }
       }
@@ -2896,7 +2901,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
   // f7–f8 merge 段：串行、按 ready-set 数组序（cherry-pick 顺序确定，结果不随完成顺序漂移）。
   // 同波各 entry 的 worktree 同基于波头 batch_base、白名单互不交集——并行段不写主仓树，
   // merge 是唯一的主仓写者，串行化后与逐 entry 跑完全同语义。
-  const mergeEntry = async (entry) => {
+  const mergeEntry = async (entry, batchBase) => {
     const stop = stopOf(entry);
     // f7 merge：entry.commit 以盘上 list 为准（executor 收工翻的是文件，内存 entry 没有它）
     let fresh = null;
@@ -2905,20 +2910,43 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     } catch { /* 落盘被外部动过 → commit_missing */ }
     const commit = fresh && typeof fresh.commit === 'string' && fresh.commit ? fresh.commit : null;
     if (!commit) return stop(`commit_missing:${entry.id}`);
+    // merge 三查（fail-closed，pick 前拦；worktree 不 teardown 留证）。查 1：commit 必须是纯 sha——
+    // '-n' 之类会被 cherry-pick 当 flag 吞（重写历史/半暂存）；查 2：batch_base..commit 恰一 commit
+    // ——多 commit entry pick 进主仓会把未压的 wip 一起拖进来；rev-list 解析失败同 sha → 同拦。
+    if (!/^[0-9a-f]{7,40}$/.test(commit)) return stop(`INVALID_COMMIT_SHA:${entry.id}`);
+    const rl = spawnSync('git', ['-C', cwd, 'rev-list', '--count', `${batchBase}..${commit}`], { encoding: 'utf8', env });
+    if (rl.status !== 0 || rl.stdout.trim() !== '1') return stop(`NOT_SINGLE_COMMIT:${entry.id}`);
     // 已合入短路（B2 翻回重试配套）：重试 entry 的 patch 已在主仓 HEAD（或重试 commit 是空树差）
     // → 再 pick 必「now empty」exit 1 假死（git 实证）→ 跳过 pick 直接走验收；dst=当前 HEAD。
+    // 两端树全等（--quiet 空 diff）→ 其白名单面必等，树校验不必重跑。
     const noOp = git(['diff', '--quiet', 'HEAD', commit], cwd, env).status === 0;
     if (!noOp) {
-      const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit], { encoding: 'utf8', env });
+      const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit, '--'], { encoding: 'utf8', env }); // '--' 分隔：commit 不当 flag 解析
       if (cp.status !== 0) {
         const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
         spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
-        if (/conflict/i.test(msg)) {
+        const unmerged = spawnSync('git', ['-C', cwd, 'ls-files', '-u'], { encoding: 'utf8', env });
+        if (/conflict/i.test(msg) || (unmerged.status === 0 && unmerged.stdout.trim() !== '')) {
           rewindEntry(entry.id); // 翻回 passes:false——否则重跑被 readySet 排除 → 假 done（B2）
           return stop(`MERGE_CONFLICT:${entry.id}`);
         }
-        return stop(`merge_failed:${entry.id}`);
+        // 非冲突失败（index.lock / 对象悬空等）：同翻回保重试；reason 取首条 fatal/error 行
+        // （git 锁失败 stderr 尾行是 epilogue，根因在中段——取尾行无诊断价值）
+        rewindEntry(entry.id);
+        logEvent('flip', { schema: 2, origin: 'batch', feature: entry.id, from: true, to: false, why: 'merge_failed' }, { slug: opts.slug, cwd, env, err });
+        const lines = msg.split('\n').map((l) => l.trim()).filter(Boolean);
+        const fatal = lines.find((l) => /^(fatal|error):/i.test(l)) || lines[0] || 'cherry-pick failed';
+        return stop(`merge_failed:${fatal}`);
       }
+      // 查 3（pick 后树校验）：entry 的 whitelist 面 pick 后必须与 HEAD 相等——不等 = pick 前主仓
+      // 同文件被并发写者/hook 动过（3-way 合了别人的改动），半合不算合：fail-closed STOP（worktree
+      // 留证人看；entry 留 passes:true，finish NOT_MERGED 兜底假 done）。按 whitelist 收窄：多 entry
+      // 波 HEAD 已带别人改动，全树 diff 必误杀；无 whitelist 的 entry 自称全仓面 → 全树比。
+      const wl = Array.isArray(fresh.whitelist) ? fresh.whitelist.filter((p) => typeof p === 'string' && p) : [];
+      const treeDiff = wl.length > 0
+        ? spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD', '--', ...wl], { encoding: 'utf8', env })
+        : spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD'], { encoding: 'utf8', env });
+      if (treeDiff.status !== 0) return stop(`MERGE_VERIFY_FAILED:${entry.id}`);
     }
     logEvent('merge', {
       schema: 2,
@@ -2976,7 +3004,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         lastInfra = ready[i].id;
         continue; // 单次 infra：entry 留在盘上（passes 仍 false），下一波重试——不解读不重判
       }
-      const merged = await mergeEntry(ready[i]);
+      const merged = await mergeEntry(ready[i], batchBase);
       if (merged.stop && !stopInfo) stopInfo = merged.stop;
     }
     if (!stopInfo && infraFails >= 2) stopInfo = { reason: `infra_fails:${infraFails}`, feature: lastInfra };
