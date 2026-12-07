@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, flipEntry, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
+import { acquireListLock, buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, flipEntry, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
 import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
 import { DEFAULT_ROUTING } from '../socai-backends.mjs';
 
@@ -1788,10 +1788,14 @@ test('finish: lesson 断言红 — stale 指针 >48h 无 finish / 同后端 60s 
   });
   try {
     // 伪造 >48h 无 finish 的烂尾 run（current 指针 + jsonl，ts 动态回拨 72h）
+    // 另加一条含空格怪名指针（C2：处置命令 --slug 参数须单引号转义，裸拼 = 拷贝即注入）
     const staleId = '20240101T000000Z-stale-fixture';
     const staleTs = new Date(Date.now() - 72 * 3600 * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
     writeFileSync(path.join(logRoot, 'runs', `${staleId}.jsonl`), `${JSON.stringify({ ts: staleTs, run_id: staleId, slug: 'stale', type: 'run_start' })}\n`);
     writeFileSync(path.join(logRoot, 'current', 'stale'), `${staleId}\n`);
+    const weirdId = '20240101T000000Z-stale-fixture-x';
+    writeFileSync(path.join(logRoot, 'runs', `${weirdId}.jsonl`), `${JSON.stringify({ ts: staleTs, run_id: weirdId, slug: 'stale note', type: 'run_start' })}\n`);
+    writeFileSync(path.join(logRoot, 'current', 'stale note'), `${weirdId}\n`);
     // 同后端 60s 内连续两条 RATE_LIMIT（infra 事件；显式 ts 注入，不依赖 Wall-clock 测速）
     const rlBase = Date.now() - 5 * 60 * 1000;
     const iso = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
@@ -1799,13 +1803,19 @@ test('finish: lesson 断言红 — stale 指针 >48h 无 finish / 同后端 60s 
     addEvent(logRoot, 'fnl', 'infra', { backend: 'dsh', reason: 'RATE_LIMIT 429', ts: iso(rlBase + 30_000) }, 1);
     const r = runBatch(['finish', '--slug', 'fnl', '--status', 'done', '--distill=skip'], { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
     assert.equal(r.status, 0, r.stderr, '断言违规不阻塞收口');
-    const fin = readEvents(logRoot, JSON.parse(r.stdout).run_id).at(-1);
+    const fin = readEvents(logRoot, JSON.parse(r.stdout.split('\n')[0]).run_id).at(-1);
     const byId = Object.fromEntries(fin.lesson_assertions.map((a) => [a.id, a]));
     assert.equal(byId['socai-run-finish-completeness'].ok, false, 'stale 指针须红');
     assert.ok(byId['socai-run-finish-completeness'].violations.includes(staleId));
     assert.equal(byId['socai-dsh-rate-limit-fallback'].ok, false, '60s 内连续两条 RATE_LIMIT 须红');
     assert.equal(byId['socai-plan-review-default'].ok, false, 'features_total>1 无 plan-review 须红');
     for (const v of (r.stderr.match(/⚠️ lesson 断言违规.*/g) || [])) assert.match(v, /lesson 断言违规/);
+    // C4：烂尾指针处置——断言只暴露不代办，stdout 末尾逐条打印处置命令（只打印不执行：收口别人的 run 是人的决定）
+    const fixCmd = 'socai-batch finish --slug stale --status aborted --reason "stale: auto-retire suggestion"';
+    assert.equal(r.stdout.includes(fixCmd), true, `finish 输出须含烂尾指针处置命令，实际 stdout: ${r.stdout}`);
+    // C2：怪名指针（含空格）单引号包裹——合法 slug 原样不噪音，其余拷贝即安全
+    assert.equal(r.stdout.includes(`socai-batch finish --slug 'stale note' --status aborted`), true, `怪名指针须转义，实际 stdout: ${r.stdout}`);
+    assert.match(r.stdout.trimEnd().split('\n').pop(), /^socai-batch finish --slug .* --status aborted --reason "stale: auto-retire suggestion"$/, '处置命令在 stdout 末尾（JSON 行之后；两条指针 readdir 序不定，不钉具体哪条）');
   } finally {
     cleanup(dir, logRoot);
   }
@@ -3186,7 +3196,7 @@ function diffLineCount(dir, range) {
   return r.stdout.split('\n').length;
 }
 
-test('reviewFeature: 围栏报告 → verdict 归一对象落盘 .review/<feature>.json + spawn role:reviewer 事件 + 自适应 timeoutMs', async () => {
+test('reviewFeature: 围栏报告 → verdict 归一对象落盘 .review/<feature>.json + spawn role:reviewer 事件 + 自适应 timeoutMs；异族不打 THEATER_RISK', async () => {
   const { dir, base, head } = mkDiffRepo();
   const logRoot = mkTmp('socai-batch-rv-log-');
   const runId = startRun(logRoot, 'rv1');
@@ -3351,6 +3361,31 @@ test('reviewFeature: git diff 失败（坏 ref）→ {ok:false, infra:true, reas
   assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'infra').length, 0, 'diff 失败不记 infra 事件（runner 没跑，既有口径）');
   assert.deepEqual(JSON.parse(readFileSync(verdictPath, 'utf8')), { ok: false, reason: 'review_unavailable' },
     'stale APPROVE 同样被替换（防坏 ref 时旧 verdict 被消费）');
+});
+
+test('reviewFeature: verdictId 非法（路径穿越）→ 回落 entry.id 落盘 + stderr 警告，盘外文件不许出现（B1：账本字段不盲信）', async () => {
+  const { dir, base, head } = mkDiffRepo();
+  const logRoot = mkTmp('socai-batch-rv-b1v-');
+  startRun(logRoot, 'rvb1v');
+  const errLines = [];
+  const r = await reviewFeature({
+    slug: 'rvb1v',
+    entry: { id: 'rv-b1v', verdictId: '../../escape', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot, SOCAI_EXECUTOR_BACKEND: 'fake-x', SOCAI_REVIEWER_BACKEND: 'fake-y' },
+    hooks: { runAgent: async () => ({ content: verdictFence(VERDICT_APPROVE), usage: {} }) },
+    err: { write: (s) => errLines.push(s) },
+  });
+  assert.equal(r.ok, true, `err: ${errLines.join('')}`);
+  assert.equal(
+    JSON.parse(readFileSync(path.join(dir, '.socai', 'rvb1v', '.review', 'rv-b1v.json'), 'utf8')).verdict,
+    'APPROVE',
+    'verdict 落 <entry.id>.json（review-done 缺省按 feature id 读，回落恰好对齐消费方）',
+  );
+  assert.equal(existsSync(path.join(dir, 'escape.json')), false, '穿越目标不落盘');
+  assert.match(errLines.join(''), /verdictId/, 'stderr 有回落警告（可见性，静默改写等于没校验）');
 });
 
 test('reviewFeature: executor 与 reviewer 同模型族 → theaterRisk true + stderr 一行 THEATER_RISK=1（不阻塞，ok 仍 true）', async () => {
@@ -3804,6 +3839,7 @@ test('run: --dry-run 输出 ready-set 计划（--parallel 取前 N）且零 hook
   assert.equal(j.remaining, 2);
   assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), false, 'dry-run 不 start run');
   assert.equal(git(fx.repo, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim(), baseBranch, 'dry-run 不切分支');
+  assert.equal(existsSync(path.join(fx.repo, '.socai')), false, 'dry-run 不拷 --from（零副作用：.socai/<slug>/ 五件套不落盘，短路先于步骤 A）');
 
   // in-process：数 hooks.runAgent（子进程数不到 hooks）
   let calls = 0;
@@ -3821,6 +3857,58 @@ test('run: --dry-run 输出 ready-set 计划（--parallel 取前 N）且零 hook
   assert.equal(calls, 0, 'dry-run 零模型调用');
   const j2 = JSON.parse(chunks.join('').split('\n').filter(Boolean).pop());
   assert.deepEqual(j2.next, ['run-a'], '--parallel 1 → 单 entry');
+
+  // 已有 list 的 slug：dry-run 从盘上 list 直读（无需 --from），预览形状不变且仍零副作用
+  mkdirSync(path.join(fx.repo, '.socai', 's'), { recursive: true });
+  writeFileSync(path.join(fx.repo, '.socai', 's', 'feature_list.json'), readFileSync(path.join(fx.src, 'feature_list.json'), 'utf8'));
+  const chunks3 = [];
+  const code3 = await runRun(
+    { slug: 's', cwd: fx.repo, 'dry-run': true, parallel: '2' },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => chunks3.push(s) },
+      err: { write: (s) => chunks3.push(s) },
+    },
+  );
+  assert.equal(code3, 0, chunks3.join(''));
+  assert.deepEqual(JSON.parse(chunks3.join('').split('\n').filter(Boolean).pop()).next, ['run-a', 'run-b'], '已有 list 直读预览（--parallel 2 取前 N）');
+  assert.equal(existsSync(path.join(fx.logRoot, 'current', 's')), false, '已有 list 的 dry-run 也不 start');
+});
+
+test('run: --dry-run 预览前先校验——非数组/缺必填 exit 2 不 crash；五件套齐的目录也过 doctor（C1：裸预览非法 plan 收口）', async (t) => {
+  const fx = mkRunFixture(t);
+  const dry = ['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo, '--dry-run', '--parallel', '2'];
+  // (a) 顶层非数组——此前 previewEntries.filter 裸抛 TypeError（crash，无 exit 码无话）
+  writeFileSync(path.join(fx.src, 'feature_list.json'), '{"not":"a list"}');
+  let r = runBatch(dry, { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /顶层必须是数组/, 'validator 原话透出（非数组是 validator 错不是 crash）');
+  assert.equal(existsSync(path.join(fx.repo, '.socai')), false, '仍零副作用');
+  // (b) 合法 JSON 但缺必填（title）→ validator 错
+  writeFileSync(path.join(fx.src, 'feature_list.json'), JSON.stringify([
+    { id: 'x', steps: ['s'], test_cmd: 'node x.test.mjs', risk: 'low', passes: false },
+  ]));
+  r = runBatch(dry, { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /title/);
+  // (c) 五件套齐且干净 → doctor 过，预览照常 exit 0
+  const sd = path.join(fx.repo, '.socai', 's');
+  mkdirSync(sd, { recursive: true });
+  for (const f of ['00-master.md', 'init.sh', 'repo-notes.md']) cpSync(path.join(fx.src, f), path.join(sd, f));
+  writeFileSync(path.join(sd, 'feature_list.json'), JSON.stringify(RUN_LIST, null, 2));
+  writeFileSync(path.join(sd, 'feature_list.orig.json'), JSON.stringify(RUN_LIST, null, 2));
+  chmodSync(path.join(sd, 'init.sh'), 0o755);
+  writeFileSync(path.join(fx.src, 'feature_list.json'), JSON.stringify(RUN_LIST, null, 2));
+  r = runBatch(dry, { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 0, `stderr: ${r.stderr}`);
+  assert.deepEqual(JSON.parse(r.stdout.split('\n').filter(Boolean).pop()).next, ['run-a', 'run-b'], '干净目录预览形状不变');
+  // (d) 同目录 list 被改（≠ orig，非 I8 字段）→ dry-run 也过 doctor 拦（真跑步骤 B 会拦的，预览不装看不见）
+  const tampered = JSON.parse(JSON.stringify(RUN_LIST));
+  tampered[0].title = '改过的标题';
+  writeFileSync(path.join(sd, 'feature_list.json'), JSON.stringify(tampered, null, 2));
+  r = runBatch(dry, { cwd: fx.repo, env: runRunEnv(fx) });
+  assert.equal(r.status, 2, `stderr: ${r.stderr}`);
+  assert.match(r.stderr, /DOCTOR_TAMPERED/);
 });
 
 test('run: 非 dry-run 初始化完成 → stdout 首行 init JSON（branch/run_id/next/remaining + wave_cmd/review_waves 读入）', (t) => {
@@ -3950,8 +4038,12 @@ function mkLoopHooks(fx, list, { noFlip = false, throwAll = false, drift = null,
       if (gitIn(['add', file]).status !== 0) throw new Error(`mock git add ${file} 失败`);
       // 铁律 3「一 feature 最终一 commit」：fixer 轮在 executor commit 上 amend（否则翻的是空 diff 的
       // 叠层 commit——cherry-pick 报「now empty, possibly due to conflict resolution」→ merge 段误判）。
+      // amend 必换 message（fixer-r<轮次>，按 id 计数逐次变；trailer 与 executor 同构，verify 不红）：
+      // 同树同秒 --no-edit amend 产同 sha → priorReviewHead 的 head!==head 滤掉上轮 → deltaBase 空 →
+      // 全量复审 → 「增量审查约束」断言假红（flaky 根，repo-notes 实证）。
+      const fixerRound = calls.filter((c) => c.id === id).length;
       const commitArgs = isFixer
-        ? ['commit', '--amend', '--no-edit']
+        ? ['commit', '--amend', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a', '-m', `fixer-r${fixerRound}`]
         : ['commit', '--allow-empty', '-m', `feat: ${id}`, '-m', `Test-Cmd: ${entry.test_cmd}`, '-m', 'E2E: n/a'];
       if (gitIn(commitArgs).status !== 0) {
         throw new Error(`mock git commit ${id} 失败`);
@@ -4063,6 +4155,31 @@ test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺�
   assert.equal(rj.runs[0].features_total, 2, 'report features_total 2');
 });
 
+test('run loop: finish 打印烂尾指针处置命令（怪名指针单引号转义）后收尾 JSON 仍可 parse（B2/C2：stdout 追加行不炸收尾解析，怪 slug 不裸进 shell 文本）', async (t) => {
+  const fx = mkRunFixture(t, { list: LOOP_LIST });
+  // 预埋两条 >48h 烂尾指针（C4 fixture 配方同 test 1781）：干净 slug + 含空格怪名
+  mkdirSync(path.join(fx.logRoot, 'runs'), { recursive: true });
+  mkdirSync(path.join(fx.logRoot, 'current'), { recursive: true });
+  const staleTs = '2024-01-01T00:00:00Z';
+  for (const [name, rid] of [['stale-b2', '20240101T000000Z-stale-b2'], ['stale b2', '20240101T000000Z-stale-b2x']]) {
+    writeFileSync(path.join(fx.logRoot, 'runs', `${rid}.jsonl`), `${JSON.stringify({ ts: staleTs, run_id: rid, slug: name, type: 'run_start' })}\n`);
+    writeFileSync(path.join(fx.logRoot, 'current', name), `${rid}\n`);
+  }
+  const hooks = mkLoopHooks(fx, LOOP_LIST);
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  // 循环路径：处置命令进 runFinish 的私有 collector（run stdout 恒 JSON 行，机器可 parse），
+  // 人的可见性走 stderr 透传的断言违规行 + 收尾 JSON 的 lesson_assertions
+  assert.match(err, /⚠️ lesson 断言违规 socai-run-finish-completeness/, '烂尾指针违规经 stderr 透传给人');
+  const fin = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(fin.next, 'finish', '收尾 JSON 行可 parse（B2：处置命令追加在 JSON 行后不再炸 JSON.parse）');
+  assert.equal(fin.features_passed, 2);
+  const comp = fin.lesson_assertions.find((a) => a.id === 'socai-run-finish-completeness');
+  assert.equal(comp.ok, false);
+  assert.equal(comp.stale_slugs.length, 2, '两条指针（含怪名）都在 stale_slugs');
+  assert.ok(comp.stale_slugs.includes('stale b2') && comp.stale_slugs.includes('stale-b2'), '怪名 + 干净 slug 都入列（readdir 序不定，不钉序）');
+});
+
 test('run loop: spawn INFRA 两次 → STOP infra_fails exit 1，worktree 留证', async (t) => {
   const fx = mkRunFixture(t, { list: LOOP_LIST });
   const hooks = mkLoopHooks(fx, LOOP_LIST, { throwAll: true });
@@ -4076,7 +4193,7 @@ test('run loop: spawn INFRA 两次 → STOP infra_fails exit 1，worktree 留证
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, 'STOP worktree 不清（留证）');
 });
 
-test('run loop: 不翻 passes → verify next:fixer → fixer spawn（prompt 换 fixer-）→ 3 轮仍红 → STOP fixer_exhausted exit 1', async (t) => {
+test('run loop: 不翻 passes → verify next:fixer → fixer spawn（prompt 换 fixer-）→ verify 3 轮仍红（executor 1 + fixer 2 spawn，attempt 4 > cap 3 停）→ STOP fixer_exhausted exit 1', async (t) => {
   const fx = mkRunFixture(t, { list: LOOP_LIST });
   const hooks = mkLoopHooks(fx, LOOP_LIST, { noFlip: true });
   const { code, out, err } = await runLoop(fx, hooks);
@@ -4093,6 +4210,58 @@ test('run loop: 不翻 passes → verify next:fixer → fixer spawn（prompt 换
   assert.equal(fxCall.initExists, true, 'fixer prompt init.sh = worktree 拷贝（在）');
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'fixer-loop-a.prompt.md')), true, 'fixer prompt 落盘');
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'loop-a')), true, 'STOP worktree 不清');
+});
+
+// C7 封顶子进程契约：in-process runLoop 断的是 runRun 返回码，进程边界（main dispatch → process.exit）
+// 没人盯。真 spawnSync 子进程跑 run，executor 用 cursor-agent shim（mkLoopHooks 同契约：解析 prompt、
+// 写白名单文件、commit 带 trailer、**不翻 passes**）→ verify 恒 next:fixer → 3 轮红封顶 → exitCode 1 +
+// stdout 含 "next":"STOP"。shim 经 SOCAI_AGENT_BIN_CURSOR 直指绝对路径（resolveBin 的 sanctioned 测试钩）。
+const CURSOR_SHIM = [
+  '#!/usr/bin/env node',
+  "const { spawnSync } = require('node:child_process');",
+  "const { writeFileSync } = require('node:fs');",
+  'const argv = process.argv.slice(2);',
+  "const prompt = argv[argv.indexOf('-p') + 1] || '';",
+  "const val = (re) => { const raw = (re.exec(prompt) || [])[1] || ''; const c = raw.indexOf('（'); return (c >= 0 ? raw.slice(0, c) : raw).trim(); };",
+  'const m = /^# (?:feature|fixer) (\\S+)/m.exec(prompt);',
+  "const id = m ? m[1] : '?';",
+  'const branch = val(/^- 分支: (\\S+)/m);',
+  "const actual = spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8' }).stdout.trim();",
+  "if (branch && branch !== actual) { console.error('BLOCKER branch: ' + branch + ' != ' + actual); process.exit(3); }",
+  "const file = val(/^- whitelist: (\\S+)/m).split(',')[0];",
+  "if (!file) { console.error('no whitelist line'); process.exit(3); }",
+  "writeFileSync(file, id + '\\n');",
+  "spawnSync('git', ['add', '--', file]);",
+  'const tc = /^- test_cmd: `([^`]+)`/m.exec(prompt);',
+  "const testCmd = tc ? tc[1] : 'true';",
+  'const args = /^# fixer /m.test(prompt)',
+  "  ? ['commit', '--amend', '--no-edit']",
+  "  : ['commit', '--allow-empty', '-m', 'feat: ' + id, '-m', 'Test-Cmd: ' + testCmd, '-m', 'E2E: n/a'];",
+  "const c2 = spawnSync('git', args);",
+  "if (c2.status !== 0) { console.error('commit failed'); process.exit(4); }",
+  "console.log('shim executor done ' + id);",
+].join('\n');
+
+test('run 封顶子进程契约: 真 spawnSync 跑 run（cursor-agent shim executor 不翻 passes → verify 3 轮红封顶）→ exitCode 1 + stdout 含 "next":"STOP"', (t) => {
+  // run.json executor.backend 必须就是 cursor——loadRunRouting 把 run.json 角色字段物化进 env（最后写，
+  // 压过外部 env），给 fake 的话子进程路由到 fake → resolveBin 无 bin → INFRA×2，shim 根本没机会跑。
+  const fx = mkRunFixture(t, { list: LOOP_LIST.slice(0, 1), runJson: { ...RUN_JSON, executor: { backend: 'cursor', model: 'm1' } } });
+  const shimDir = mkTmp('socai-cursor-shim-');
+  t.after(() => rmSync(shimDir, { recursive: true, force: true }));
+  writeFileSync(path.join(shimDir, 'cursor-agent'), CURSOR_SHIM);
+  chmodSync(path.join(shimDir, 'cursor-agent'), 0o755);
+  const r = runBatch(['run', '--slug', 's', '--from', fx.src, '--cwd', fx.repo], {
+    cwd: fx.repo,
+    env: { SOCAI_LOG_ROOT: fx.logRoot, SOCAI_EXECUTOR_BACKEND: 'cursor', SOCAI_AGENT_BIN_CURSOR: path.join(shimDir, 'cursor-agent') },
+  });
+  assert.equal(r.status, 1, `子进程 exitCode 须 1（封顶 STOP），stderr 尾部: ${r.stderr.slice(-600)}`);
+  assert.ok(r.stdout.includes('"next":"STOP"'), `stdout 含 "next":"STOP"，实际: ${r.stdout}`);
+  const stop = JSON.parse(r.stdout.split('\n').filter(Boolean).pop());
+  assert.equal(stop.reason, 'fixer_exhausted:gate', '3 轮 verify 红 → gate 通道封顶');
+  const rid = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  const evs = readEvents(fx.logRoot, rid);
+  assert.equal(evs.filter((e2) => e2.type === 'spawn' && e2.role === 'executor').length, 3, 'executor 1 + fixer 2 spawn（attempt 4 > cap 3 停）');
+  assert.equal(evs.filter((e2) => e2.type === 'fixer').length, 3, 'fixer 事件 3 条（verify 每红一轮记一条，attempts 1..3）');
 });
 
 test('run loop: cherry-pick 冲突 → STOP MERGE_CONFLICT exit 1，worktree 留证，主仓回滚干净', async (t) => {
@@ -4326,6 +4495,27 @@ test('flip 真并发（B1）: 两子进程并发翻不同 entry 多轮——两 
   assert.equal(after.find((e) => e.id === 'par-c').passes, false, '未 flip 的 entry 原样');
   assert.equal(after.length, 3, 'list 形状不变');
   assert.equal(readdirSync(dir).filter((f) => f !== 'feature_list.json').length, 0, '锁/临时文件用后即清，目录不残留');
+});
+
+test('ledger 锁 release 属主校验: 锁内 pid 是自己 → 删；锁被他人重建（pid 非本进程）→ 不删（防偷锁竞态误删活锁）', () => {
+  const dir = mkTmp('socai-batch-lock-');
+  const lockPath = path.join(dir, 'feature_list.json.lock');
+  // ① 正常路径：acquire 写属主 pid，release 删
+  const rel = acquireListLock(lockPath);
+  assert.equal(JSON.parse(readFileSync(lockPath, 'utf8')).pid, process.pid, '锁文件记属主 pid');
+  rel();
+  assert.equal(existsSync(lockPath), false, '属主 release 删锁');
+  // ② 偷锁竞态：我们 acquire 之后锁超龄被他人回收并重建（锁文件内容已换成对方 pid）——
+  //    release 无脑 rmSync 会删掉对方的活锁 → 并发写者失去互斥。release 必须先比对锁内 pid。
+  const rel2 = acquireListLock(lockPath);
+  writeFileSync(lockPath, `${JSON.stringify({ pid: 1, ts: new Date().toISOString() })}\n`); // pid 1 = 永非本进程
+  rel2();
+  assert.equal(existsSync(lockPath), true, '锁内 pid 非本进程 → release 不删他人锁');
+  rmSync(lockPath);
+  // ③ 锁已消失（被偷走）→ release 静默不抛（既有语义保持）
+  const rel3 = acquireListLock(lockPath);
+  rmSync(lockPath);
+  rel3();
 });
 
 test('executor.md 翻 passes 条文与 flip 动词契约一致：点名 flip 命令、无手改 ledger 句式（runbook 与 prompt 矛盾则真实 executor 在 --parallel≥2 下手改账本）', () => {
@@ -4631,7 +4821,9 @@ const REV_LIST = [
 ];
 
 function lastRunId(fx) {
-  return readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
+  // 取**最新**一条 jsonl（run_id 前缀 = UTC ts，字典序即时序）——find 在 readdir 顺序里碰运气，
+  // 同 fixture 跑两个 run（C8 检查点重跑用例）会拿到第一个 run 的 id。
+  return readdirSync(path.join(fx.logRoot, 'runs')).filter((f) => f.endsWith('.jsonl')).sort().pop().replace(/\.jsonl$/, '');
 }
 
 test('run loop review: risk:high + auth/ → reviewer CONCERNS(b1) → fixer(blocker:b1) → delta 复审 APPROVE → merge；事件序 / verdict 落主仓 ledger / fixer prompt 带 blocker', async (t) => {
@@ -4662,6 +4854,7 @@ test('run loop review: risk:high + auth/ → reviewer CONCERNS(b1) → fixer(blo
   assert.equal(r2.verdict, 'APPROVE');
   assert.equal(r2.next, 'next');
   assert.equal(r2.delta, 1, '第 2 轮 = delta 复审（上轮已审 1 次）');
+  assert.notEqual(r2.head, r1.head, 'fixer amend 必换 sha（同树同秒 amend 同 sha → priorReviewHead 滤空 → 全量复审假红）');
   const revCalls = hooks.calls.filter((c) => c.reviewer);
   assert.equal(revCalls.length, 2, 'reviewer 恰 2 次');
   assert.doesNotMatch(revCalls[0].prompt, /增量审查约束/, '首审全量');
@@ -4728,10 +4921,15 @@ test('run loop review: 低风险（risk 缺省 + diff 不触规则）不审—�
 
 test('run loop review: entry.risk:high 而 is-high-risk 低 → verify next:next 仍强制 review（OR 条件）；THEATER_RISK 同族只告警不阻塞', async (t) => {
   const list = [{ id: 'force-a', title: 'a', steps: ['s'], test_cmd: checkCmd('a.ts', 'force-a'), risk: 'high', whitelist: ['a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['rev'], passes: false }];
-  const fx = mkRunFixture(t, { list });
+  const fx = mkRunFixture(t, {
+    list,
+    // executor/reviewer 同族（fake-x）——名字宣称的「THEATER_RISK 只告警不阻塞」此前无断言体（N5）
+    runJson: { ...RUN_JSON, executor: { backend: 'fake-x', model: 'm1' }, reviewer: { backend: 'fake-x', model: 'm2' } },
+  });
   const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
   const { code, out, err } = await runLoop(fx, hooks, { json: true });
   assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  assert.equal(err.split('\n').filter((l) => l.includes('THEATER_RISK=1')).length, 1, 'THEATER_RISK=1 恰一行（同族告警在）');
   const events = readEvents(fx.logRoot, lastRunId(fx));
   const g = events.find((e) => e.type === 'gate');
   assert.equal(g.next, 'next', 'is-high-risk 判低 → verify next:next');
@@ -4740,6 +4938,25 @@ test('run loop review: entry.risk:high 而 is-high-risk 低 → verify next:next
   assert.equal(reviews.length, 1, 'entry.risk:high → 仍 review');
   assert.equal(reviews[0].verdict, 'APPROVE');
   assert.equal(events.filter((e) => e.type === 'merge').length, 1);
+});
+
+test('run loop review: entry.verdictId → review-done 显式消费 <verdictId>.json（--verdict-file 接线），<id>.json 的旧 CONCERNS 不许被消费（B1：生产=消费同一文件）', async (t) => {
+  const list = [{ id: 'vd-a', title: 'a', steps: ['s'], test_cmd: checkCmd('auth/a.ts', 'vd-a'), risk: 'high', whitelist: ['auth/a.ts'], spec_sync: { exempt: 'tooling' }, tags: ['rev'], passes: false, verdictId: 'vd-a.r1' }];
+  const fx = mkRunFixture(t, { list });
+  // 预埋旧 CONCERNS 在 <id>.json：接线前 review-done 缺省读它 → fixer 循环到封顶；接线后读 <verdictId>.json
+  mkdirSync(path.join(fx.repo, '.socai', 's', '.review'), { recursive: true });
+  writeFileSync(path.join(fx.repo, '.socai', 's', '.review', 'vd-a.json'), JSON.stringify(VERDICT_BLOCKER));
+  const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
+  const { code, out, err } = await runLoop(fx, hooks, { json: true });
+  assert.equal(code, 0, `err: ${err}\nout: ${out}`);
+  assert.equal(
+    JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'vd-a.r1.json'), 'utf8')).verdict,
+    'APPROVE',
+    'reviewFeature 写 <verdictId>.json',
+  );
+  const events = readEvents(fx.logRoot, lastRunId(fx));
+  assert.equal(events.some((e) => e.type === 'fixer'), false, '旧 CONCERNS 未被消费（零 fixer 事件）');
+  assert.equal(events.filter((e) => e.type === 'merge').length, 1, 'APPROVE 消费 → merge');
 });
 
 test('run loop review B1 stale: round2 reviewer 挂 → verdict 文件被重写 {ok:false} → review-done 不吃 round1 CONCERNS（不吃 stale 白烧 fixer cap）', async (t) => {
@@ -4835,7 +5052,7 @@ test('run loop wave gate: wave_cmd 绿 → 不 STOP 下一波照常；每波末�
     'wave_cmd 每波末恰跑一次（2 波 2 次，含最后一波）');
 });
 
-test('run loop review checkpoint: review_waves [1] + reviewer blocker → 波末全量 diff 审 → .review/wave-1.json → STOP REVIEW_CHECKPOINT:1，stderr 列 id/severity/file:line/title', async (t) => {
+test('run loop review checkpoint: review_waves [1] + reviewer blocker → 波末全量 diff 审 → .review/wave-1.<run_id>.json → STOP REVIEW_CHECKPOINT:1，stderr 列 id/severity/file:line/title', async (t) => {
   const list = LOOP_LIST.slice(0, 1);
   const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
   const hooks = mkLoopHooks(fx, list, { reviewer: [VERDICT_BLOCKER] });
@@ -4844,8 +5061,8 @@ test('run loop review checkpoint: review_waves [1] + reviewer blocker → 波末
   assert.match(err, /REVIEW_CHECKPOINT:1/);
   assert.match(err, /b1 \[crash\] a\.mjs:1/, 'stderr 列 blocker id / severity / file:line');
   assert.deepEqual(JSON.parse(out.split('\n').filter(Boolean).pop()), { next: 'STOP', reason: 'REVIEW_CHECKPOINT:1', feature: 'wave-1' });
-  const verdict = JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'wave-1.json'), 'utf8'));
-  assert.equal(verdict.verdict, 'CONCERNS', 'verdict 落主仓 ledger .review/wave-<n>.json');
+  const verdict = JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', `wave-1.${lastRunId(fx)}.json`), 'utf8'));
+  assert.equal(verdict.verdict, 'CONCERNS', 'verdict 落主仓 ledger .review/wave-<n>.<run_id>.json');
   assert.equal(verdict.blocker[0].id, 'b1');
   const revCall = hooks.calls.filter((c) => c.reviewer)[0];
   const baseSha = git(fx.repo, ['rev-parse', 'HEAD~1']).stdout.trim(); // 波 1 batch_base = base commit
@@ -4877,12 +5094,34 @@ test('run loop review checkpoint: reviewer APPROVE → 记 review 事件（featu
   assert.equal(rev.next, 'next');
   assert.equal(typeof rev.head, 'string', 'review 事件带 head（与 entry 级 review 事件同形状）');
   assert.equal(
-    JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'wave-1.json'), 'utf8')).verdict,
+    JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', '.review', `wave-1.${lastRunId(fx)}.json`), 'utf8')).verdict,
     'APPROVE',
   );
 });
 
-test('run loop review checkpoint: reviewer 挂 → stderr warn + infra 事件，检查点不是门 → 继续 finish', async (t) => {
+test('run loop review checkpoint: 两 run 同波号 → verdict 各落 wave-1.<run_id>.json（重跑不覆盖上一 run 的检查点结论）', async (t) => {
+  const list = LOOP_LIST.slice(0, 1);
+  const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
+  const hooks1 = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
+  const r1 = await runLoop(fx, hooks1, { json: true });
+  assert.equal(r1.code, 0, `err: ${r1.err}\nout: ${r1.out}`);
+  const id1 = lastRunId(fx);
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', '.review', `wave-1.${id1}.json`)), true, 'run 1 的检查点 verdict 在');
+  // 重跑同一 plan：list 缺失 → --from 重拷（passes:false）→ 新 run_id → 波 1 checkpoint 再落一份。
+  // C8 旧行为两 run 都写 wave-1.json 互相覆盖——重跑后上一 run 的检查点结论丢失。
+  // run_id 粒度 = 秒（run-log 事件 ts 截秒）——同秒起两 run 会同 id，等跨秒再重跑。
+  await new Promise((r) => setTimeout(r, 1100));
+  rmSync(path.join(fx.repo, '.socai', 's', 'feature_list.json'));
+  const hooks2 = mkLoopHooks(fx, list, { reviewer: [VERDICT_APPROVE] });
+  const r2 = await runLoop(fx, hooks2, { json: true });
+  assert.equal(r2.code, 0, `err: ${r2.err}\nout: ${r2.out}`);
+  const id2 = lastRunId(fx);
+  assert.notEqual(id1, id2, '两 run 不同 run_id（finish 已清指针，第二次 start 新 run）');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', '.review', `wave-1.${id1}.json`)), true, 'run 1 的 verdict 不被 run 2 覆盖');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', '.review', `wave-1.${id2}.json`)), true, 'run 2 自己的 verdict 落盘');
+});
+
+test('run loop review checkpoint: reviewer 挂 → stderr warn + infra 事件，检查点不是门 → 照常进收口段（finish distill required，不 STOP）', async (t) => {
   const list = LOOP_LIST.slice(0, 1);
   const fx = mkRunFixture(t, { list, runJson: { ...RUN_JSON, review_waves: [1] } });
   const hooks = mkLoopHooks(fx, list, { reviewer: ['throw'] });
