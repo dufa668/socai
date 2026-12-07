@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 import { buildFixerPrompt, buildSpawnPrompt, computeRunMetrics, computeSummary, detectEventDrift, flipEntry, runRun, selectReadySet, reviewFeature, spawnFeature } from '../socai-batch.mjs';
 import { adaptiveReviewTimeoutSec, parseReviewVerdict } from '../socai-call.mjs';
+import { DEFAULT_ROUTING } from '../socai-backends.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
@@ -3424,6 +3425,169 @@ test('reviewFeature: repo≠ledgerCwd → verdict 落 ledgerCwd 侧（与 review
   } finally {
     cleanup(mainDir, wtDir, logRoot);
   }
+});
+
+// ---------- run 路由接 config（loadRunRouting）：spawnFeature/reviewFeature 复用 socai-call loadRouting
+// 四层解析 + run.json 角色 → env 覆盖层 + run --init-only + run_start 记解析后路由 ----------
+
+/** 临时 SOCAI_CONFIG_HOME：config 非 null 时写 config.json。resolveGlobalConfigPath 只读
+ * process.env（spawnFeature 的 env 参数影响不到 config 目录解析）→ 进程级 set + t.after restore。 */
+function mkConfigHome(t, config) {
+  const dir = mkTmp('socai-batch-cfg-home-');
+  const saved = process.env.SOCAI_CONFIG_HOME;
+  process.env.SOCAI_CONFIG_HOME = dir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.SOCAI_CONFIG_HOME;
+    else process.env.SOCAI_CONFIG_HOME = saved;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  if (config) writeFileSync(path.join(dir, 'config.json'), JSON.stringify(config));
+  return dir;
+}
+
+const CFG_ROLES = { roles: { executor: { backend: 'codex', model: 'x' }, reviewer: { backend: 'kimi', model: 'k3' } } };
+
+test('spawnFeature/reviewFeature 路由接全局 config（SOCAI_CONFIG_HOME）——修复前解析成内置默认，红', async (t) => {
+  const cfgHome = mkConfigHome(t, CFG_ROLES);
+  const logRoot = mkTmp('socai-batch-rc-log-');
+  t.after(() => rmSync(logRoot, { recursive: true, force: true }));
+  const runId = startRun(logRoot, 'rc1');
+  const env = { ...process.env, SOCAI_LOG_ROOT: logRoot };
+
+  const repo = mkTmp('socai-batch-rc-repo-');
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const promptPath = path.join(repo, 'prompt.md');
+  writeFileSync(promptPath, '# spawn me\n');
+  const calls = [];
+  await spawnFeature({
+    slug: 'rc1',
+    entry: { id: 'rc-e', risk: 'low' },
+    promptPath,
+    worktree: repo,
+    env,
+    hooks: { runAgent: async (backend, _prompt, opts) => { calls.push({ backend, model: opts.model }); return { content: 'ok', usage: {} }; } },
+  });
+  assert.equal(calls.length, 1, 'runner 恰被调一次');
+  assert.equal(calls[0].backend, 'codex', 'executor backend 取 config roles.executor（修复前 = 内置默认）');
+  assert.equal(calls[0].model, 'x', 'executor model 取 config roles.executor');
+
+  const { dir, base, head } = mkDiffRepo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const rvCalls = [];
+  const r = await reviewFeature({
+    slug: 'rc1',
+    entry: { id: 'rc-e', risk: 'low' },
+    base,
+    head,
+    repo: dir,
+    env,
+    err: { write: () => {} },
+    hooks: {
+      runAgent: async (backend, _prompt, opts) => {
+        rvCalls.push({ backend, model: opts.model });
+        return { content: '## diff 审核\n\n```socai-verdict\n{"verdict":"APPROVE","blocker":[],"concern":[],"nit":[]}\n```\n', usage: {} };
+      },
+    },
+  });
+  assert.equal(r.ok, true, `reviewFeature ok（${r.reason || ''}）`);
+  assert.equal(rvCalls.length, 1, 'reviewer runner 恰被调一次');
+  assert.equal(rvCalls[0].backend, 'kimi', 'reviewer backend 取 config roles.reviewer（修复前 = 内置默认）');
+  assert.equal(rvCalls[0].model, 'k3', 'reviewer model 取 config roles.reviewer');
+});
+
+test('无 config（SOCAI_CONFIG_HOME 空目录）→ spawnFeature 回退内置默认路由（现行为不回归）', async (t) => {
+  const cfgHome = mkConfigHome(t, null);
+  const logRoot = mkTmp('socai-batch-rc-log2-');
+  t.after(() => rmSync(logRoot, { recursive: true, force: true }));
+  startRun(logRoot, 'rc2');
+  const repo = mkTmp('socai-batch-rc-repo2-');
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const promptPath = path.join(repo, 'prompt.md');
+  writeFileSync(promptPath, '# spawn me\n');
+  const calls = [];
+  await spawnFeature({
+    slug: 'rc2',
+    entry: { id: 'rc-e2', risk: 'low' },
+    promptPath,
+    worktree: repo,
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+    hooks: { runAgent: async (backend, _prompt, opts) => { calls.push({ backend, model: opts.model }); return { content: 'ok', usage: {} }; } },
+  });
+  assert.equal(calls[0].backend, DEFAULT_ROUTING.executor.backend, 'backend = 内置默认 profile');
+  assert.equal(calls[0].model, DEFAULT_ROUTING.executor.model, 'model = 内置默认 profile');
+});
+
+test('run.json 角色 → env 覆盖层：spawnFeature 取 runJson.executor（dsh），reviewer 键不串角色', async (t) => {
+  const cfgHome = mkConfigHome(t, null);
+  const logRoot = mkTmp('socai-batch-rc-log3-');
+  t.after(() => rmSync(logRoot, { recursive: true, force: true }));
+  startRun(logRoot, 'rc3');
+  const repo = mkTmp('socai-batch-rc-repo3-');
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const promptPath = path.join(repo, 'prompt.md');
+  writeFileSync(promptPath, '# spawn me\n');
+  const calls = [];
+  await spawnFeature({
+    slug: 'rc3',
+    entry: { id: 'rc-e3', risk: 'low' },
+    promptPath,
+    worktree: repo,
+    runJson: { executor: { backend: 'dsh' }, reviewer: { backend: 'kimi', model: 'k9' } },
+    env: { ...process.env, SOCAI_LOG_ROOT: logRoot },
+    hooks: { runAgent: async (backend, _prompt, opts) => { calls.push({ backend, model: opts.model }); return { content: 'ok', usage: {} }; } },
+  });
+  assert.equal(calls[0].backend, 'dsh', 'executor backend = run.json 角色（env 覆盖层）');
+});
+
+test('run --init-only：初始化段（from/doctor/start/分支）跑完 exit 0 + stdout init JSON + 零 runAgent 调用', async (t) => {
+  const fx = mkRunFixture(t);
+  const hooks = mkLoopHooks(fx, RUN_LIST);
+  const out = [];
+  const errT = [];
+  const code = await runRun(
+    { slug: 's', from: fx.src, cwd: fx.repo, goal: 'demo goal', parallel: '1', 'init-only': true },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => out.push(s) },
+      err: { write: (s) => errT.push(s) },
+      hooks,
+    },
+  );
+  assert.equal(code, 0, `exit 0（stderr: ${errT.join('')}）`);
+  const init = JSON.parse(out.join(''));
+  assert.equal(init.ok, true, 'init JSON ok:true');
+  assert.equal(init.phase, 'init', 'phase:init');
+  assert.equal(init.branch, 'socai/s', '分支已切（步骤 D 跑完）');
+  assert.ok(init.run_id, 'run_id 有值（步骤 C start 跑完）');
+  assert.deepEqual(init.next, ['run-a'], 'next = ready-set 预览');
+  assert.equal(init.remaining, 2, 'remaining 2');
+  assert.equal(hooks.calls.length, 0, '零 runAgent 调用（不进波循环）');
+  const list = JSON.parse(readFileSync(path.join(fx.repo, '.socai', 's', 'feature_list.json'), 'utf8'));
+  assert.equal(list.every((e) => e.passes === false), true, '账本未动（波循环未跑）');
+  const runId = currentRunId(fx);
+  assert.equal(readEvents(fx.logRoot, runId).some((e) => e.type === 'run_start'), true, 'run_start 已记');
+});
+
+test('run_start executor/reviewer 记解析后路由（config 解析值）——run.json 无角色字段时不再缺省', async (t) => {
+  const cfgHome = mkConfigHome(t, CFG_ROLES);
+  const fx = mkRunFixture(t, { runJson: { ...RUN_JSON, executor: undefined, reviewer: undefined } });
+  const hooks = mkLoopHooks(fx, RUN_LIST);
+  const out = [];
+  const errT = [];
+  const code = await runRun(
+    { slug: 's', from: fx.src, cwd: fx.repo, goal: 'demo goal', parallel: '1', 'init-only': true },
+    {
+      env: { ...process.env, SOCAI_LOG_ROOT: fx.logRoot },
+      out: { write: (s) => out.push(s) },
+      err: { write: (s) => errT.push(s) },
+      hooks,
+    },
+  );
+  assert.equal(code, 0, `exit 0（stderr: ${errT.join('')}）`);
+  const runId = currentRunId(fx);
+  const st = readEvents(fx.logRoot, runId).find((e) => e.type === 'run_start');
+  assert.equal(st.executor, 'codex/x', 'executor = 解析后真实 backend/model（修复前 = run.json 原文缺省 undefined）');
+  assert.equal(st.reviewer, 'kimi/k3', 'reviewer 同口径（解析后路由）');
 });
 
 // ---------- run（run-init：脚本化编排初始化段——--from 拷五件套 + doctor + run-log start + 分支 + --dry-run） ----------

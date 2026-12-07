@@ -97,9 +97,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
-import { resolveRouting, runAgent, backendFamily } from './socai-backends.mjs';
+import { runAgent, backendFamily } from './socai-backends.mjs';
 import { setupWorktree, teardownWorktree, listWorktrees, worktreeBranch } from './socai-worktree.mjs';
-import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff } from './socai-call.mjs';
+import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff, loadRouting } from './socai-call.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -130,13 +130,14 @@ const USAGE = [
   '        （B1：executor 收工翻 passes/commit 的唯一写入口——进程间锁串行 RMW + rename 原子替换，',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
   '      node socai-batch.mjs run --slug S [--from <dir>] [--goal T] [--mode auto|attended]',
-  '                               [--parallel N] [--max-waves N] [--dry-run] [--json] [--cwd P]',
+  '                               [--parallel N] [--max-waves N] [--dry-run] [--init-only] [--json] [--cwd P]',
   '    脚本化编排初始化段（run-init）：--from 拷五件套（00-master/feature_list/init.sh/repo-notes/run.json',
   '    + orig 字节副本 + init.sh 可执行；目标 list 已存在则跳过）→ doctor 六检查（红 → exit 2）→ run-log start',
   '    （goal 必填；current/<slug> 已有指针不重复 start）→ 分支 socai/<slug>（脏树按 run.json.baseline：',
   '    clean-cut 拒 exit 1 / reuse-head 照切 / wip-anchor-then-branch 先 anchor commit；merge 收口由人）。',
   '    run.json 另读 wave_cmd / review_waves（波末 checkpoint 消费）。--dry-run 只出 ready-set 预览',
-  '    {next:[ids],remaining,waves:"preview"}：不 start / 不切分支 / 零模型调用。本段不 spawn 不 verify。',
+  '    {next:[ids],remaining,waves:"preview"}：不 start / 不切分支 / 零模型调用。--init-only 跑完初始化段',
+  '    （from/doctor/start/分支）后 stdout 单行 init JSON 即 exit 0，不进波循环。本段不 spawn 不 verify。',
   '    --parallel≥2 时收工翻账本禁手改（无锁 RMW 丢更新/半文件读）——只许走 flip。',
 ].join('\n');
 
@@ -179,7 +180,7 @@ const FLAG_KEYS = new Set([
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
   'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
   'run', 'all', 'last', // report (B8)
-  'parallel', 'max-waves', 'from', 'goal', 'mode', 'dry-run', // run (run-init：脚本化编排初始化段)
+  'parallel', 'max-waves', 'from', 'goal', 'mode', 'dry-run', 'init-only', // run (run-init：脚本化编排初始化段)
   'commit', // flip（B1：并发安全翻 passes，executor 收工唯一写入口）
 ]);
 const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
@@ -524,12 +525,32 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
 }
 
 /**
+ * run 侧路由解析（B2）：复用 socai-call loadRouting（四层：内置 profile < 全局 config < 项目 config < env），
+ * runJson 的角色字段（run.json executor/reviewer）映射成 SOCAI_<ROLE>_BACKEND/MODEL 合进 env 副本——
+ * run.json 是 run 级显式选择，盖过环境里散落的同键。spawnFeature / reviewFeature / run_start 三处
+ * 消费同一解析，保证「配置真路由」一致（终局 review B2：直调 resolveRouting 不喂 config 层 →
+ * 配置了 roles 也被静默无视）。
+ * @returns {{backend, model, fallback}} 该角色路由三元组
+ */
+export function loadRunRouting(role, { env = process.env, cwd, risk = null, runJson } = {}) {
+  const rj = runJson && typeof runJson === 'object' && !Array.isArray(runJson) ? runJson : {};
+  const roleCfg = rj[role];
+  let e = env;
+  if (roleCfg && typeof roleCfg === 'object') {
+    e = { ...env };
+    const up = role.toUpperCase();
+    if (roleCfg.backend) e[`SOCAI_${up}_BACKEND`] = roleCfg.backend;
+    if (roleCfg.model) e[`SOCAI_${up}_MODEL`] = roleCfg.model;
+  }
+  return loadRouting(role, { env: e, cwd, risk });
+}
+
+/**
  * spawnFeature（spawn-adapter，run-loop I8 前置）：编排者 spawn executor 的机械一段——
- * resolveRouting 取 executor 路由 → runAgent(executor) → spawn / infra 事件。**只 spawn 不判读**：
+ * loadRunRouting 取 executor 路由 → runAgent(executor) → spawn / infra 事件。**只 spawn 不判读**：
  * 不解析 executor 摘要、不判成败（那是 verify 的事，循环里不放判断）。
- * - 路由：`resolveRouting({ env, flags: {}, risk: entry.risk })` 返回 `{ <role>: { backend, model, fallback } }`
- *   （socai-backends.mjs；backend 优先级 flag > SOCAI_BACKEND > SOCAI_<ROLE>_BACKEND > 配置层，model 同序），
- *   本处取 `routing.executor.backend / .model`。
+ * - 路由：`loadRunRouting('executor', { env, cwd, risk: entry.risk, runJson })` 返回
+ *   `{ backend, model, fallback }`（四层配置解析，cwd 传主仓供项目层配置查找）。
  * - runner：`hooks.runAgent || socai-backends runAgent`（hooks 供测试/编排注入，真调路径= runAgent）；
  *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null })`
  *   （键必须是 timeoutMs——runAgent 只读 opts.timeoutMs，`timeout` 是死键；1h 防 600s 缺省杀长 executor）。
@@ -538,10 +559,9 @@ export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap =
  * - throw → 一律判 infra（ETIMEDOUT / 空 stderr / HARNESS_AUTH / 任何 spawn 失败）→ infra 事件
  *   （where:"spawn"，error=message）后 rethrow，`err.code = 'INFRA'`（原 code 保留在 message 之外不丢）。
  */
-export async function spawnFeature({ slug, entry, promptPath, worktree, env = {}, hooks = {} } = {}) {
+export async function spawnFeature({ slug, entry, promptPath, worktree, cwd, runJson, env = {}, hooks = {} } = {}) {
   const e = entry || {};
-  const routing = resolveRouting({ env, flags: {}, risk: e.risk });
-  const { backend, model } = routing.executor;
+  const { backend, model } = loadRunRouting('executor', { env, cwd, risk: e.risk, runJson });
   const runner = hooks.runAgent || runAgent;
   const prompt = readFileSync(promptPath, 'utf8');
   const started = Date.now();
@@ -590,11 +610,12 @@ function writeUnavailableVerdict(ledger, slug, feature) {
  *  - executor 与 reviewer 同模型族 → stderr 一行 THEATER_RISK=1（非阻塞告警，结果照常返回）。
  * @returns {{ok:true, verdict, theaterRisk}|{ok:false, reason, theaterRisk}|{ok:false, infra:true, reason?}}
  */
-export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, ledgerCwd, env = {}, hooks = {}, err = process.stderr } = {}) {
+export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, ledgerCwd, runJson, env = {}, hooks = {}, err = process.stderr } = {}) {
   const ledger = ledgerCwd || repo;
   const e = entry || {};
-  const routing = resolveRouting({ env, flags: {}, risk: e.risk });
-  const { backend, model } = routing.reviewer;
+  const routingCwd = ledgerCwd || repo; // 主仓：loadRouting 用它找项目层配置（git 面仍跑 repo）
+  const executorBackend = loadRunRouting('executor', { env, cwd: routingCwd, risk: e.risk, runJson }).backend;
+  const { backend, model } = loadRunRouting('reviewer', { env, cwd: routingCwd, risk: null, runJson });
   const runner = hooks.runAgent || runAgent;
   const effBase = deltaBase || base;
   const range = `${effBase}..${head}`;
@@ -616,7 +637,6 @@ export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, 
     );
   }
   const prompt = sections.join('\n');
-  const executorBackend = routing.executor && routing.executor.backend;
   const theaterRisk = Boolean(
     executorBackend && backend && backendFamily(executorBackend) === backendFamily(backend),
   );
@@ -2473,8 +2493,6 @@ function mergeRunConfig(runJson, opts) {
     mode: opts.mode || j.mode,
     baseline: j.baseline,
     merge: j.merge,
-    executor: j.executor,
-    reviewer: j.reviewer,
     parallel: num(opts.parallel) ?? num(j.parallel) ?? 1,
     maxWaves: num(opts['max-waves']) ?? num(j.max_waves) ?? 0,
     waveCmd: j.wave_cmd,
@@ -2538,6 +2556,7 @@ function pruneOrphanWorktrees(repo, slug, env) {
  *     `git commit -am 'wip(anchor): <slug>'` 再切 / 其余（含缺省 clean-cut）→ exit 1 列脏路径；merge 收口由人。
  *   E --dry-run：selectReadySet(entries, {max: parallel}) → stdout 单行 {next:[ids],remaining,waves:"preview"}，
  *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
+ *   --init-only：A–D 跑完 stdout 单行 init JSON（--json 的 phase:"init" 形状）exit 0，不进波循环。
  *   F 波循环（run-loop-parallel：波内 ready-set 并行 spawn，波末按数组序串行 merge；--parallel 1 走同一
  *     条路径单元素退化为串行）：启动先清「已无分支」的残留 worktree；每波重读 feature_list.json
  *     （passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD + progress.md 追加 wave 行；
@@ -2645,12 +2664,15 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       return 1;
     }
     const role = (r) => (r && r.backend ? `${r.backend}${r.model ? `/${r.model}` : ''}` : undefined);
+    // run_start 记解析后真路由（config/env/run.json 四层解析结果），run.json 原文由 snapshot-plans 留档
+    const execRoute = loadRunRouting('executor', { env, cwd, runJson });
+    const revRoute = loadRunRouting('reviewer', { env, cwd, runJson });
     const args = ['start', '--slug', opts.slug, '--goal', cfg.goal, '--host', 'script', '--target-repo', cwd];
     if (cfg.mode) args.push('--mode', cfg.mode);
     if (cfg.baseline) args.push('--baseline', cfg.baseline);
     if (cfg.merge) args.push('--merge', cfg.merge);
-    if (role(cfg.executor)) args.push('--executor', role(cfg.executor));
-    if (role(cfg.reviewer)) args.push('--reviewer', role(cfg.reviewer));
+    if (role(execRoute)) args.push('--executor', role(execRoute));
+    if (role(revRoute)) args.push('--reviewer', role(revRoute));
     const r = spawnSync('bash', [runLog, ...args], { cwd, encoding: 'utf8', env });
     if (r.status !== 0) {
       err.write(`run: run-log start 失败（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
@@ -2709,6 +2731,11 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
   };
   if (cfg.waveCmd !== undefined) result.wave_cmd = cfg.waveCmd;
   if (cfg.reviewWaves !== undefined) result.review_waves = cfg.reviewWaves;
+  // --init-only：A–D 跑完即出 init JSON exit 0，不进波循环（stdout 恒单行 JSON，同 --dry-run 口径）
+  if (opts['init-only'] === true) {
+    writeJson(out, result);
+    return 0;
+  }
   if (opts.json === true || opts.json === 'true') writeJson(out, result);
   else err.write(`run ${opts.slug}: init ok branch=${branch} run=${runId} ready=${result.next.length} remaining=${remaining}\n`);
 
@@ -2796,7 +2823,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     for (;;) {
       // f3 spawn executor / fixer（throw 一律 INFRA——真假由计数与封顶兜，循环里不判读）
       try {
-        await spawnFeature({ slug: opts.slug, entry, promptPath, worktree: wt, env, hooks });
+        await spawnFeature({ slug: opts.slug, entry, promptPath, worktree: wt, cwd, runJson, env, hooks });
       } catch {
         return { infra: true };
       }
@@ -2837,7 +2864,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
         let rd = null;
         for (;;) {
           const head = git(['rev-parse', 'HEAD'], wt, env).stdout.trim();
-          rv = await reviewFeature({ slug: opts.slug, entry, base: batchBase, head, deltaBase, repo: wt, ledgerCwd: cwd, env, hooks });
+          rv = await reviewFeature({ slug: opts.slug, entry, base: batchBase, head, deltaBase, repo: wt, ledgerCwd: cwd, runJson, env, hooks });
           const rdOut = [];
           const rdCode = runReviewDone({ slug: opts.slug, feature: entry.id, cwd, repo: wt }, { env, out: { write: (s) => rdOut.push(s) }, err });
           if (rdCode !== 0) return stop(`review_done_exit:${rdCode}`); // 兜底（validate/用法红）——防 review-done 裸崩出循环
@@ -2973,7 +3000,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
     if (Array.isArray(cfg.reviewWaves) && cfg.reviewWaves.includes(waves)) {
       const cpEntry = { id: `wave-${waves}`, title: `wave ${waves} 阶段审查`, risk: 'high' };
       const cpHead = git(['rev-parse', 'HEAD'], cwd, env).stdout.trim();
-      const rv = await reviewFeature({ slug: opts.slug, entry: cpEntry, base: batchBase, head: cpHead, repo: cwd, env, hooks, err });
+      const rv = await reviewFeature({ slug: opts.slug, entry: cpEntry, base: batchBase, head: cpHead, repo: cwd, runJson, env, hooks, err });
       if (rv && rv.ok) {
         const blockers = Array.isArray(rv.verdict && rv.verdict.blocker) ? rv.verdict.blocker : [];
         if (blockers.length > 0) {
@@ -4010,7 +4037,7 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   let opts;
   try {
     // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
-    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : cmd === 'run' ? ['dry-run', 'json'] : []);
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : cmd === 'run' ? ['dry-run', 'json', 'init-only'] : []);
   } catch (e) {
     err.write(`${USAGE}\n${e.message}\n`);
     return 2;
