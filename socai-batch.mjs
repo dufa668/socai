@@ -554,7 +554,8 @@ export function loadRunRouting(role, { env = process.env, cwd, risk = null, runJ
  * - runner：`hooks.runAgent || socai-backends runAgent`（hooks 供测试/编排注入，真调路径= runAgent）；
  *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null })`
  *   （键必须是 timeoutMs——runAgent 只读 opts.timeoutMs，`timeout` 是死键；1h 防 600s 缺省杀长 executor）。
- * - 成功 → run-log spawn 事件（schema:2，origin:"batch"，role:"executor"，feature/backend/model/usage/duration_ms）；
+ * - 成功 → run-log spawn 事件（schema:2，origin:"batch"，role:"executor"，feature/backend/model/usage/duration_ms
+ *   + started_ts=起跑 ISO——事件 ts 是完成时刻（run-log 截秒），窗口计算须用 started_ts）；
  *   形状对齐 report 的 spawnRole（role:executor 归执行段窗口）。
  * - throw → 一律判 infra（ETIMEDOUT / 空 stderr / HARNESS_AUTH / 任何 spawn 失败）→ infra 事件
  *   （where:"spawn"，error=message）后 rethrow，`err.code = 'INFRA'`（原 code 保留在 message 之外不丢）。
@@ -578,6 +579,7 @@ export async function spawnFeature({ slug, entry, promptPath, worktree, cwd, run
   logEvent('spawn', {
     schema: 2, origin: 'batch', role: 'executor', feature: e.id, backend, model,
     usage: r && r.usage, duration_ms: Date.now() - started,
+    started_ts: new Date(started).toISOString(),
   }, { slug, cwd: worktree, env, err: process.stderr });
   return r && r.content;
 }
@@ -657,6 +659,7 @@ export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, 
   logEvent('spawn', {
     schema: 2, origin: 'batch', role: 'reviewer', feature: e.id, backend, model,
     usage: r && r.usage, duration_ms: Date.now() - started,
+    started_ts: new Date(started).toISOString(),
   }, { slug, cwd: repo, env, err });
   const verdict = parseReviewVerdict(r && r.content);
   const dir = path.join(ledger, '.socai', slug, '.review');
@@ -3119,6 +3122,12 @@ function spawnRole(e) {
   return 'executor';
 }
 
+/** spawn 窗起点：started_ts（真起跑 ISO）优先；旧事件缺 → 事件 ts（完成时刻，run-log 截秒）。 */
+function spawnStartTs(e) {
+  const v = Date.parse(e.started_ts);
+  return Number.isFinite(v) ? v : Date.parse(e.ts);
+}
+
 function distillLabel(finish) {
   const d = finish ? finish.distill : undefined;
   if (typeof d !== 'string' || d === '') return 'missing';
@@ -3197,6 +3206,7 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
   }
 
   // exec：executor spawn → 下一条 gate/review；run 无 spawn 事件 → batch_start → 下一条 gate/review（口径降级，标 exec_fallback）
+  // spawn 窗起点 = started_ts（真起跑；事件 ts 是完成时刻，run-log 截秒），旧事件缺 started_ts 回退 ts
   const spawns = events.filter((e) => e.type === 'spawn');
   let execMs = 0;
   const nextGateOrReview = (from) => events.find((x) => x.__i > from.__i && (x.type === 'gate' || x.type === 'review'));
@@ -3204,7 +3214,7 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
     for (const s of spawns) {
       if (spawnRole(s) !== 'executor') continue; // reviewer spawn 的窗口归 review
       const nx = nextGateOrReview(s);
-      if (nx) execMs += ts(nx) - ts(s);
+      if (nx) execMs += ts(nx) - spawnStartTs(s);
     }
   } else {
     for (const b of events) {
@@ -3271,11 +3281,14 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
   const speedup = wallMin !== null && wallMin > 0 && Number.isFinite(execMs) && execMs > 0
     ? round2(r1(execMs) / wallMin) // 加速比 = exec_min / wall_min（都用展示口径的舍入值，除零在上方拦死）
     : null;
-  // 最大并发 = executor spawn 区间的最大重叠数：duration_ms 优先（生产 spawnFeature 落盘）；
-  // 无 duration 回退 exec 窗近似口径（spawn → 下一条 gate/review）；两头都定不了端点的 spawn 不进重叠计算
+  // 最大并发 = executor spawn 区间的最大重叠数：窗起点 = started_ts 优先（事件 ts 是完成时刻，
+  // 旧口径 [ts, ts+duration] 会把整窗平移到完成之后——假重叠/假错开源）；无 duration 回退 exec 窗近似口径
+  // （spawn → 下一条 gate/review）；两头都定不了端点的 spawn 不进重叠计算。
+  // spawn_window：run 级窗基标注——任一 executor spawn 带可解析 started_ts → 'started_ts'，否则 'fallback'
+  const spawnWindow = execSpawns.some((s) => Number.isFinite(Date.parse(s.started_ts))) ? 'started_ts' : 'fallback';
   const concPoints = [];
   for (const s of execSpawns) {
-    const st = ts(s);
+    const st = spawnStartTs(s);
     let en = Number.isFinite(s.duration_ms) && s.duration_ms > 0 ? st + s.duration_ms : NaN;
     if (!Number.isFinite(en)) {
       const nx = nextGateOrReview(s);
@@ -3398,6 +3411,7 @@ export function computeRunMetrics(rawEvents, { env } = {}) {
     wall_min: wallMin,
     parallel_speedup: speedup,
     max_concurrency: maxConc,
+    spawn_window: spawnWindow,
     review_min: reviewMin,
     review_rounds: reviewRounds,
     review_unavailable: reviewUnavailable,
@@ -3536,7 +3550,7 @@ export function computeExecSection(events, { repo, env } = {}) {
       let startTs = Number.isFinite(prevEndTs) ? prevEndTs : runStartTs;
       for (let i = prevEndIdx + 1; i < first.__xi; i += 1) {
         const e = list[i];
-        if (e.type === 'spawn' && spawnRole(e) === 'executor') startTs = ts(e);
+        if (e.type === 'spawn' && spawnRole(e) === 'executor') startTs = spawnStartTs(e); // started_ts 优先（ts 是完成时刻）
       }
       let endTs = ts(last);
       if (commits) {
@@ -3845,8 +3859,8 @@ function reportMarkdown(runs, meta) {
     '## 口径（08 spec 修订版公式，schema:1→2 归一后计算）',
     '',
     '- total_min：run_start→run_finish 相邻事件间隔和；**>2h 的间隔拆 `gap_min` 不计工时**；无 run_finish → 到最后事件；`unfinished` = 无 run_finish 或 `status:aborted`（blocked 是机械循环自身停点，不算 unfinished）',
-    '- exec_min：Σ（executor spawn → 下一条 gate/review）；**run 无 spawn 事件 → 回退 batch_start → 下一条 gate/review**（`exec_fallback:true`，schema:1 旧 run 因此低估）；reviewer spawn 的窗口归 review',
-    '- wall_min/parallel_speedup/max_concurrency（并行面，三字段原子：**run 无 executor spawn → 三者全 null**）：wall = run_finish−run_start（缺 finish 取最后事件 ts）；加速比 = exec_min/wall_min 保留 2 位（wall≤0 或无 exec 窗 → null）；最大并发 = executor spawn 区间（`duration_ms` 优先，无则回退 spawn→下一条 gate/review 近似窗；端点定不了的 spawn 不计）的最大重叠数，同刻相接不算重叠',
+    '- exec_min：Σ（executor spawn 起点（`started_ts` 真起跑，缺则事件 ts——ts 是完成时刻）→ 下一条 gate/review）；**run 无 spawn 事件 → 回退 batch_start → 下一条 gate/review**（`exec_fallback:true`，schema:1 旧 run 因此低估）；reviewer spawn 的窗口归 review',
+    '- wall_min/parallel_speedup/max_concurrency（并行面，三字段原子：**run 无 executor spawn → 三者全 null**；run 级 `spawn_window` 标窗基 `started_ts`|`fallback`）：wall = run_finish−run_start（缺 finish 取最后事件 ts）；加速比 = exec_min/wall_min 保留 2 位（wall≤0 或无 exec 窗 → null）；最大并发 = executor spawn 区间（起点 `started_ts` 优先、`duration_ms` 收口；无 started_ts 回退事件 ts，无 duration 回退 spawn→下一条 gate/review 近似窗；端点定不了的 spawn 不计）的最大重叠数，同刻相接不算重叠',
     '- review_min：Σ（gate/fixer/reviewer-spawn → 连续 review 类事件，**含 review 类 infra**（infra where 命中 review），止于最后一条 review 类事件）；review_rounds = 有 verdict 的 review 事件（`started`/`unavailable` 不计）；`review_unavailable` 单列',
     '- fixer_min：Σ（fixer → 下一条 gate；无后续 gate = 未收敛不计）；fixer_rounds = fixer 事件数',
     '- human_stops：run_finish `blocked|aborted`=1、`done`=0、无 run_finish=1；stop_reason 见下',

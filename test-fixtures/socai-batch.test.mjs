@@ -4154,7 +4154,7 @@ const PAR_LIST = [
 test('run loop 并行: --parallel 2 → 波1 [a,b] spawn 区间重叠 + 波2 [c]（depends_on）；merge 序 a→b→c；report max_concurrency=2', async (t) => {
   const fx = mkRunFixture(t, { list: PAR_LIST });
   // 两 mock 各睡 1500ms：串行实现下 a/b 区间必然错开（间隔 > 窗宽）→ 断言红；
-  // 窗宽 ≥1.5s 还兜住 jsonl spawn 事件窗（ts 秒级截断 + duration_ms 端锚）在 report 口径下的重叠判
+  // 窗宽 ≥1.5s 还兜住 jsonl spawn 事件窗（started_ts 端锚，秒级截断/负载抖动不破重叠判）在 report 口径下的重叠判
   const hooks = mkLoopHooks(fx, PAR_LIST, { sleepMs: { 'par-a': 1500, 'par-b': 1500 } });
   const { code, out, err } = await runLoop(fx, hooks, { parallel: '2', json: true });
   assert.equal(code, 0, `err: ${err}\nout: ${out}`);
@@ -4177,12 +4177,17 @@ test('run loop 并行: --parallel 2 → 波1 [a,b] spawn 区间重叠 + 波2 [c]
   assert.match(progress, /wave=1 batch_base=[0-9a-f]{40} entries=par-a,par-b\n/);
   assert.match(progress, /wave=2 batch_base=[0-9a-f]{40} entries=par-c\n/);
 
-  // report 并行面：spawn 事件区间重叠 → max_concurrency=2（finish done 清指针 → 从 runs/ 枚举 runId）
+  // report 并行面：spawn 事件 started_ts 区间重叠 → max_concurrency=2（finish done 清指针 → 从 runs/ 枚举 runId）
   const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
   const spawns = readEvents(fx.logRoot, runId).filter((e) => e.type === 'spawn');
   assert.equal(spawns.length, 3, '恰 3 条 executor spawn 事件');
-  const win = Object.fromEntries(spawns.map((e) => [e.feature, { s: Date.parse(e.ts), e: Date.parse(e.ts) + e.duration_ms }]));
-  assert.ok(win['par-a'].s < win['par-b'].e && win['par-b'].s < win['par-a'].e, 'spawn 事件区间重叠');
+  assert.ok(spawns.every((e) => typeof e.started_ts === 'string' && Number.isFinite(Date.parse(e.started_ts))),
+    'spawn 事件带 started_ts（runner 起跑时刻，事件 ts 是完成时刻——区间判必须用 started_ts）');
+  // 窗 = [started_ts, started_ts+duration_ms]；ts+duration 是「完成时刻起算」假窗（负载下假红源），不再采用
+  const win = Object.fromEntries(spawns.map((e) => [e.feature, { s: Date.parse(e.started_ts), e: Date.parse(e.started_ts) + e.duration_ms }]));
+  assert.ok(win['par-a'].s < win['par-b'].e && win['par-b'].s < win['par-a'].e, 'spawn started_ts 区间重叠');
+  // mock t0/t1（runAgent 进出时刻）作交叉验证：事件窗与真执行窗同判重叠
+  assert.ok(by['par-a'].t0 < by['par-b'].t1 && by['par-b'].t0 < by['par-a'].t1);
   const rep = runBatch(['report', '--slug', 's', '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
   assert.equal(rep.status, 0, rep.stderr);
   const rj = JSON.parse(rep.stdout);

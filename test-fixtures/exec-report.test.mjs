@@ -523,3 +523,47 @@ test('report 并行面: 双 executor 重叠 spawn → wall_min 16 / exec_min 25 
     rmSync(logRoot, { recursive: true, force: true });
   }
 });
+
+test('exec-report: spawn 事件带 started_ts（生产形状 ts=完成时刻）→ 窗口 [started_ts, started_ts+duration]；run 级 spawn_window 标窗基（started_ts|fallback）', () => {
+  const logRoot = mkTmp('exec-report-startedts-');
+  // 生产形状（spawnFeature/reviewFeature 落盘）：ts = runner 完成时刻（run-log 截秒），started_ts = 起跑 ISO，
+  // duration_ms = 真耗时。旧口径 [ts, ts+duration] 是「完成时刻起算」假窗——按完成时刻平移了整个时长。
+  writeRun(logRoot, '20260610T000000Z-sts', [
+    [0, { slug: 'sts', type: 'run_start', schema: 2 }],
+    [10, { type: 'spawn', role: 'executor', started_ts: at(0), duration_ms: 10 * 60_000 }],
+    [10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }],
+    [15, { type: 'spawn', role: 'executor', started_ts: at(5), duration_ms: 10 * 60_000 }],
+    [16, { type: 'run_finish', status: 'done', reason: 'ok' }],
+    [20, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }],
+  ]);
+  // 旧事件（无 started_ts）：回退 [ts, ts+duration]——既有口径与数字必须原样保留
+  writeRun(logRoot, '20260610T010000Z-legacy', [
+    [0, { slug: 'legacy', type: 'run_start', schema: 2 }],
+    [0, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }],
+    [10, { type: 'gate', origin: 'batch', feature: 'f1', exit: 0, gates: [{ name: 'test_gate', exit: 0 }] }],
+    [5, { type: 'spawn', role: 'executor', duration_ms: 10 * 60_000 }],
+    [16, { type: 'run_finish', status: 'done', reason: 'ok' }],
+    [20, { type: 'review', origin: 'batch', feature: 'f1', verdict: 'APPROVE' }],
+  ]);
+  try {
+    const rs = runBatch(['--slug', 'sts', '--json'], logRoot);
+    assert.equal(rs.status, 0, rs.stderr);
+    const ms = JSON.parse(rs.stdout).runs[0];
+    assert.equal(ms.spawn_window, 'started_ts', 'spawn 事件带 started_ts → run 级窗基标 started_ts');
+    assert.equal(ms.exec_min, 25, `exec 窗起点取 started_ts：A 0→gate@10 = 10；B 5→review@20 = 15，实际 ${ms.exec_min}`);
+    assert.equal(ms.max_concurrency, 2, 'A[0,10] 与 B[5,15]（started_ts 区间）最大重叠 = 2');
+    assert.equal(ms.wall_min, 16, 'wall = run_finish−run_start = 16min（started_ts 不影响 wall）');
+    assert.equal(ms.parallel_speedup, 1.56, '加速比 = 25/16 保留 2 位');
+    assertNoBadNumbers(ms, 'sts');
+
+    const rl = runBatch(['--slug', 'legacy', '--json'], logRoot);
+    assert.equal(rl.status, 0, rl.stderr);
+    const ml = JSON.parse(rl.stdout).runs[0];
+    assert.equal(ml.spawn_window, 'fallback', '无 started_ts → 回退 [ts, ts+duration]，窗基标 fallback');
+    assert.equal(ml.exec_min, 25, '回退窗 exec 口径数字不变（A: gate@10−ts@0；B: review@20−ts@5）');
+    assert.equal(ml.max_concurrency, 2, '回退窗重叠判定不变（duration_ms 区间）');
+    assertNoBadNumbers(ml, 'legacy');
+  } finally {
+    rmSync(logRoot, { recursive: true, force: true });
+  }
+});
