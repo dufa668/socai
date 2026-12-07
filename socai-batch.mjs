@@ -2924,8 +2924,8 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit, '--'], { encoding: 'utf8', env }); // '--' 分隔：commit 不当 flag 解析
       if (cp.status !== 0) {
         const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
+        const unmerged = spawnSync('git', ['-C', cwd, 'ls-files', '-u'], { encoding: 'utf8', env }); // 未合并 index 探测必须在 --abort 之前——abort 清 index，之后查恒空（分类死码）
         spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
-        const unmerged = spawnSync('git', ['-C', cwd, 'ls-files', '-u'], { encoding: 'utf8', env });
         if (/conflict/i.test(msg) || (unmerged.status === 0 && unmerged.stdout.trim() !== '')) {
           rewindEntry(entry.id); // 翻回 passes:false——否则重跑被 readySet 排除 → 假 done（B2）
           return stop(`MERGE_CONFLICT:${entry.id}`);
@@ -2940,13 +2940,17 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       }
       // 查 3（pick 后树校验）：entry 的 whitelist 面 pick 后必须与 HEAD 相等——不等 = pick 前主仓
       // 同文件被并发写者/hook 动过（3-way 合了别人的改动），半合不算合：fail-closed STOP（worktree
-      // 留证人看；entry 留 passes:true，finish NOT_MERGED 兜底假 done）。按 whitelist 收窄：多 entry
+      // 留证人看）。entry 同 B2 翻回保重试——此处 pick 已成、patch-id 已在 HEAD，留 passes:true 时下轮
+      // finish 的 git cherry 查不出 NOT_MERGED → 树校验红被静默跳过直达假 done。按 whitelist 收窄：多 entry
       // 波 HEAD 已带别人改动，全树 diff 必误杀；无 whitelist 的 entry 自称全仓面 → 全树比。
       const wl = Array.isArray(fresh.whitelist) ? fresh.whitelist.filter((p) => typeof p === 'string' && p) : [];
       const treeDiff = wl.length > 0
         ? spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD', '--', ...wl], { encoding: 'utf8', env })
         : spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD'], { encoding: 'utf8', env });
-      if (treeDiff.status !== 0) return stop(`MERGE_VERIFY_FAILED:${entry.id}`);
+      if (treeDiff.status !== 0) {
+        rewindEntry(entry.id); // 翻回（B2）：重跑重驱动 entry（重 spawn / 重 pick / 树校验重过），不凭旧 pick 直通 done
+        return stop(`MERGE_VERIFY_FAILED:${entry.id}`);
+      }
     }
     logEvent('merge', {
       schema: 2,

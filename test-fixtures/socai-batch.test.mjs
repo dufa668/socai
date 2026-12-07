@@ -4541,6 +4541,82 @@ test('run loop: cherry-pick 非冲突失败（另一写者持 index.lock）→ �
   assert.deepEqual(git(fx.repo, ['log', '--format=%s']).stdout.trim().split('\n'), ['feat: loop-a', 'base'], '重试 pick 落主仓');
 });
 
+test('run loop: MERGE_VERIFY_FAILED 同 B2 翻回 passes:false——重跑重驱动 entry（重 spawn + 重 pick + 树校验重过），不凭旧 pick 直通 done', async (t) => {
+  // test_cmd 双条件（含 loop-a 且无 drift 标记）：base（无 loop-a）/ 半合态（含 drift 标记）必须红
+  // （FAIL_TO_PASS 假先行）、worktree 内容绿——半合态含 worktree 改动，单 contains 针会在重跑 base 上假绿
+  const list = [{
+    ...LOOP_LIST[0],
+    test_cmd: 'node -e "const c=require(\'fs\').readFileSync(\'a.ts\',\'utf8\');process.exit(c.includes(\'loop-a\')&&!c.includes(\'drift\')?0:1)"',
+  }];
+  const fx = mkRunFixture(t, { list });
+  // base 带 a.ts：entry 改行 1、drift 改行 5（相隔 ≥2 行——相邻行 3-way 必冲突，pick 根本到不了树校验）
+  writeFileSync(path.join(fx.repo, 'a.ts'), 'r0\nr1\nr2\nr3\nr4\n');
+  git(fx.repo, ['add', 'a.ts']);
+  git(fx.repo, ['commit', '-q', '-m', 'base a.ts']);
+  const hooks1 = mkLoopHooks(fx, list, {
+    drift: { entry: 'loop-a', file: 'a.ts', worktreeContent: 'loop-a-wt\nr1\nr2\nr3\nr4\n', mainContent: 'r0\nr1\nr2\nr3\nr4-drift\n' },
+  });
+  const r1 = await runLoop(fx, hooks1);
+  assert.equal(r1.code, 1, `err: ${r1.err}`);
+  assert.match(r1.err, /MERGE_VERIFY_FAILED/);
+  const flPath = path.join(fx.repo, '.socai', 's', 'feature_list.json');
+  const led1 = JSON.parse(readFileSync(flPath, 'utf8'));
+  assert.equal(led1[0].passes, false, '树校验红必须翻回——此处 pick 已成、patch-id 已在 HEAD，留 passes:true 时下轮 finish 的 git cherry 查不出 NOT_MERGED → 假 done');
+  assert.equal(led1[0].commit, undefined, '旧 commit 一并清（重跑重翻）');
+  // 处置后重跑：entry 必须重驱动——executor 重 spawn、重 pick、树校验重过 → 才许 done
+  const hooks2 = mkLoopHooks(fx, list);
+  const r2 = await runLoop(fx, hooks2, { json: true });
+  assert.equal(r2.code, 0, `err: ${r2.err}\nout: ${r2.out}`);
+  assert.ok(hooks2.calls.some((c) => c.id === 'loop-a'), '重跑必须重 spawn executor（不是凭 passes:true 跳过 entry 直达 done）');
+  assert.equal(readFileSync(path.join(fx.repo, 'a.ts'), 'utf8'), 'loop-a\n', '重跑重 pick 且树校验重过——半合态被重驱动收敛，不残留');
+  assert.equal(JSON.parse(r2.out.split('\n').filter(Boolean).pop()).status, 'done');
+});
+
+test('run loop: cherry-pick 冲突但报错文案无 conflict 字样（本地化/措辞漂移）→ abort 前查 ls-files -u 兜底分类 MERGE_CONFLICT，不误报 merge_failed', async (t) => {
+  const fx = mkRunFixture(t, { list: CONFLICT_LIST });
+  // git shim：透传一切调用，唯 cherry-pick 失败时把输出滤成首条不含 conflict 的 error 行（模拟非英文
+  // locale 的报错文案），盘上未合并 index 原样保留——分类必须走 ls-files -u（且必须在 --abort 之前
+  // 查：abort 清 index，之后查恒空 = 检测死码）
+  const shimDir = mkTmp('socai-git-shim-');
+  t.after(() => rmSync(shimDir, { recursive: true, force: true }));
+  const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+  assert.ok(realGit, '前置：解析到真 git 路径');
+  // shim 挂测试进程 PATH 前列——spawnSync 二进制按父进程 PATH 解析，只改 runRun 的 env 不生效（POSIX 实证）
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${shimDir}:${oldPath}`;
+  t.after(() => {
+    process.env.PATH = oldPath;
+  });
+  writeFileSync(
+    path.join(shimDir, 'git'),
+    [
+      '#!/bin/sh',
+      'sub="$1"; [ "$1" = "-C" ] && sub="$3"  # 调用形如 git -C <dir> cherry-pick …——跳过 -C 取子命令',
+      'if [ "$sub" = "cherry-pick" ]; then',
+      `  out=$("${realGit}" "$@" 2>&1); rc=$?`,
+      '  if [ $rc -ne 0 ]; then',
+      `    printf '%s\\n' "$(printf '%s\\n' "$out" | grep -iv conflict | grep '^error:' | head -1)"`,
+      '    exit $rc',
+      '  fi',
+      '  printf \'%s\\n\' "$out"',
+      '  exit 0',
+      'fi',
+      `exec "${realGit}" "$@"`,
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const hooks = mkLoopHooks(fx, CONFLICT_LIST, {
+    drift: { entry: 'loop-b', file: 'a.ts', worktreeContent: 'loop-b\n', mainContent: 'loop-b-main\n' },
+  });
+  const { code, out, err } = await runLoop(fx, hooks);
+  assert.equal(code, 1, `err: ${err}`);
+  assert.match(err, /MERGE_CONFLICT/, `输出无 conflict 字样也按未合并 index 分类为冲突（文案/locale 无关，fail-closed）\nerr: ${err}`);
+  const stop = JSON.parse(out.split('\n').filter(Boolean).pop());
+  assert.equal(stop.reason, 'MERGE_CONFLICT:loop-b');
+  assert.equal(git(fx.repo, ['status', '--porcelain']).stdout.trim(), '', 'abort 回滚后主仓树净');
+});
+
 // ---------- run loop review（run-loop-review-fixer）：verify 判 review / entry.risk:high → reviewFeature → review-done → blocker fixer → delta 复审 ----------
 // run 只按条件调 reviewFeature 并把 verdict 交 review-done（blocker 才修、disposition、unavailable 重试都在 review-done）；
 // 低风险（is-high-risk exit 1 且 risk 非 high）不审直接 merge；THEATER_RISK 只打 stderr 不阻塞。
