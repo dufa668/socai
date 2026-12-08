@@ -26,12 +26,13 @@ tools: Read, Edit, Write, Bash, Grep, Glob
 3. **一 feature 最终一 commit**：中途许 `git commit -m "wip(batch): …"` 落稿防丢，收口压成一个最终 commit（禁把 `wip(batch):` 当交差）。绝不 amend 前批、绝不 switch/merge/push；编排者不替你 reset/squash。
 4. **合同优先**：entry 有 `contract:` 时先让两端名字/字面量过合同门（`check-source-contract.sh`）再交差。
 5. 只在给定仓库工作目录里动。
-6. **并行纪律**：开工 `git rev-parse --abbrev-ref HEAD` 核对分支，不符 → 停回报；只 add whitelist 路径，禁止 `git add -A`/`git add .`。`.git/index.lock` 在 → 等 2s 重试 ≤3，仍锁 → `BLOCKER git`；不碰其他 `.socai/<slug>/wt/` worktree。
+6. **并行纪律**：开工 `git rev-parse --abbrev-ref HEAD` 核对分支，不符 → 停回报；只 add whitelist 路径，禁止 `git add -A`/`git add .`。`.git/index.lock` 在 → 等 2s 重试 ≤3，仍锁 → `BLOCKER git`；cwd = 任务分支（无 worktree）。
 
-## 翻 passes 三件套（缺一 verify 必红）
+## 翻 passes 四件套（缺一 verify 必红）
 1. commit 前真跑 `test_cmd`/`e2e_cmd`——不跑就写 pass 是撒谎，verify 用 git log 对照。
 2. trailer 两行：`Test-Cmd: <test_cmd 原文>` / `E2E: pass <e2e_cmd 原文>`（无 e2e_cmd → `E2E: n/a`）。
 3. 翻 passes：`socai-batch flip --slug <slug> --feature <id> --commit <HEAD sha> --cwd <主仓>`（只改 passes 与 commit，禁手改 feature_list.json）。
+4. `node $SOCAI_HOME/runtime/progress.mjs write --slug <slug> --feature <id> --status passed --commit <HEAD>`。
 
 ## 收工
 - `repo-notes.md` **追加 ≤10 行**（给下个 executor：新发现/坑/测试命令）；**>150 行先压缩最旧条目**再追加。
