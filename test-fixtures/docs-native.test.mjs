@@ -65,25 +65,25 @@ export function installViolations(install) {
   return out;
 }
 
-/** I-7 范围扫 wave_cmd：只许 ADR 历史叙述 / guide 历史叙述 / 复盘归档 / spec 条款自引；其余=wave4 待删清单（钉死防新增）。 */
+/** I-7 范围扫 wave_cmd（skill-md-lint 收窄）：只许 ADR 0003 / 复盘归档 / spec 自引与退役叙述；
+ *  socai-plan SKILL 被 protocol-baseline run.json 字段锚（wave_cmd）钉死 → PR followup 随锚改（pending 唯一项，防新增）。 */
 export function waveCmdViolations(hits) {
   const allow = [
-    /(^|\/)docs\/decisions\//,
-    /docs\/orchestration-run-.*\.md$/,
-    /(^|\/)docs\/socai-guide\.md$/,
-    /(^|\/)specs\/socai\/native-orchestration\.spec\.md$/,
+    /(^|\/)docs\/decisions\/0003-native-orchestration-decision-table\.md$/, // ADR 0003 历史叙述（收窄：其余 decision doc 不豁免）
+    /docs\/orchestration-run-.*\.md$/, // 复盘归档
+    /(^|\/)specs\/socai\/native-orchestration\.spec\.md$/, // 守卫 GWT 自引（Then grep -rn wave_cmd = 0）
+    /(^|\/)specs\/socai\/orchestration\.spec\.md$/, // 头注退役叙述（run 循环契约「已退役」标注行）
   ];
   const wave4Pending = new Set([
+    // protocol-baseline.test.mjs run.json 字段锚含 wave_cmd → 本批摘除必断锚（白名单外交织），PR followup 改锚后清
     '.claude/skills/socai-plan/SKILL.md',
-    'specs/socai/orchestration.spec.md',
-    'docs/socai-config-map.md',
   ]);
   const out = [];
   for (const [file] of hits) {
     const rel = file.replace(/^\.\//, '');
     if (allow.some((re) => re.test(rel))) continue;
     if (wave4Pending.has(rel)) continue;
-    out.push(`wave_cmd: ${rel} 不在允许集（ADR/guide 历史叙述/复盘/spec 自引/wave4 待删清单）`);
+    out.push(`wave_cmd: ${rel} 不在允许集（ADR 0003/复盘归档/spec 自引与退役叙述/socai-plan PR followup）`);
   }
   return out;
 }
@@ -217,5 +217,18 @@ test('变异：ADR 砍「否决」→ 红；install 砍 install-hooks 调用 / �
     waveCmdViolations([['docs/socai-config-map.md'], ['docs/brand-new.md']]).some((v) => v.includes('docs/brand-new.md')),
     '变异未红：新文件出现 wave_cmd 不报',
   );
+  assert.ok(
+    waveCmdViolations([['docs/decisions/0001-xxx.md']]).some((v) => v.includes('docs/decisions/0001-xxx.md')),
+    '变异未红：allow 未收窄（非 0003 的 decision doc 不该豁免）',
+  );
+  assert.ok(
+    waveCmdViolations([['docs/socai-guide.md']]).some((v) => v.includes('docs/socai-guide.md')),
+    '变异未红：guide 死豁免键未删（现行入口文档出现 wave_cmd 该报）',
+  );
   assert.deepEqual(waveCmdViolations([['docs/orchestration-run-20261207-repo-memory.md'], ['docs/decisions/0003-native-orchestration-decision-table.md']]), []);
+  assert.deepEqual(
+    waveCmdViolations([['specs/socai/orchestration.spec.md'], ['specs/socai/native-orchestration.spec.md'], ['.claude/skills/socai-plan/SKILL.md']]),
+    [],
+    'spec 自引/退役叙述/socai-plan（protocol-baseline 锚钉死）均放行',
+  );
 });

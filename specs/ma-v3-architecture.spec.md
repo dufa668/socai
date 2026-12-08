@@ -2,7 +2,8 @@
 
 > 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 
-> 目标架构 = **run 波循环执行 + spine 持久 + 机械 gate 自治**（行为契约 GWT）。
+> 目标架构 = **原生编排循环 + spine 持久 + 机械 gate 自治**。run 波循环执行已退役（ADR 0003）：
+> 本文件保留为 v3 run 循环的历史行为契约，现行口径见 `specs/socai/native-orchestration.spec.md`。
 > WHY 见 `docs/decisions/0001`；状态见 `AGENTS.md`。
 
 ## 设计目标与范围
@@ -10,7 +11,7 @@
 - 设计目标：v2 单 session 多顶 hat 的 context 复利由 subagent 隔离+spine+机械 gate 打破，价值锚点 = reliability；为什么见 `docs/decisions/0001`。
 - 范围：in = 计划会话+run（脚本编排者）+executor/reviewer backend+spine+机械 gate+risk escalation；out = v1 已否决项（见 `docs/decisions/0001`），不复活。
 
-### 执行层：run 波循环 + 外部 backend context 隔离
+### 执行层：run 波循环 + 外部 backend context 隔离（已退役——历史契约，现行 spawn 口径见 specs/socai/native-orchestration.spec.md）
 
 ```GWT
 Given 一个多批任务（≥3 批）
@@ -132,7 +133,7 @@ And 显式早停且第一关 2 维齐 → 不误报（第二关有意跳过）�
 | 批次大小 | `DIFF_TOO_LARGE` warning（socai-batch verify）+ socai-plan skill 自审『单批复杂度大应再拆』 |
 | Spec 同步 | `check-spec-sync.sh` + `feature-list.mjs`（risk:high 缺 spec_sync/whitelist 必拒） |
 | 范围清晰度 | `check-file-whitelist.sh`（越权源码必拒） |
-| 对抗式退出条件 | socai-attack 模式 2 + socai-batch finish 守卫 |
+| 对抗式退出条件 | socai-attack 模式 2 + 决策表停点（fixer_exhausted；finish 守卫随 run 循环退役，ADR 0003） |
 | 半完成态可发布 / 回滚边界 | 维度 5（不可逆/高危边界） |
 | Invariant/否决方案/现状拓扑/架构教条/40% 假定量 | 废止形式审查，实质内核并入维度 1 |
 

@@ -1,6 +1,6 @@
 # socai
 
-多 agent 薄编排，`/socai` 四步：计划会话拆五件套 → 校验 → `socai-batch run` 脚本波循环（spawn 外部 executor backend 写码 + 机械 gate + review）→ report。
+多 agent 薄编排，`/socai` 四步：计划会话拆五件套 → 校验 → 原生编排循环（会话按决策表 spawn executor 写码 + 机械 gate + review）→ report。
 
 价值不是「想得更深」，是「坏得更慢、能续命」。
 
@@ -25,7 +25,7 @@ git clone <repo> socai && cd socai && ./install.sh
 /socai <你的目标>
 ```
 
-`/socai` 四步一句：计划（`/socai-plan` 产五件套 + run.json）→ 校验（validator + doctor）→ 跑（`socai-batch run`，attended 用 `--max-waves 1`）→ 报告（`socai-batch report`）。
+`/socai` 四步一句：计划（`/socai-plan` 产五件套 + run.json）→ 校验（validator + doctor）→ 跑（原生编排循环，会话按决策表 spawn executor；无人值守 touch `.socai/<slug>/auto` 开 hook）→ 报告（`socai-batch report`）。循环口径见 [`specs/socai/native-orchestration.spec.md`](specs/socai/native-orchestration.spec.md)。
 
 方向未证 / 核心假设没验证（或 plan-review 第一关判 `SPIKE_REQUIRED`）→ 先敲 `/socai-spike <假设>` 证伪前置快速试错；目标明确的确定性任务不强制走 spike，直接 `/socai`。
 
@@ -58,14 +58,14 @@ git clone <repo> socai && cd socai && ./install.sh
 
 | 路径 | 角色 |
 |------|------|
-| `.claude/skills/socai/` | `/socai` 编排 skill（四步：计划 → 校验 → run → report） |
+| `.claude/skills/socai/` | `/socai` 编排 skill（四步：计划 → 校验 → 原生编排循环 → report） |
 | `.claude/skills/socai-plan/` | 计划 skill：拆维度 + 自审清单 |
 | `.claude/skills/socai-attack/` | 计划 review skill：两层 5 维 |
 | `.claude/skills/socai-spike/` | `/socai-spike` 证伪前置快速试错（方向未证专用；确定性任务不强制走 spike，直接 `/socai`） |
-| `.claude/agents/socai-executor.md` | executor 协议（run spawn 的外部 backend 套用） |
+| `.claude/agents/socai-executor.md` | executor 协议（循环 spawn 的子代理与外部 backend 套用） |
 | `.claude/agents/socai-reviewer.md` | 对抗 review subagent |
 | `socai-call.mjs` | `plan-review` / `diff-review` / `exec` / `verify` |
-| `socai-batch.mjs` | 机械 gate 记账 + 脚本编排者：plan-next / verify / review-done / run / finish / doctor / report |
+| `socai-batch.mjs` | 机械 gate 记账 + 机械件：plan-next / plan-revise / verify / review-done / flip / report / resume / anchor / doctor（run 循环退役，ADR 0003） |
 | `install.sh` | 全局安装（软链优先，失败则 copy） |
 
 ## 测试

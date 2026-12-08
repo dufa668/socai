@@ -59,7 +59,7 @@ Then 写入 knowledge（category=procedure, source=ai-inferred）并同步 knowl
 And node CLI 失败后 fallback 必须用文件路径（禁止再用已读空的 stdin）
 And 同一内容第二次 ingest 按 (owner, content_hash) 去重，stdout JSON 报 inserted=false
 And ingest 后 recall 同关键词能搜回该条目
-And ingest 可由 socai-batch `finish --distill=done` 流触发（mechanical-loop B4b cross-ref：finish 逐 lesson 文件调用本命令并计数；脚本缺失/单条失败由 finish 降级记 ingest_failed 不阻塞收口，本命令自身行为不变）
+And ingest 由会话 / 维护流手动触发（finish 机械触发随 run 循环退役，ADR 0003；脚本缺失或单条失败不再有 finish 侧降级记账，本命令自身行为不变）
 ```
 
 ## recall 输出通道（零渗漏 + 防污染）

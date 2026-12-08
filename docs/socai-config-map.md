@@ -63,7 +63,7 @@ v3 里计划会话（`/socai-plan`）写 `.socai/<slug>/` 五件套 + run.json�
 | `merge` | 三选一 `main` / `integration:<branch>` / `keep-branch` |
 | `executor` / `reviewer` | `{backend, model}` 路由（同 A 表 roles） |
 | `parallel` / `max_waves` | 波内并发（默认 1）/ 波数上限（0 = 不限） |
-| `wave_cmd` / `review_waves` | 波末全量门命令 / 阶段审查波号数组 |
+| ~~波末全量门命令 / 阶段审查波号数组~~ | 已随 run 波循环退役（ADR 0003）；socai-plan SKILL 仍产出该两字段，残留待 PR 改 |
 
 ---
 

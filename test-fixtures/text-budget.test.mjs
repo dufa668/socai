@@ -41,8 +41,8 @@ function padTo(prefix, n) {
 }
 const SKILL_9000 = padTo('---\ndescription: socai orchestration skill\n---\n\n# socai\n\n', 9000);
 
-test('BUDGETS 常量表：10 条预算键齐全，mode 全 fail（真仓达标零超限，回归即红）', () => {
-  assert.equal(BUDGETS.length, 10);
+test('BUDGETS 常量表：11 条预算键齐全，mode 全 fail（真仓达标零超限，回归即红）', () => {
+  assert.equal(BUDGETS.length, 11);
   for (const b of BUDGETS) {
     assert.equal(typeof b.key, 'string');
     assert.equal(typeof b.budget, 'number');
@@ -61,6 +61,7 @@ test('BUDGETS 常量表：10 条预算键齐全，mode 全 fail（真仓达标�
       'tier:2',
       'sum:specs',
       'path:.claude/skills/socai-run/references/gates/README.md',
+      'path:.claude/hooks/README.md',
     ],
   );
 });
@@ -208,6 +209,37 @@ test('真仓 gates/README.md 字节预算：≤2048B（ret-socai-run 退役后�
     readFileSync(path.join(repoRoot, '.claude/skills/socai-run/references/gates/README.md'), 'utf8'),
   );
   assert.ok(bytes <= 2048, `gates/README.md=${bytes}B 超预算 2048B`);
+});
+
+test('真仓预算锁：.claude/hooks/README.md ≤2048B，且 path 键实测真字节非 0（inventory 扫描域外 → 直读回落，防恒 0 假预算）', () => {
+  const KEY = 'path:.claude/hooks/README.md';
+  const b = BUDGETS.find((x) => x.key === KEY);
+  assert.ok(b, 'BUDGETS 缺 hooks README 键（no-ask-hook 批新增文件进预算）');
+  assert.equal(b.budget, 2048, 'hooks README 预算被改松');
+  const real = Buffer.byteLength(readFileSync(path.join(repoRoot, '.claude/hooks/README.md'), 'utf8'));
+  assert.ok(real > 0, '真仓 .claude/hooks/README.md 缺失或空文件');
+  assert.deepEqual(check(repoRoot, [b]), { ok: true, over: [] }, '真仓 hooks README 超预算');
+  // 假预算探针：阈值压到 real-1 必须爆出 bytes=real——键恒 0（inventory 不扫 hooks 又无回落）时这里 over 为空即红
+  const probe = check(repoRoot, [{ key: KEY, budget: real - 1, mode: 'fail' }]);
+  assert.deepEqual(
+    probe.over,
+    [{ key: KEY, bytes: real, budget: real - 1 }],
+    'path 键未实测到真字节（恒 0 假预算：metric 无直读回落）',
+  );
+});
+
+test('path 键直读回落：inventory 扫描域外的文件按真字节计，文件缺失按 0（与 path 键口径一致）', () => {
+  // .claude/hooks/ 不在 agent-text-inventory collect() 扫描域——预算键仍须量到真字节
+  const body = padTo('', 300);
+  const dir = makeFixture({ '.claude/hooks/README.md': body });
+  const b = { key: 'path:.claude/hooks/README.md', budget: 100, mode: 'fail' };
+  assert.deepEqual(
+    check(dir, [b]).over,
+    [{ key: b.key, bytes: 300, budget: 100 }],
+    '扫描域外文件未实测（恒 0 假预算）',
+  );
+  const miss = check(makeFixture({}), [b]);
+  assert.deepEqual(miss.over, [], '文件缺失应按 0（不超），不得抛错');
 });
 
 // --- pru-agents-md-descriptions：system prompt 常驻税红线（AGENTS ≤2K / 四 desc ≤400B / tier:0 ≤1.5K） ---

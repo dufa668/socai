@@ -567,3 +567,55 @@ test('L8 真文件扫描：protocol-baseline keep 注释 ≥15 且 gate 名不�
       .join('\n  ')}`,
   );
 });
+
+// L10 lint：退役 run 循环散文残留禁令（run-loop-retire 删 socai-batch run/finish 后的收口守卫）。
+// dispatch 剩 9 个机械件动词——面向「现在怎么跑」的入口文档再教读者 `socai-batch run` /
+// `--max-waves` / `socai-batch finish` / `finish --distill` 就是断链（命令不存在）。
+// 扫描集 = 现行入口文档（README / AGENTS / guide / config-map / bug-memory.spec）。
+// 不进扫描集：ma-v3 spec（v3 run 循环历史契约，头注已标退役指 ADR 0003）、socai-plan SKILL
+//   （残留被 protocol-baseline run.json 字段锚钉死，PR followup）、ADR 与 docs/orchestration-run-*.md
+//   （历史叙述）。run-log.sh 是活文件（socai-call plan-review/eval 仍用），不入禁词。
+// 豁免（行级）：含「退役」「ADR」的行——写退役事实本身合法（AGENTS 机械件行 / guide 动词表口径）。
+export const L10_RETIRED_RUN_TOKENS = ['socai-batch run', '--max-waves', 'socai-batch finish', 'finish --distill'];
+
+export function lintRetiredRunRefs(text, { file = '<inline>' } = {}) {
+  const hits = [];
+  text.split('\n').forEach((line, i) => {
+    if (/退役|ADR/.test(line)) return;
+    const tokens = L10_RETIRED_RUN_TOKENS.filter((t) => line.includes(t));
+    if (tokens.length) hits.push({ file, line: i + 1, tokens });
+  });
+  return hits;
+}
+
+export function l10ScanTargets() {
+  return ['README.md', 'AGENTS.md', 'docs/socai-guide.md', 'docs/socai-config-map.md', 'specs/socai/bug-memory.spec.md'];
+}
+
+test('L10 lint 函数：内联 fixture 抓 run/finish 退役命令引用；退役事实行与裸词放行', () => {
+  assert.deepEqual(
+    lintRetiredRunRefs('跑：`socai-batch run --slug S`（attended 用 --max-waves 1）\n').map((h) => h.tokens),
+    [['socai-batch run', '--max-waves']],
+    '同行两 token 各记',
+  );
+  assert.equal(lintRetiredRunRefs('ingest 由 socai-batch `finish --distill=done` 触发').length, 1, 'finish --distill 抓');
+  assert.deepEqual(
+    lintRetiredRunRefs('| `socai-batch` | 机械件：verify / flip / …（run 循环退役，ADR 0003） |'),
+    [],
+    '退役事实行（含退役/ADR）放行',
+  );
+  assert.deepEqual(lintRetiredRunRefs('`socai-batch report` 出日报；run-log.sh 是活文件'), [], '活命令与活文件名放行');
+});
+
+test('L10 真文件扫描：现行入口文档无退役 run/finish 命令引用', () => {
+  const violations = l10ScanTargets().flatMap((rel) => {
+    const abs = path.join(root, rel);
+    return lintRetiredRunRefs(readFileSync(abs, 'utf8'), { file: rel });
+  });
+  const detail = violations.map((v) => `${v.file}:${v.line} ${v.tokens.join(',')}`).join('\n  ');
+  assert.deepEqual(
+    violations,
+    [],
+    `退役 run 循环散文残留（现行口径：原生编排循环 + 机械件动词；见 specs/socai/native-orchestration.spec.md / ADR 0003）：\n  ${detail}`,
+  );
+});

@@ -2,7 +2,7 @@
 // 跑法：node --test test-fixtures/agent-text-inventory.test.mjs
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -341,4 +341,32 @@ test('真仓 smoke：collect(repoRoot) files 非空、total_bytes>0、四个 ski
     assert.equal(dead.disable_model_invocation, true);
     assert.equal(dead.tier, 2);
   }
+});
+
+// ---- 真仓扫描域缺口（已知项，钉死防假预算）----
+// .claude/hooks/ 在 collect() 扫描域外——hooks README 预算键（path:.claude/hooks/README.md ≤2048B）
+// 由 text-budget 的 path 直读回落兜住（scripts/text-budget.mjs metric：inventory 无此 path → statSync 实测）。
+// 若日后扩 collect() 扫描域到 hooks：同步收敛本断言 + text-budget 回落注释（metric 先查 inventory，
+// 不双计，但两口径漂移须有人盯）。
+test('真仓扫描域缺口：.claude/hooks/README.md 不在 collect() 域内，text-budget path 键仍实测真字节（≤2048B）', async () => {
+  const REL = '.claude/hooks/README.md';
+  const inv = collect(repoRoot);
+  assert.equal(
+    inv.files.some((f) => f.path === REL),
+    false,
+    'collect() 扫描域已扩到 .claude/hooks/——同步收敛本断言与 scripts/text-budget.mjs 直读回落注释',
+  );
+  const real = Buffer.byteLength(readFileSync(path.join(repoRoot, REL), 'utf8'));
+  assert.ok(real > 0, '真仓 .claude/hooks/README.md 缺失或空');
+  const { BUDGETS, check } = await import(path.join(repoRoot, 'scripts/text-budget.mjs'));
+  const b = BUDGETS.find((x) => x.key === `path:${REL}`);
+  assert.ok(b, 'text-budget BUDGETS 缺 hooks README 键（≤2048B）');
+  assert.equal(b.budget, 2048, 'hooks README 预算数字漂移');
+  // 假预算探针：阈值压到 real-1 必须爆出 bytes=real——键恒 0 即 inventory/回落双失效
+  const probe = check(repoRoot, [{ key: b.key, budget: real - 1, mode: 'fail' }]);
+  assert.deepEqual(
+    probe.over,
+    [{ key: b.key, bytes: real, budget: real - 1 }],
+    'path 键恒 0 = 假预算（inventory 不扫 hooks 且 text-budget 回落失效）',
+  );
 });

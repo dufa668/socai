@@ -31,13 +31,22 @@ export const BUDGETS = [
   { key: 'tier:2', budget: 20480, mode: 'fail' },
   { key: 'sum:specs', budget: 49152, mode: 'fail' }, // 40960→49152（native-auto 契约批：native-orchestration.spec.md 入 specs；机械 docs 预算，agent 三项不动）
   { key: 'path:.claude/skills/socai-run/references/gates/README.md', budget: 2048, mode: 'fail' },
+  { key: 'path:.claude/hooks/README.md', budget: 2048, mode: 'fail' }, // hook 速查表（no-ask-hook 批新增）；在 inventory 扫描域外 → metric 直读回落，防恒 0 假预算
 ];
 
 /** 单条预算键 → 当前字节值。未知键形按 0（不超）。 */
-function metric(key, inv) {
+function metric(key, inv, root) {
   if (key.startsWith('path:')) {
     const rel = key.slice(5);
-    return inv.files.find((f) => f.path === rel)?.bytes ?? 0;
+    const hit = inv.files.find((f) => f.path === rel);
+    if (hit) return hit.bytes;
+    // inventory 扫描域外的预算键（如 .claude/hooks/）：statSync 直读文件字节兜底——
+    // 键在表上而恒 0 是假预算。文件缺失按 0（不超），与 path 键「缺失按 0」口径一致。
+    try {
+      return statSync(path.join(root, rel)).size;
+    } catch {
+      return 0;
+    }
   }
   if (key === 'desc:max') return inv.files.reduce((mx, f) => Math.max(mx, f.description_bytes ?? 0), 0);
   if (key === 'tier:0') return inv.by_tier[0];
@@ -51,10 +60,10 @@ function metric(key, inv) {
 }
 
 /** 对 inventory 结果逐条对预算；超限（严格大于）进 over，顺序 = budgets 表顺序。 */
-function checkInventory(inv, budgets) {
+function checkInventory(inv, budgets, root = process.cwd()) {
   const over = [];
   for (const { key, budget } of budgets) {
-    const bytes = metric(key, inv);
+    const bytes = metric(key, inv, root);
     if (bytes > budget) over.push({ key, bytes, budget });
   }
   return { ok: over.length === 0, over };
@@ -62,7 +71,7 @@ function checkInventory(inv, budgets) {
 
 /** 预算检查入口：任意 root（不必是真仓）。budgets 缺省用 BUDGETS。 */
 export function check(root, budgets = BUDGETS) {
-  return checkInventory(collect(root), budgets);
+  return checkInventory(collect(root), budgets, root);
 }
 
 // ---- CLI ----
@@ -111,7 +120,7 @@ export function runCli(argv) {
     process.stderr.write(`${USAGE}\n空仓（无 agent-facing 文本）: ${root}\n`);
     return 2;
   }
-  const result = checkInventory(inv, BUDGETS);
+  const result = checkInventory(inv, BUDGETS, root);
   if (json) {
     process.stdout.write(JSON.stringify(result) + '\n');
     return result.ok || !fail ? 0 : 1;
