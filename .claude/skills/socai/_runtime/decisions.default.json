@@ -1,0 +1,289 @@
+{
+  "_comment": "native-auto run 级决策表（规划者定稿即合同，executor 原样拷贝为 _runtime/decisions.default.json）。停点枚举 SSOT：specs/socai/native-orchestration.spec.md「## 停点」5 类；停点 situation 用 stop:\"<类>\"，非停点无 stop 键。trigger 是**结构化**字段供 decisions.mjs classify 机械匹配（计划 review C2：正则互斥不成立——超时也 exit 1、blocker 非空 verdict 恒 CONCERNS）：classify(kind, attempt, blocker?, text?) 在同 kind 内按数组序取第一个满足 (trigger.attempt 缺省或 == attempt) ∧ (trigger.blocker 缺省或 == blocker) ∧ (trigger.text_any 缺省或任一关键字命中 text) 的 situation；无命中 → unknown-fallback。kind 由调用方按事件源给（verify 红 → gate_red；reviewer verdict 有 blocker → review_blocker；mtime 超时 → executor_stall；plan-revise 红 → plan_mismatch；spawn 失败 → infra_fail；cherry-pick 冲突 → merge_conflict；artifact 门红 → artifact_failed；fixer count ≥3 → fixer_exhausted）。recommended 恒 = options[0].id（I-3）。stall_timeout_min=15 取自复盘（b03 的 8.7h 空洞若 15min 检出，整 run 缩 8h）；e2e 覆盖为 2。",
+  "stall_timeout_min": 15,
+  "situations": [
+    {
+      "id": "gate-red-timeout-shape",
+      "trigger": {
+        "kind": "gate_red",
+        "text_any": [
+          "超时",
+          "timed out",
+          "Hook timed out",
+          "Test timed out",
+          "ETIMEDOUT",
+          "hung"
+        ]
+      },
+      "options": [
+        {
+          "id": "fix-gate-not-bypass",
+          "label": "取证（solo 复跑对照 + 盘基准）→ 若非真回归则修门/收窄映射面，不 --no-verify"
+        },
+        {
+          "id": "retry-once",
+          "label": "原样重试 1 次（并发 I/O 抖动假设）"
+        },
+        {
+          "id": "bypass-once",
+          "label": "--no-verify 单次绕过并把机械闸绿证据写进 commit body"
+        }
+      ],
+      "recommended": "fix-gate-not-bypass",
+      "rollback": "修门批次独立 commit（先红后绿），revert 该 commit 即回滚"
+    },
+    {
+      "id": "gate-red-real-regression",
+      "trigger": {
+        "kind": "gate_red"
+      },
+      "options": [
+        {
+          "id": "fixer-round",
+          "label": "spawn fixer 1 轮（复用 socai-executor，输入 = 红输出尾 300 行）"
+        },
+        {
+          "id": "skip-entry",
+          "label": "标记该 entry aborted，继续其余"
+        }
+      ],
+      "recommended": "fixer-round",
+      "rollback": "fixer 产出独立 commit；aborted 的 entry 可续跑"
+    },
+    {
+      "id": "review-blocker",
+      "trigger": {
+        "kind": "review_blocker",
+        "blocker": true
+      },
+      "options": [
+        {
+          "id": "fixer-from-verdict",
+          "label": "spawn fixer 修 blocker（≤3 轮，超 → fixer_exhausted 停点）"
+        },
+        {
+          "id": "carry-and-continue",
+          "label": "blocker 记 carry，继续下一批"
+        }
+      ],
+      "recommended": "fixer-from-verdict",
+      "rollback": "修复 commit 独立；verdict JSON 落 .review/ 可追溯"
+    },
+    {
+      "id": "review-concern",
+      "trigger": {
+        "kind": "review_blocker",
+        "blocker": false
+      },
+      "options": [
+        {
+          "id": "defer-log",
+          "label": "记 decisions.log + PR 正文「已知跟进」，继续"
+        },
+        {
+          "id": "fix-now",
+          "label": "立即 fixer"
+        }
+      ],
+      "recommended": "defer-log",
+      "rollback": "日志条目可审计；跟进项在 PR 可见"
+    },
+    {
+      "id": "executor-stall-first",
+      "trigger": {
+        "kind": "executor_stall",
+        "attempt": 1
+      },
+      "options": [
+        {
+          "id": "kill-restart-once",
+          "label": "TaskStop → progress write running(重置) → 从 feature_list 续跑该 entry 1 次"
+        },
+        {
+          "id": "wait-another-timeout",
+          "label": "再等一个 stall_timeout_min"
+        }
+      ],
+      "recommended": "kill-restart-once",
+      "rollback": "worktree 留证；重启从 HEAD 续，不丢已 commit 的 wip"
+    },
+    {
+      "id": "executor-stall-second",
+      "trigger": {
+        "kind": "executor_stall",
+        "attempt": 2
+      },
+      "options": [
+        {
+          "id": "stop-infra",
+          "label": "停点 infra_fails：留证退出，等人看盘/网络/模型"
+        },
+        {
+          "id": "restart-forever",
+          "label": "无限重启"
+        }
+      ],
+      "recommended": "stop-infra",
+      "rollback": "不适用（停点）",
+      "stop": "infra_fails"
+    },
+    {
+      "id": "plan-mismatch-whitelist",
+      "trigger": {
+        "kind": "plan_mismatch",
+        "text_any": [
+          "whitelist",
+          "file_whitelist"
+        ]
+      },
+      "options": [
+        {
+          "id": "plan-revise",
+          "label": "plan-revise 该 entry（扩 whitelist，每 entry ≤2 次）"
+        },
+        {
+          "id": "abort-entry",
+          "label": "aborted，交人分诊"
+        }
+      ],
+      "recommended": "plan-revise",
+      "rollback": "feature_list.orig.json 对照，plan-revise 有账"
+    },
+    {
+      "id": "plan-revise-exhausted",
+      "trigger": {
+        "kind": "plan_mismatch",
+        "text_any": [
+          "PLAN_REVISE_EXHAUSTED"
+        ]
+      },
+      "options": [
+        {
+          "id": "stop-plan",
+          "label": "停点 plan_revise_exhausted：计划预估错，人重拆"
+        },
+        {
+          "id": "force-continue",
+          "label": "强行继续"
+        }
+      ],
+      "recommended": "stop-plan",
+      "rollback": "不适用（停点）",
+      "stop": "plan_revise_exhausted"
+    },
+    {
+      "id": "infra-fail-once",
+      "trigger": {
+        "kind": "infra_fail",
+        "attempt": 1
+      },
+      "options": [
+        {
+          "id": "retry-once",
+          "label": "重试 1 次（退避 60s）"
+        },
+        {
+          "id": "stop-now",
+          "label": "立刻停点"
+        }
+      ],
+      "recommended": "retry-once",
+      "rollback": "重试幂等（worktree 幂等建）"
+    },
+    {
+      "id": "infra-fail-twice",
+      "trigger": {
+        "kind": "infra_fail",
+        "attempt": 2
+      },
+      "options": [
+        {
+          "id": "stop-infra",
+          "label": "停点 infra_fails：留证退出"
+        },
+        {
+          "id": "retry-forever",
+          "label": "无限重试"
+        }
+      ],
+      "recommended": "stop-infra",
+      "rollback": "不适用（停点）",
+      "stop": "infra_fails"
+    },
+    {
+      "id": "merge-conflict",
+      "trigger": {
+        "kind": "merge_conflict"
+      },
+      "options": [
+        {
+          "id": "stop-merge",
+          "label": "停点 merge_conflict：worktree 留证，人解冲突"
+        },
+        {
+          "id": "auto-resolve-ours",
+          "label": "自动 -X ours"
+        }
+      ],
+      "recommended": "stop-merge",
+      "rollback": "不适用（停点）",
+      "stop": "merge_conflict"
+    },
+    {
+      "id": "artifact-failed",
+      "trigger": {
+        "kind": "artifact_failed"
+      },
+      "options": [
+        {
+          "id": "stop-artifact",
+          "label": "停点 artifact_failed：产物验收失败，人看"
+        },
+        {
+          "id": "ignore-artifact",
+          "label": "忽略产物继续"
+        }
+      ],
+      "recommended": "stop-artifact",
+      "rollback": "不适用（停点）",
+      "stop": "artifact_failed"
+    },
+    {
+      "id": "fixer-exhausted",
+      "trigger": {
+        "kind": "fixer_exhausted"
+      },
+      "options": [
+        {
+          "id": "stop-fixer",
+          "label": "停点 fixer_exhausted：3 轮未修好，人看"
+        },
+        {
+          "id": "more-rounds",
+          "label": "继续加轮"
+        }
+      ],
+      "recommended": "stop-fixer",
+      "rollback": "不适用（停点）",
+      "stop": "fixer_exhausted"
+    },
+    {
+      "id": "unknown-fallback",
+      "trigger": {
+        "kind": "unknown"
+      },
+      "options": [
+        {
+          "id": "recommended-and-log",
+          "label": "自生成选项、取推荐项、记 decisions.log（含 alternatives），继续"
+        },
+        {
+          "id": "ask-human",
+          "label": "问人（被 hook 拦，不可选）"
+        }
+      ],
+      "recommended": "recommended-and-log",
+      "rollback": "日志含 rollback 字段；按一批一 commit 回滚"
+    }
+  ]
+}

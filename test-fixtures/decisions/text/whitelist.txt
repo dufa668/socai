@@ -1,0 +1,1 @@
+plan-revise 红：whitelist 外文件 scripts/foo.mjs 被改

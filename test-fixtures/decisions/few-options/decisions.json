@@ -1,0 +1,140 @@
+{
+ "stall_timeout_min": 15,
+ "situations": [
+  {
+   "id": "gate-red-timeout",
+   "trigger": {
+    "kind": "gate_red",
+    "text_any": [
+     "超时",
+     "timed out"
+    ]
+   },
+   "options": [
+    {
+     "id": "fix-gate",
+     "label": "修门"
+    }
+   ],
+   "recommended": "fix-gate",
+   "rollback": "修门 commit 独立可 revert"
+  },
+  {
+   "id": "stall-second-stop",
+   "trigger": {
+    "kind": "executor_stall",
+    "attempt": 2
+   },
+   "options": [
+    {
+     "id": "stop-infra",
+     "label": "停点"
+    },
+    {
+     "id": "restart",
+     "label": "重启"
+    }
+   ],
+   "recommended": "stop-infra",
+   "rollback": "留证退出",
+   "stop": "infra_fails"
+  },
+  {
+   "id": "plan-exhausted-stop",
+   "trigger": {
+    "kind": "plan_mismatch",
+    "text_any": [
+     "PLAN_REVISE_EXHAUSTED"
+    ]
+   },
+   "options": [
+    {
+     "id": "stop-plan",
+     "label": "停点"
+    },
+    {
+     "id": "force",
+     "label": "强推"
+    }
+   ],
+   "recommended": "stop-plan",
+   "rollback": "不适用",
+   "stop": "plan_revise_exhausted"
+  },
+  {
+   "id": "merge-stop",
+   "trigger": {
+    "kind": "merge_conflict"
+   },
+   "options": [
+    {
+     "id": "stop-merge",
+     "label": "停点"
+    },
+    {
+     "id": "ours",
+     "label": "-X ours"
+    }
+   ],
+   "recommended": "stop-merge",
+   "rollback": "不适用",
+   "stop": "merge_conflict"
+  },
+  {
+   "id": "artifact-stop",
+   "trigger": {
+    "kind": "artifact_failed"
+   },
+   "options": [
+    {
+     "id": "stop-artifact",
+     "label": "停点"
+    },
+    {
+     "id": "ignore",
+     "label": "忽略"
+    }
+   ],
+   "recommended": "stop-artifact",
+   "rollback": "不适用",
+   "stop": "artifact_failed"
+  },
+  {
+   "id": "fixer-stop",
+   "trigger": {
+    "kind": "fixer_exhausted"
+   },
+   "options": [
+    {
+     "id": "stop-fixer",
+     "label": "停点"
+    },
+    {
+     "id": "more",
+     "label": "加轮"
+    }
+   ],
+   "recommended": "stop-fixer",
+   "rollback": "不适用",
+   "stop": "fixer_exhausted"
+  },
+  {
+   "id": "unknown-fallback",
+   "trigger": {
+    "kind": "unknown"
+   },
+   "options": [
+    {
+     "id": "log-and-go",
+     "label": "记账续跑"
+    },
+    {
+     "id": "ask",
+     "label": "问人"
+    }
+   ],
+   "recommended": "log-and-go",
+   "rollback": "日志可审计"
+  }
+ ]
+}

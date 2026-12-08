@@ -1,0 +1,2 @@
+AssertionError: expected 2 to deeply equal 1
+  at test-fixtures/x.test.mjs:12:5
