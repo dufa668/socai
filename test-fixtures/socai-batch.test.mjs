@@ -384,6 +384,62 @@ test('plan-next: 五件套齐 + orig 同构 → 正常出 next（C3 不误伤合
   }
 });
 
+// ---------- plan-next × doctor × progress write（I8 豁免集与 progress.mjs 写集对齐） ----------
+
+test('doctor × plan-next: progress write 形态（status/finished_at 漂移）不算 tamper → doctor ok:true、plan-next 正常', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'c3d');
+  mkdirSync(sdir, { recursive: true });
+  writeScaffold(sdir);
+  chmodSync(path.join(sdir, 'init.sh'), 0o755); // doctor 查 4 要 x 位
+  // orig 留底 = flip 后形态（passes/commit 本就豁免）；当前 list 追加 progress.mjs write 回写的
+  // status/finished_at——除这两个新字段外零漂移，红了就说明豁免集没跟上 progress 写集（I-8 假红）。
+  const flipped = { ...C3_ENTRY, passes: true, commit: 'abc1234def' };
+  writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify([flipped]));
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify([
+    { ...flipped, status: 'passed', finished_at: '2026-12-08T12:00:00Z' },
+  ]));
+  try {
+    const d = runBatch(['doctor', '--slug', 'c3d', '--cwd', dir]);
+    assert.equal(d.status, 0, `doctor 不该假红: ${d.stderr}${d.stdout}`);
+    assert.deepEqual(JSON.parse(d.stdout.trimEnd()), { ok: true, issues: [] });
+    const r = runBatch(['plan-next', '--slug', 'c3d', '--cwd', dir]);
+    assert.equal(r.status, 0, `plan-next 不该假红: ${r.stderr}`);
+    assert.equal(JSON.parse(r.stdout).next, 'none', '全 passes → next:none（tamper 不再拦道）');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('doctor × plan-next: status/finished_at 豁免不放水——真字段（steps）被手改仍红', () => {
+  const dir = mkTmp('socai-batch-pn-');
+  const sdir = path.join(dir, '.socai', 'c3e');
+  mkdirSync(sdir, { recursive: true });
+  writeScaffold(sdir);
+  chmodSync(path.join(sdir, 'init.sh'), 0o755); // doctor 查 4 要 x 位
+  const flipped = { ...C3_ENTRY, passes: true, commit: 'abc1234def' };
+  writeFileSync(path.join(sdir, 'feature_list.orig.json'), JSON.stringify([flipped]));
+  // progress write 形态之外 steps 被偷换——豁免集扩大不得掩盖真篡改。
+  writeFileSync(path.join(sdir, 'feature_list.json'), JSON.stringify([
+    { ...flipped, steps: ['被偷换的步骤'], status: 'passed', finished_at: '2026-12-08T12:00:00Z' },
+  ]));
+  try {
+    const d = runBatch(['doctor', '--slug', 'c3e', '--cwd', dir]);
+    assert.equal(d.status, 1, `doctor 应仍红: ${d.stdout}`);
+    const hit = JSON.parse(d.stdout.trimEnd()).issues.find((i) => i.code === 'DOCTOR_TAMPERED');
+    assert.ok(hit, '有 DOCTOR_TAMPERED');
+    assert.match(hit.detail, /steps/, 'detail 指到真被改的字段');
+    assert.equal(hit.detail.split(': 被改动').length - 1, 1, '只列 steps 一项——status/finished_at 豁免不得混进 diff');
+    const r = runBatch(['plan-next', '--slug', 'c3e', '--cwd', dir]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /FEATURE_LIST_TAMPERED/);
+    assert.match(r.stderr, /steps/);
+    assert.equal(r.stderr.split(': 被改动').length - 1, 1, 'plan-next 同口径：diff 恰一项');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------- plan-next --ready-set（并行候选集：依赖满足 + 白名单两两无交集；wave 优先） ----------
 
 /** ready-set 固定 fixture：a/b 白名单相交、c 独立、d depends_on a、e 无 whitelist。 */

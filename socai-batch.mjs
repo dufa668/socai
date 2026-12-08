@@ -25,7 +25,7 @@
  *   node socai-batch.mjs verify --slug S --base <sha> --feature <id> [--batch N]
  *                               [--test-cmd "<cmd>"] [--gate-timeout 1200] [--cwd P]
  *     前置即 gate：tree_clean（脏树 → fixer）；wip_head 已降非阻塞 warn（0/105 实测零拦截，2026-12-03）。
- *     tamper 先于一切 eval（I8：对比 feature_list.orig.json，除 passes|commit 外字段）。
+ *     tamper 先于一切 eval（I8：对比 feature_list.orig.json，豁免集外字段）。
  *     B7 追加（gate 序列之后，fail-fast 不遮真因）：entry 存在时扫 `git log $base..HEAD --format=%B`
  *     非 plans/.socai/ 治理 commit 的 body——缺 `Test-Cmd:` trailer → fail `TRAILER_MISSING`；
  *     entry.e2e_cmd 存在而缺 `E2E: pass` → fail `E2E_MISSING`（查 range 不查 -1，编排者治理 commit
@@ -89,7 +89,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 import { appendRecord, readLog, unknownSituationId } from './.claude/skills/socai/_runtime/decisions-log.mjs';
-// run 循环退役（ADR 0003）：不再 import socai-backends（runAgent/spawn）/ socai-worktree（波内隔离）/
+// run 循环退役（ADR 0003）：不再 import socai-backends（runAgent/spawn）/ 波内 worktree 隔离 /
 // socai-call（diff-review 构造）——spawn/reviewer 归编排会话直接 Agent spawn。
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -392,8 +392,8 @@ export function paradigmHit(bugMemPath) {
  * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
  * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令。gate-summary 不在此（B2：verify 落盘
  * `.socai/<slug>/.review/<feature>.gate-summary.md`，next:review 时给 reviewer 消费），prompt 无占位。
- * worktree 流覆写（B1 worktree 契约）：branch=per-entry worktree 分支（socai/<slug>-<id>，与
- * socai-worktree.worktreeBranch 同源）；ledgerDir=主仓 .socai/<slug> 绝对路径——repo-notes 指主仓
+ * worktree 流覆写（B1 worktree 契约）：branch=per-entry worktree 分支（socai/<slug>-<id>，
+ * 与波内隔离时代的 worktreeBranch 同一命名规则）；ledgerDir=主仓 .socai/<slug> 绝对路径——repo-notes 指主仓
  * 正本（worktree 拷贝只读，追加才持久），并新增 `- ledger:` 行点名 feature_list.json：账本面在主仓
  * 是 executor「只在给定仓库工作目录里动」铁律的唯一 sanctioned 例外，prompt 不点名 executor 就只能
  * 猜（猜 = 违铁律停，或干脆翻不了）。init.sh 行保持 worktree 相对路径——开工仪式在 worktree 里跑
@@ -578,7 +578,7 @@ export function resolveRuntime(scriptName, cwd, env) {
 
 // ---------- verify：tamper（I8） ----------
 
-/** 对比 current 与 orig（按 id 对齐），除 passes|commit 外任何字段 diff → 问题清单。 */
+/** 对比 current 与 orig（按 id 对齐），除豁免集（passes|commit|status|finished_at）外任何字段 diff → 问题清单。 */
 export function tamperDiff(current, orig) {
   const issues = [];
   if (!Array.isArray(current) || !Array.isArray(orig)) return ['feature_list 顶层必须是数组'];
@@ -591,9 +591,10 @@ export function tamperDiff(current, orig) {
     if (!o) continue;
     const keys = new Set([...Object.keys(e), ...Object.keys(o)]);
     for (const k of keys) {
-      if (k === 'passes' || k === 'commit') continue; // I8：executor 只许翻 passes / 填 commit
+      // I8：executor 只许翻 passes / 填 commit；progress.mjs write 回写 status/finished_at——豁免集=写集
+      if (k === 'passes' || k === 'commit' || k === 'status' || k === 'finished_at') continue;
       if (JSON.stringify(e[k]) !== JSON.stringify(o[k])) {
-        issues.push(`${id}.${k}: 被改动（仅 passes|commit 许改）`);
+        issues.push(`${id}.${k}: 被改动（仅 passes|commit|status|finished_at 许改）`);
       }
     }
   }
@@ -1763,7 +1764,7 @@ export function runAnchor(opts, { env, out, err }) {
  * doctor（五件套六检查）：对 `.socai/<slug>/` 做只读体检，编排者开工/收口前跑一遍。
  *   1 五件套存在（逐个查）→ DOCTOR_MISSING:<文件名>
  *   2 feature_list.json 过 validateFeatureList({initial:false}) → DOCTOR_INVALID_LIST（detail 列 errors 前 3 条）
- *   3 orig vs 当前 list 过 tamperDiff（本就忽略 passes|commit）非空 → DOCTOR_TAMPERED
+ *   3 orig vs 当前 list 过 tamperDiff（本就忽略豁免集 passes|commit|status|finished_at）非空 → DOCTOR_TAMPERED
  *   4 init.sh 可执行（任一 x 位）→ DOCTOR_INIT_NOT_EXEC
  *   5 repo-notes.md ≤150 行（对齐 executor.md 契约；≤60 行为软性建议）→ DOCTOR_REPO_NOTES_TOO_LONG:<实际行数>
  *   6 00-master.md 禁批次表（(/^\|\s*(批次|[Bb]atch)\s*\|/ 命中——首列恰是「批次/Batch」才算表头，
