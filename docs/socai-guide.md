@@ -56,6 +56,7 @@ executor = config `roles.executor` 的外部 backend（`socai-backends.mjs` `EXT
 ```
 - 默认 **attended**：每批停问 y/n。说「放手跑 / auto」→ yes 闸门全跳；停点=上述六停点（:35 清单），不另问。
 - 硬约束：在**新窗口 / 新 session** 里敲 `/socai`（agent 类型只在 session 启动时加载）；挑中等偏大、需求有点模糊的真任务。
+- 并行度：`run.json` 的 `disk_profile: slow|fast`（基准 `bash scripts/disk-bench.sh`：find 3000 文件计时 >8s → slow，失败亦 slow）；当前编排 parallel 恒 1——慢盘并行是负资产（2026-12-07 复盘实证），并行是另立项，基准命令留此备查。
 
 ### 跨项目用 — 跑 install.sh
 ```bash
