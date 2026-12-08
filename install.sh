@@ -139,6 +139,16 @@ install_runtime() {
   fi
 }
 
+install_hooks() {
+  # no-ask hook 用户级注册（~/.claude/settings.json，幂等）；目标仓生效开关 = 标记文件 .socai/<slug>/auto
+  echo "--- hooks ---"
+  if command -v node >/dev/null 2>&1; then
+    node "$REPO/scripts/install-hooks.mjs"
+  else
+    echo "  ⚠ node 不在 PATH，跳过 hook 注册（手动: node $REPO/scripts/install-hooks.mjs）"
+  fi
+}
+
 install_skills_into() {
   dest_root=$1
   mkdir -p "$dest_root"
@@ -330,6 +340,7 @@ fi
 echo "=== 安装 socai（source: $REPO  host=${HOSTS}）==="
 echo "--- runtime ---"
 install_runtime
+install_hooks
 
 if [ "$HOSTS" = "all" ]; then
   install_cursor
