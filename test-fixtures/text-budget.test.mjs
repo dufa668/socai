@@ -278,13 +278,15 @@ test('真仓预算锁：tier:2（休眠 skill 正文+references 合计）≤2048
   assert.ok(bytes <= 20480, `tier:2=${bytes}B 超预算 20480B`);
 });
 
-test('真仓预算锁：sum:specs（specs/**/*.md 合计）≤40960B + SSOT 数字未松绑', async () => {
-  assert.equal(BUDGETS.find((b) => b.key === 'sum:specs').budget, 40960, 'BUDGETS 的 sum:specs 预算被改松');
+test('真仓预算锁：sum:specs（specs/**/*.md 合计）≤49152B + SSOT 数字未松绑', async () => {
+  // 40960→49152（native-auto wave1 契约批）：native-orchestration.spec.md 入 specs 后仅 1B 余量必爆；
+  // 机械 docs 预算，agent 三项（executor 3072/reviewer 6144/SKILL 2560）不动。
+  assert.equal(BUDGETS.find((b) => b.key === 'sum:specs').budget, 49152, 'BUDGETS 的 sum:specs 预算被改松');
   const { collect } = await import(path.join(repoRoot, 'scripts/agent-text-inventory.mjs'));
   const bytes = collect(repoRoot).files
     .filter((f) => /^specs\/.*\.md$/.test(f.path))
     .reduce((s, f) => s + f.bytes, 0);
-  assert.ok(bytes <= 40960, `sum:specs=${bytes}B 超预算 40960B`);
+  assert.ok(bytes <= 49152, `sum:specs=${bytes}B 超预算 49152B`);
 });
 
 test('真仓预算锁：gates/README.md ≤2048B（经 inventory 口径）+ SSOT 数字未松绑', async () => {

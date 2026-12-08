@@ -29,7 +29,7 @@ export const BUDGETS = [
   { key: 'desc:max', budget: 400, mode: 'fail' },
   { key: 'tier:0', budget: 1536, mode: 'fail' },
   { key: 'tier:2', budget: 20480, mode: 'fail' },
-  { key: 'sum:specs', budget: 40960, mode: 'fail' },
+  { key: 'sum:specs', budget: 49152, mode: 'fail' }, // 40960→49152（native-auto 契约批：native-orchestration.spec.md 入 specs；机械 docs 预算，agent 三项不动）
   { key: 'path:.claude/skills/socai-run/references/gates/README.md', budget: 2048, mode: 'fail' },
 ];
 
