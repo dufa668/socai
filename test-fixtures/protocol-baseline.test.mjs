@@ -36,13 +36,20 @@ test('SKILL: merge target 三选一锚点齐全 + 收口由人（squash 不自�
   assert.match(SKILL, /squash 由人/, '缺「squash 由人」条文');
 });
 
-// keep: 停点是 run exit 1 后的人处理口径（判断纪律；fixer_exhausted 全 token 形态过 L8 边界）
-test('SKILL: 停点节 = fixer_exhausted / 产物验收失败 / infra_fails≥2 / MERGE_CONFLICT', () => {
-  assert.match(SKILL, /## 停点（run exit 1，人处理后再 run）/, '缺停点节标题');
-  assert.ok(SKILL.includes('fixer_exhausted:gate'), '停点缺 fixer_exhausted');
-  assert.match(SKILL, /产物验收失败/, '停点缺产物验收失败');
-  assert.match(SKILL, /infra_fails≥2/, '停点缺 infra_fails≥2');
-  assert.match(SKILL, /MERGE_CONFLICT/, '停点缺 MERGE_CONFLICT');
+// keep: 停点节是停点白名单的人读镜像（SSOT=native-orchestration spec「## 停点」5 类；oracle=决策表 stop 集合）
+test('SKILL: 停点节 = 决策表 stop 集合（恰好 5 类，run-loop 旧停点措辞退役）', () => {
+  const table = JSON.parse(readFileSync(path.join(root, '.claude/skills/socai/_runtime/decisions.default.json'), 'utf8'));
+  const stopSet = [...new Set(table.situations.filter((s) => s.stop).map((s) => s.stop))].sort();
+  assert.deepEqual(
+    stopSet,
+    ['artifact_failed', 'fixer_exhausted', 'infra_fails', 'merge_conflict', 'plan_revise_exhausted'],
+    '决策表 stop 集合应为 spec I-4 的 5 类',
+  );
+  assert.match(SKILL, /## 停点（恰好 5 类/, '缺停点节标题');
+  for (const s of stopSet) {
+    assert.ok(SKILL.includes(s), `SKILL 停点节缺 ${s}`);
+  }
+  assert.ok(!/run exit 1，人处理后再 run/.test(SKILL), '旧停点节「run exit 1，人处理后再 run」应退役（run 循环已退役，ADR 0003）');
 });
 
 // keep: 反向锚防回潮
@@ -255,12 +262,14 @@ test('B3: /socai SKILL 分流锚（Scout 锚退役）', () => {
   assert.match(SKILL, /\/socai-spike/, '缺 spike 分流提示');
 });
 
-// keep: 四步脚本口径是本 skill 的存在理由（防编排散文回潮；宿主表/循环四动词由 run 自己跑）
-test('SKILL: 四步脚本口径——socai-batch run / --max-waves 在，宿主表 / 循环四动词散文退役', () => {
-  assert.match(SKILL, /socai-batch run/, '缺 socai-batch run 命令锚点');
-  assert.match(SKILL, /--max-waves/, '缺 --max-waves 锚点');
-  assert.ok(!SKILL.includes('宿主'), '宿主 spawn 表应已退役（run 自己 spawn）');
-  assert.ok(!SKILL.includes('plan-next'), '循环四动词应已退役（run 自己跑循环）');
+// keep: 原生编排口径是本 skill 的存在理由（防 run 循环散文回潮；循环由会话按决策表跑，ADR 0003）
+test('SKILL: 原生编排口径——四步原生循环在，socai-batch run / --max-waves 散文退役', () => {
+  assert.match(SKILL, /原生循环/, '缺原生循环锚点');
+  assert.match(SKILL, /progress write/, '缺每批 progress 回写锚点');
+  assert.match(SKILL, /decisions\.mjs validate/, '缺决策表 validate 锚点');
+  assert.ok(!SKILL.includes('socai-batch run'), 'run 循环已退役——SKILL 不得再含 socai-batch run 命令锚（ADR 0003）');
+  assert.ok(!SKILL.includes('--max-waves'), 'run 循环已退役——SKILL 不得再含 --max-waves');
+  assert.ok(!SKILL.includes('宿主'), '宿主 spawn 表应已退役（会话直接 Agent spawn）');
 });
 
 // keep: orch spec 证伪前后取舍 GWT 存在性锚——分流后仍是 SSOT 的一部分，节被删即证伪轨契约静默丢失

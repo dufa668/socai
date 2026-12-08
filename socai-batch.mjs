@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 /**
- * socai-batch — mechanical-loop B3/B4：批循环机械记账（plan-next / verify / review-done / finish）。
- * 零依赖 node 内建。**不 spawn 任何 agent**（铁律：finish 的 distill 只 prepare，spawn 归编排者）。
+ * socai-batch — 原生编排的机械记账件（plan-next / verify / review-done / report / resume / anchor /
+ * doctor / flip）。run 波循环与 finish 守卫已退役（ADR 0003，契约归 native-orchestration.spec.md）。
+ * 零依赖 node 内建。**不 spawn 任何 agent**（spawn/fixer/蒸馏归编排会话，SKILL.md 承策略）。
  *
  * 把「编排者 LLM 读协议做记账」换成脚本：选下一个 feature、跑 gate、判风险、消费 review verdict、
- * 收尾守卫、写 schema:2 事件。决策永远在 stdout 单行 JSON 的 `next` 字段里，编排者只读它。
+ * 落决策账本。决策永远在 stdout 单行 JSON 的 `next` 字段里，编排者只读它。
  *
  * 用法：
  *   node socai-batch.mjs plan-next --slug S [--cwd P]
@@ -35,7 +36,7 @@
  *     gate 目录解析：`$SOCAI_HOME/gates/` 优先；用仓内副本前 grep LT_DIFF_BASE（旧 vendored gate 对
  *     已 commit diff 假绿，lesson socai-whitelist-committed-diff），否则记 gate_skipped:<name> 跳过。
  *     is-high-risk exit 2 = gate 错误（fail）；>300 行为补充信号。
- *     决策 → 自己 append gate / fixer 事件（run-log.sh，schema:2，origin:"batch"，feature 走 --json payload）。
+ *     决策 → 红 gate / fixer 封顶行落 decisions.log（event=gate|fixer，situation=classify 语义）。
  *     B2 真值闭环：next:"review" 时自动落盘 `.socai/<slug>/.review/<feature>.gate-summary.md`（已绿 gate
  *     及耗时 / diff 行数文件数 / risk.rule / warnings）且 stdout 带 `gate_summary_path`；fixer/next 不写不带。
  *
@@ -44,23 +45,13 @@
  *     reviewer 交卷后的机械消费（B4a，I5 blocker-only）。verdict 来源：
  *     `--verdict-file`（默认 `.socai/S/.review/<feature>.json`，reviewer 按 B1 协议 Bash 落盘）
  *     > `--verdict-json`（attended 兜底；文件缺失或解析失败时回落）> 解析失败 → review_unavailable。
- *     决策表：blocker>0 → fixer 事件 reason=blocker:<ids>（review 类 attempts 真源 = jsonl blocker:* 计数，
+ *     决策表：blocker>0 → decisions.log fixer 行 reason=blocker:<ids>（review 类 attempts 真源 = fixer 决策行计数，
  *     >3 → STOP fixer_exhausted:review）；concern disposition（fix-now → carry `- [ ]` / defer → `- [~]` / accept → 只进事件）
  *     → next；APPROVE → next。review_unavailable（I12）不计 infra_fails：第 1 次 → review_retry（全量），
  *     第 2 次 → carry 追加 `⚠️ review_unavailable <feature>` + next（不 STOP）。
- *     自己 append review 事件（schema:2：verdict/blocker/concern/nit/topics≤5/delta/reviewer）+
+ *     自己 append review 行（decisions.log，event=review，situation=review-done：chose=verdict、
+ *     because=reason|next:…，head 锚本轮回看 head 供 verify delta_base）+
  *     progress.md 镜像一行 + `.socai/S/carry.md`。stdout：{next, attempts, carry_count, reason?}。
- *
- *   node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]
- *                               [--distill=prepare|skip|done] [--accept-unreviewed] [--json '{…}'] [--cwd P]
- *     收尾守卫（B4b，I4）。done 四前置（任一不满足 → exit 1 列出哪条）：全 feature passes:true；
- *     每 feature ≥1 条 gate 事件且最后一条 pass 且 head==entry.commit（否则 NO_GATE_EVENT/HEAD_MISMATCH）；
- *     carry 无 `- [ ]`（`[~]` 合法；`⚠️ review_unavailable` 行需 --accept-unreviewed）；无未收敛 fixer。
- *     blocked|aborted 无前置但 --reason 必填。distill 三段式：prepare（默认）机械判定 required/skipped_clean，
- *     required 时拼 distill prompt 落 `.socai/S/distill.prompt.md` 并返回 next:"distill"（**不收口不 spawn**）；
- *     done 扫 lessons 新文件 → bug-memory.sh ingest → 计数；skip 显式跳过。3 条 lesson 防回归断言机械检查
- *     进 run_finish 的 lesson_assertions（违规必须出现、不阻塞）。最终调 run-log.sh finish --json
- *     必带 {reason, distill, carry_open, attempts_total, features_total, features_passed, unreviewed}。
  *
  *   node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]
  *     eval 度量（B8）：读 $SOCAI_LOG_ROOT/runs/*.jsonl 算 9 指标出表，对照 docs/socai-eval-baseline.md。
@@ -91,16 +82,15 @@
  */
 import { spawnSync } from 'node:child_process';
 import {
-  appendFileSync, chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
+  appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync,
 } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 import { appendRecord, readLog, unknownSituationId } from './.claude/skills/socai/_runtime/decisions-log.mjs';
-import { runAgent, backendFamily } from './socai-backends.mjs';
-import { setupWorktree, teardownWorktree, listWorktrees, worktreeBranch } from './socai-worktree.mjs';
-import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff, loadRouting } from './socai-call.mjs';
+// run 循环退役（ADR 0003）：不再 import socai-backends（runAgent/spawn）/ socai-worktree（波内隔离）/
+// socai-call（diff-review 构造）——spawn/reviewer 归编排会话直接 Agent spawn。
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -116,30 +106,18 @@ const USAGE = [
   '      node socai-batch.mjs review-done --slug S --feature <id> [--verdict-file <path>]',
   '                                       [--verdict-json \'<json>\'] [--reviewer <id>] [--batch N] [--cwd P]',
   '                                       [--repo P]（git rev-parse 在 P=worktree 跑；.socai/<slug>/ 仍从主仓解析）',
-  '      node socai-batch.mjs finish --slug S [--status done|blocked|aborted] [--reason T]',
-  '                                  [--distill=prepare|skip|done] [--accept-unreviewed] [--json \'{…}\'] [--cwd P]',
   '  verify 内置 gate（任一红 → next:"fixer"，gate 类封顶 3）：tree_clean / test_gate(FAIL_TO_PASS) /',
   '    tamper(FEATURE_LIST_TAMPERED，对比 feature_list.orig.json) / file_whitelist / spec_sync /',
   '    source_contract / contract_change / wip_head(warn 非阻塞) / E2E_MISSING / TRAILER_MISSING /',
   '    PASSES_NOT_FLIPPED（扫 base..HEAD commit body，排除 plans/ .socai/ 治理 commit）/ is-high-risk（exit 0 → next:"review"）',
-  '  finish done 守卫（任一不满足 → exit 1 列明细，拒绝撒谎）：passes 未全翻 / NO_GATE_EVENT /',
-  '    HEAD_MISMATCH / carry "- [ ]"（"- [~]" defer 合法；⚠️ review_unavailable 行需 --accept-unreviewed）/ FIXER_UNRESOLVED',
   '      node socai-batch.mjs resume --slug S [--cwd P]   （烂尾恢复状态卡，≤40 行，只读）',
   '      node socai-batch.mjs anchor --slug S [--cwd P]   （每批 goal/非目标/invariants 锚定卡，≤20 行，只读）',
   '      node socai-batch.mjs doctor --slug S [--cwd P]   （五件套六检查，只读，stdout 单行 JSON）',
   '      node socai-batch.mjs flip --slug S --feature <id> --commit <sha> [--cwd P]',
   '        （B1：executor 收工翻 passes/commit 的唯一写入口——进程间锁串行 RMW + rename 原子替换，',
   '      node socai-batch.mjs report [--run <id> | --slug <slug> | --all | --last N] [--json]',
-  '      node socai-batch.mjs run --slug S [--from <dir>] [--goal T] [--mode auto|attended]',
-  '                               [--parallel N] [--max-waves N] [--dry-run] [--init-only] [--json] [--cwd P]',
-  '    脚本化编排初始化段（run-init）：--from 拷五件套（00-master/feature_list/init.sh/repo-notes/run.json',
-  '    + orig 字节副本 + init.sh 可执行；目标 list 已存在则跳过）→ doctor 六检查（红 → exit 2）→ run-log start',
-  '    （goal 必填；current/<slug> 已有指针不重复 start）→ 分支 socai/<slug>（脏树按 run.json.baseline：',
-  '    clean-cut 拒 exit 1 / reuse-head 照切 / wip-anchor-then-branch 先 anchor commit；merge 收口由人）。',
-  '    run.json 另读 wave_cmd / review_waves（波末 checkpoint 消费）。--dry-run 只出 ready-set 预览',
-  '    {next:[ids],remaining,waves:"preview"}：不 start / 不切分支 / 零模型调用。--init-only 跑完初始化段',
-  '    （from/doctor/start/分支）后 stdout 单行 init JSON 即 exit 0，不进波循环。本段不 spawn 不 verify。',
-  '    --parallel≥2 时收工翻账本禁手改（无锁 RMW 丢更新/半文件读）——只许走 flip。',
+  '    （run 波循环 / finish 守卫已退役——ADR 0003：波循环、worktree/cherry-pick、distill 触发归原生编排会话，',
+  '    契约见 specs/socai/native-orchestration.spec.md；终绿真值归 flip + progress write。）',
 ].join('\n');
 
 const TAIL_MAX = 20;
@@ -179,17 +157,15 @@ const FLAG_KEYS = new Set([
   'ready-set', 'max', // plan-next --ready-set [--max N]（并行候选集）
   'whitelist', 'spec-sync-exempt', // plan-revise（whitelist 逗号分隔多文件）
   'verdict-file', 'verdict-json', 'reviewer', // review-done (B4a)
-  'status', 'reason', 'distill', 'json', 'accept-unreviewed', // finish (B4b)
-  'run', 'all', 'last', // report (B8)
-  'parallel', 'max-waves', 'from', 'goal', 'mode', 'dry-run', 'init-only', // run (run-init：脚本化编排初始化段)
+  'json', // report（经 extraBool 注入为布尔；--json 取值形态已随 finish 退役）
+  'run', 'all', 'last', // report legacy 路径（B8；jsonl 只读）
   'commit', // flip（B1：并发安全翻 passes，executor 收工唯一写入口）
 ]);
-const BOOL_FLAGS = new Set(['accept-unreviewed']); // finish: 显式接受未审收口
+const BOOL_FLAGS = new Set([]);
 
 /**
- * `--key value` 成对解析；布尔 flag（--accept-unreviewed；report 的 --json/--all 经 extraBool 注入，
- * 不与 finish 取值的 --json 冲突）不带值；`--key=value` 等号形式（如 --distill=prepare）也认。
- * 未知 flag / 缺值 → 抛用法错。
+ * `--key value` 成对解析；布尔 flag（report 的 --json/--all 经 extraBool 注入）不带值；
+ * `--key=value` 等号形式也认。未知 flag / 缺值 → 抛用法错。
  */
 export function parseFlags(rest, extraBool = []) {
   const boolFlags = extraBool.length > 0 ? new Set([...BOOL_FLAGS, ...extraBool]) : BOOL_FLAGS;
@@ -330,9 +306,9 @@ function writeListAtomic(flPath, data) {
 }
 
 /**
- * flipEntry（executor 收工翻 passes/commit 的机械入口，--parallel 并发安全）。executor 按 prompt
+ * flipEntry（executor 收工翻 passes/commit 的机械入口，进程间锁并发安全）。executor 按 prompt
  * 的 `- ledger:` 行契约跑 `socai-batch flip --slug S --feature <id> --commit <HEAD sha> --cwd <主仓>`；
- * run 侧 rewindEntry 同锁同写路径。只动 passes/commit 两字段（I8）；同 commit 重翻幂等不重写。
+ * 只动 passes/commit 两字段（I8）；同 commit 重翻幂等不重写。
  * 返回 exit code：0 成功 / 2 用法错（commit 非 sha、entry 不在、账本缺/坏）/ 1 等锁超时。
  */
 export function flipEntry(opts, { out = process.stdout, err = process.stderr } = {}) {
@@ -412,7 +388,7 @@ export function paradigmHit(bugMemPath) {
 
 /**
  * spawn prompt（B7）：编排者 spawn executor 时直接引用的文件内容。
- * **首行 `risk: high|low`、次行 `tags: …`**——外部模式 socai-backends.mjs 的 extractRiskField
+ * **首行 `risk: high|low`、次行 `tags: …`**——外部模式（socai-routing.mjs 的 extractRiskField）
  * 只认 `^risk:` 行，JSON entry 里的 risk 选不到 executor_high_risk（review #16①）。
  * 之后 entry 全文 + repo-notes/init.sh 路径 + 验收命令。gate-summary 不在此（B2：verify 落盘
  * `.socai/<slug>/.review/<feature>.gate-summary.md`，next:review 时给 reviewer 消费），prompt 无占位。
@@ -460,216 +436,6 @@ export function buildSpawnPrompt(slug, entry, { cwd, paradigmReview = false, bra
   return lines.join('\n');
 }
 
-/**
- * fixer spawn prompt（fixer-prompt-builder）：verify next:fixer / review-done next:fixer 时编排者
- * spawn fixer 用。头两行 risk/tags 同 buildSpawnPrompt（外部模式 extractRiskField 只认 ^risk: 行），
- * entry 全文节同款；环境节分支 = `socai/<slug>-<id>`（per-entry worktree 分支，socai-worktree）。
- * ledgerDir 覆写同 buildSpawnPrompt（B1）：repo-notes 指主仓正本绝对路径 + `- ledger:` 行点名
- * feature_list.json（worktree 流 fixer 与 executor 同一 worktree、同一账本契约）。
- * 增量两节：「本轮 gate 红」——exit≠0 的 gate name/exit/tail（tail 截 ≤TAIL_MAX 行，同 writeGateSummary
- * 口径）+ reason 原样 + review 存在时 blocker/concern 的 id/severity/file:line/title/fix（nit 不进，
- * nit 不触发 fixer）；「纪律」三行 + attempt <n>/<cap>（封顶计数真源 = jsonl fixer 事件，P2-10 双通道）。
- * gates 空数组 / review 缺失 / opts 缺省都要不崩——fixer 拿到的 verifyResult 形状随失败路径变化。
- */
-export function buildFixerPrompt(slug, entry, verifyResult, { attempt = 1, cap = 3, cwd, ledgerDir } = {}) {
-  const e = entry || {};
-  const v = verifyResult || {};
-  const tags = Array.isArray(e.tags) ? e.tags.join(', ') : '';
-  const testCmd = typeof e.test_cmd === 'string' ? e.test_cmd : '';
-  const e2eCmd = typeof e.e2e_cmd === 'string' ? e.e2e_cmd : '';
-  const redGates = (Array.isArray(v.gates) ? v.gates : []).filter((g) => g && g.exit !== 0);
-  const reviewFindings = v.review && typeof v.review === 'object'
-    ? [].concat(Array.isArray(v.review.blocker) ? v.review.blocker : [], Array.isArray(v.review.concern) ? v.review.concern : [])
-    : [];
-  const lines = [
-    `risk: ${e.risk || 'low'}`,
-    `tags: ${tags}`,
-    '',
-    `# fixer ${e.id} — ${e.title || ''}`,
-    '',
-    '## 目标与验收（源自 feature_list.json，I8：executor 收工只许改 passes/commit）',
-    ...(Array.isArray(e.steps) && e.steps.length
-      ? ['- steps:'].concat(e.steps.map((s) => `  - ${s}`))
-      : ['- steps:（无）']),
-    `- test_cmd: \`${testCmd}\`（commit trailer: \`Test-Cmd: ${testCmd}\`）`,
-    ...(e2eCmd ? [`- e2e_cmd: \`${e2eCmd}\`（commit trailer: \`E2E: pass ${e2eCmd}\`）`] : ['- e2e_cmd: （无；commit trailer: `E2E: n/a`）']),
-    ...(Array.isArray(e.whitelist) && e.whitelist.length ? [`- whitelist: ${e.whitelist.join(', ')}`] : []),
-    ...(e.spec_sync ? [`- spec_sync: ${JSON.stringify(e.spec_sync)}`] : []),
-    ...(e.contract ? [`- contract: ${e.contract}`] : []),
-    ...(e.artifact ? [`- artifact: ${e.artifact}`] : []),
-    ...(e.spec_path ? [`- spec_path: ${e.spec_path}`] : []),
-    '',
-    '## 环境（开工仪式见 .claude/agents/socai-executor.md）',
-    `- 仓目录: ${cwd || '（未给；用当前仓）'}`,
-    `- 分支: socai/${slug}-${e.id}`,
-    `- repo-notes: ${ledgerDir ? path.join(ledgerDir, 'repo-notes.md') : `.socai/${slug}/repo-notes.md`}（开工必读；收工追加 ≤10 行${ledgerDir ? '——主仓正本，worktree 内拷贝只读' : ''}）`,
-    `- init.sh: .socai/${slug}/init.sh（开工必跑；非 0 → 停回报 BLOCKER env，不动手改源码${ledgerDir ? '；跑 worktree 内拷贝' : ''}）`,
-    ...(ledgerDir ? [`- ledger: ${path.join(ledgerDir, 'feature_list.json')}（收工翻 passes/commit 只许跑 socai-batch flip --slug ${slug} --feature ${e.id} --commit <HEAD sha> --cwd ${path.dirname(path.dirname(ledgerDir))}；并发安全唯一写入口，禁止手改此文件；其余主仓文件一律不碰）`] : []),
-    '## 本轮 gate 红',
-    ...(v.reason !== undefined && v.reason !== null ? [`- reason: ${v.reason}`] : []),
-    ...(redGates.length
-      ? redGates.flatMap((g) => [
-          `- ${g.name} exit=${g.exit}`,
-          ...String(Array.isArray(g.tail) ? g.tail.join('\n') : (g.tail ?? '')).split('\n').filter((l) => l.trim()).slice(0, TAIL_MAX).map((l) => `  | ${l}`),
-        ])
-      : ['-（本轮无 exit≠0 的 gate 记录；按下述 reason / review 定位）']),
-    ...(reviewFindings.length ? ['- review blocker/concern：'].concat(reviewFindings.map((f) => `- ${f.id} [${f.severity}] ${f.file}:${f.line} ${f.title}${f.fix ? ` → 修法: ${f.fix}` : ''}`)) : []),
-    '',
-    '## 纪律',
-    '- 只修红 gate / reason / review 指向的问题，不扩范围；不顺手重构；只动白名单内文件。',
-    '- 不改 whitelist（whitelist 红 = 计划预估错 → 停回报，等人的 plan-revise）。',
-    '- 收口压成一个最终 commit，commit message 末尾保留 Test-Cmd 与 E2E trailer。',
-    `attempt ${attempt}/${cap}`,
-    '',
-  ];
-  return lines.join('\n');
-}
-
-/**
- * run 侧路由解析（B2）：复用 socai-call loadRouting（四层：内置 profile < 全局 config < 项目 config < env），
- * runJson 的角色字段（run.json executor/reviewer）映射成 SOCAI_<ROLE>_BACKEND/MODEL 合进 env 副本——
- * run.json 是 run 级显式选择，盖过环境里散落的同键。spawnFeature / reviewFeature / run_start 三处
- * 消费同一解析，保证「配置真路由」一致（终局 review B2：直调 resolveRouting 不喂 config 层 →
- * 配置了 roles 也被静默无视）。
- * @returns {{backend, model, fallback}} 该角色路由三元组
- */
-export function loadRunRouting(role, { env = process.env, cwd, risk = null, runJson } = {}) {
-  const rj = runJson && typeof runJson === 'object' && !Array.isArray(runJson) ? runJson : {};
-  const roleCfg = rj[role];
-  let e = env;
-  if (roleCfg && typeof roleCfg === 'object') {
-    e = { ...env };
-    const up = role.toUpperCase();
-    if (roleCfg.backend) e[`SOCAI_${up}_BACKEND`] = roleCfg.backend;
-    if (roleCfg.model) e[`SOCAI_${up}_MODEL`] = roleCfg.model;
-  }
-  return loadRouting(role, { env: e, cwd, risk });
-}
-
-/**
- * spawnFeature（spawn-adapter，run-loop I8 前置）：编排者 spawn executor 的机械一段——
- * loadRunRouting 取 executor 路由 → runAgent(executor) → spawn / infra 事件。**只 spawn 不判读**：
- * 不解析 executor 摘要、不判成败（那是 verify 的事，循环里不放判断）。
- * - 路由：`loadRunRouting('executor', { env, cwd, risk: entry.risk, runJson })` 返回
- *   `{ backend, model, fallback }`（四层配置解析，cwd 传主仓供项目层配置查找）。
- * - runner：`hooks.runAgent || socai-backends runAgent`（hooks 供测试/编排注入，真调路径= runAgent）；
- *   调用形状 `runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null })`
- *   （键必须是 timeoutMs——runAgent 只读 opts.timeoutMs，`timeout` 是死键；1h 防 600s 缺省杀长 executor）。
- * - 成功 → run-log spawn 事件（schema:2，origin:"batch"，role:"executor"，feature/backend/model/usage/duration_ms
- *   + started_ts=起跑 ISO——事件 ts 是完成时刻（run-log 截秒），窗口计算须用 started_ts）；
- *   形状对齐 report 的 spawnRole（role:executor 归执行段窗口）。
- * - throw → 一律判 infra（ETIMEDOUT / 空 stderr / HARNESS_AUTH / 任何 spawn 失败）→ infra 事件
- *   （where:"spawn"，error=message）后 rethrow，`err.code = 'INFRA'`（原 code 保留在 message 之外不丢）。
- */
-export async function spawnFeature({ slug, entry, promptPath, worktree, cwd, runJson, env = {}, hooks = {} } = {}) {
-  const e = entry || {};
-  const { backend, model } = loadRunRouting('executor', { env, cwd, risk: e.risk, runJson });
-  const runner = hooks.runAgent || runAgent;
-  const prompt = readFileSync(promptPath, 'utf8');
-  const started = Date.now();
-  let r;
-  try {
-    r = await runner(backend, prompt, { model, cwd: worktree, timeoutMs: 3_600_000, fallback: null });
-  } catch (err) {
-    const fail = err instanceof Error ? err : new Error(String(err));
-    fail.code = 'INFRA';
-    logEvent('infra', { schema: 2, origin: 'batch', feature: e.id, where: 'spawn', error: fail.message },
-      { slug, cwd: worktree, env, err: process.stderr });
-    throw fail;
-  }
-  logEvent('spawn', {
-    schema: 2, origin: 'batch', role: 'executor', feature: e.id, backend, model,
-    usage: r && r.usage, duration_ms: Date.now() - started,
-    started_ts: new Date(started).toISOString(),
-  }, { slug, cwd: worktree, env, err: process.stderr });
-  return r && r.content;
-}
-
-/**
- * infra 路径的 verdict 占位落盘（fixer 轮 B1 stale-verdict）：本轮没产出真 verdict 也必须**重写**
- * .socai/<slug>/.review/<feature>.json——review-done 无条件读该文件，上轮遗留的 APPROVE/CONCERNS
- * 不替换就会被本轮消费（旧 CONCERNS 白烧 fixer cap；旧 APPROVE 让新 diff 未审即 merge）。
- * 写 {ok:false, reason:'review_unavailable'} 使 parseReviewVerdict 失败 → review-done 走既有
- * I12 review_unavailable/review_retry 通道（不计 infra_fails 不 STOP）。
- */
-function writeUnavailableVerdict(ledger, slug, feature) {
-  const dir = path.join(ledger, '.socai', slug, '.review');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, `${feature}.json`), JSON.stringify({ ok: false, reason: 'review_unavailable' }));
-}
-
-/**
- * reviewFeature（review-adapter）：executor 收工后对本 feature 的 diff 做跨模型 diff-review。
- * 构建逻辑复用 socai-call 的 diff-review（模板 / capDiff 截断 / adaptiveReviewTimeoutSec 自适应预算），
- * runner 约定同 spawnFeature（hooks.runAgent 优先，注入测不真调 backend）。
- *  - diff = git -C repo diff <deltaBase || base>..head；deltaBase 给则 prompt 追加「只审增量」约束；
- *  - 超时 = adaptiveReviewTimeoutSec(截断后 diff 行数) 秒 → timeoutMs 毫秒（runAgent 只读 timeoutMs）；
- *  - verdict（parseReviewVerdict 归一对象）落盘 <ledgerCwd>/.socai/<slug>/.review/<feature>.json——本函数只落盘
- *    不消费（消费决策在 review-done）；模型没按契约给围栏 → 文件写 {ok:false, reason}；
- *  - ledgerCwd：账本锚（缺省 = repo）。git 面可跑 worktree（repo=worktree），verdict 账本面仍走主仓
- *    cwd——与 review-done --cwd 口径一致（verify/review-done --repo 同款），否则机械闭环静默断；
- *  - 模型挂（runner throw）/ git diff 失败 → {ok:false, infra:true} 不 throw，且 verdict 文件重写
- *    unavailable 占位（B1 stale：上轮 APPROVE/CONCERNS 不许留给本轮 review-done 消费）；
- *  - executor 与 reviewer 同模型族 → stderr 一行 THEATER_RISK=1（非阻塞告警，结果照常返回）。
- * @returns {{ok:true, verdict, theaterRisk}|{ok:false, reason, theaterRisk}|{ok:false, infra:true, reason?}}
- */
-export async function reviewFeature({ slug, entry, base, head, deltaBase, repo, ledgerCwd, runJson, env = {}, hooks = {}, err = process.stderr } = {}) {
-  const ledger = ledgerCwd || repo;
-  const e = entry || {};
-  const routingCwd = ledgerCwd || repo; // 主仓：loadRouting 用它找项目层配置（git 面仍跑 repo）
-  const executorBackend = loadRunRouting('executor', { env, cwd: routingCwd, risk: e.risk, runJson }).backend;
-  const { backend, model } = loadRunRouting('reviewer', { env, cwd: routingCwd, risk: null, runJson });
-  const runner = hooks.runAgent || runAgent;
-  const effBase = deltaBase || base;
-  const range = `${effBase}..${head}`;
-  const g = spawnSync('git', ['-C', repo, 'diff', range], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  if (g.status !== 0) {
-    const tail = (g.stderr || '').trim().split('\n').slice(-3).join(' ');
-    writeUnavailableVerdict(ledger, slug, e.id); // B1：diff 失败也重写——防坏 ref 时上轮 verdict 被消费
-    return { ok: false, infra: true, reason: `git diff ${range} 失败 (exit ${g.status}): ${tail}` };
-  }
-  const diffText = capDiff(g.stdout);
-  const timeoutMs = adaptiveReviewTimeoutSec(diffText.split('\n').length) * 1000;
-  const sections = [buildDiffReviewPrompt(diffText, effBase, head, { jsonFormat: true })];
-  if (deltaBase) {
-    sections.push(
-      '',
-      '## 增量审查约束',
-      `只审增量：本审是接续审（${base}..${deltaBase} 段已审过），只审 ${range} 的改动；`,
-      '不要重审全量，不要对增量外的代码出 finding。',
-    );
-  }
-  const prompt = sections.join('\n');
-  const theaterRisk = Boolean(
-    executorBackend && backend && backendFamily(executorBackend) === backendFamily(backend),
-  );
-  if (theaterRisk) {
-    err.write(`THEATER_RISK=1 executor=${executorBackend} reviewer=${backend} 同模型族（跨模型 review 铁律被破，非阻塞告警）\n`);
-  }
-  const started = Date.now();
-  let r;
-  try {
-    r = await runner(backend, prompt, { model, cwd: repo, timeoutMs, fallback: null });
-  } catch (e2) {
-    const fail = e2 instanceof Error ? e2 : new Error(String(e2));
-    logEvent('infra', { schema: 2, origin: 'batch', feature: e.id, where: 'review', error: fail.message },
-      { slug, cwd: repo, env, err });
-    writeUnavailableVerdict(ledger, slug, e.id); // B1：模型挂也重写——同 run round2 挂不许吃 round1 旧 verdict
-    return { ok: false, infra: true };
-  }
-  logEvent('spawn', {
-    schema: 2, origin: 'batch', role: 'reviewer', feature: e.id, backend, model,
-    usage: r && r.usage, duration_ms: Date.now() - started,
-    started_ts: new Date(started).toISOString(),
-  }, { slug, cwd: repo, env, err });
-  const verdict = parseReviewVerdict(r && r.content);
-  const dir = path.join(ledger, '.socai', slug, '.review');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path.join(dir, `${e.id}.json`), JSON.stringify(verdict));
-  return verdict.ok
-    ? { ok: true, verdict, theaterRisk }
-    : { ok: false, reason: verdict.reason, theaterRisk };
-}
 
 function runPlanNext(opts, { env, out, err }) {
   if (!opts.slug) {
@@ -912,38 +678,27 @@ export function countFixerEvents(env, slug, feature = null, klass = null, cwd = 
 }
 
 /**
- * plan-revise 封顶计数（读法照 countFixerEvents）：当前 run 同 feature 的 plan_revise 事件数。
- * 读不到指针 / jsonl → 0（开环环境不拦，封顶只在有 run 账本时生效）。
+ * plan-revise 封顶计数（读法照 countFixerEvents，run 循环退役后 jsonl 指针失效）：
+ * 当前 slug 账本里同 feature 的 plan 决策行数（runPlanRevise 落 event=plan / situation=plan-mismatch-whitelist）。
+ * 账本读不到 → 0（开环环境不拦，封顶只在有账本时生效）。
  */
-export function countPlanReviseEvents(env, slug, feature) {
-  const runId = readRunId(env, slug);
-  if (!runId) return 0;
+export function countPlanReviseEvents(env, slug, feature, cwd = process.cwd()) {
+  void env; // 决策账本在 <cwd>/.socai/<slug>/decisions.log，不经 $SOCAI_LOG_ROOT / current 指针
+  let rows;
   try {
-    const lines = readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8').split('\n');
-    return lines.filter((l) => {
-      if (!l.trim()) return false;
-      try {
-        const e = JSON.parse(l);
-        return e.type === 'plan_revise' && e.feature === feature;
-      } catch { return false; }
-    }).length;
+    rows = withLedgerCwd(cwd, () => readLog(slug)).rows;
   } catch {
     return 0;
   }
+  return rows.filter(({ rec }) => rec.event === 'plan' && (!feature || rec.feature === feature)).length;
 }
 
-function logEvent(type, payload, { slug, batch, cwd, env, err }) {
-  const runLog = resolveRuntime('run-log.sh', cwd, env);
-  if (!runLog) {
-    err.write(`⚠️ run-log.sh 不可用（$SOCAI_HOME/runtime 与仓内副本都缺），${type} 事件未记\n`);
-    return;
-  }
-  const args = ['event', '--slug', slug, '--type', type];
-  if (batch !== undefined) args.push('--batch', batch);
-  args.push('--json', JSON.stringify(payload));
-  const r = spawnSync('bash', [runLog, ...args], { cwd, encoding: 'utf8', env });
-  if (r.status !== 0) {
-    err.write(`⚠️ run-log ${type} 事件失败: ${(r.stderr || '').trim() || `exit ${r.status}`}\n`);
+/** 读当前 slug 的决策账本行（读不到 → []）。review-done 的 delta / verify 的 delta_base 都以它为源。 */
+function ledgerRows(cwd, slug) {
+  try {
+    return withLedgerCwd(cwd, () => readLog(slug)).rows.map(({ rec }) => rec);
+  } catch {
+    return [];
   }
 }
 
@@ -961,10 +716,10 @@ function withLedgerCwd(cwd, fn) {
 }
 
 /** 追加一条决策行（锁 + 原子替换复用 decisions-log.mjs）；cwd 不可进 / 写失败都降级 stderr 警告不拦。 */
-function appendDecision({ cwd, slug, feature, event, situation, chose, because, err }) {
+function appendDecision({ cwd, slug, feature, event, situation, chose, because, err, ...extra }) {
   let e;
   try {
-    e = withLedgerCwd(cwd, () => appendRecord(slug, { situation, chose, because, alternates: [], feature, event }));
+    e = withLedgerCwd(cwd, () => appendRecord(slug, { situation, chose, because, alternates: [], feature, event, ...extra }));
   } catch (ce) {
     e = ce.message;
   }
@@ -992,16 +747,15 @@ function classifySituation(cwd, env, { kind, textFile, hasBlocker }, err) {
   return (r.stdout || '').trim() || null;
 }
 
-// ---------- review-done / finish：jsonl 与 carry 读取 ----------
+// ---------- review-done / report：jsonl 审计与 carry 读取 ----------
 
-/** 当前 run 的全部事件（坏行跳过；无指针/读不到 → null）。 */
 /**
  * 事件形状审计（2026-12-04）：抓「绕过机械写方的手拼事件」。只取零误报两条规则——
  * ① review 事件带 blockers/concerns/nits 复数键（两种 schema 的机械写方都用单数；
  *   conversation-kernel 复刻版实证手拼形态，导致 report blockers_caught=0 系统性低估）；
  * ② gate/review/fixer 事件 origin 存在且 ∉ {batch, call}（recall/plan_snapshot/spike/run_*
  *   等其它类型与缺 origin 的 schema:1 legacy 均不查，零误报）。
- * 返回 {count, items}；消费方：finish 收口警告 + report 暴露。
+ * 返回 {count, items}；消费方：report（computeRunMetrics 的 events_drift 字段）暴露。
  */
 export function detectEventDrift(events) {
   const items = [];
@@ -1020,22 +774,6 @@ export function detectEventDrift(events) {
     }
   }
   return { count: items.length, items };
-}
-
-function readEvents(env, slug) {
-  const runId = readRunId(env, slug);
-  if (!runId) return null;
-  try {
-    return readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8')
-      .split('\n')
-      .filter((l) => l.trim())
-      .map((l) => {
-        try { return JSON.parse(l); } catch { return null; }
-      })
-      .filter(Boolean);
-  } catch {
-    return null;
-  }
 }
 
 const CARRY_HEADER = '# carry — review 遗留（socai-batch review-done 维护；`[x]` 由 sweep feature 收工划）';
@@ -1198,9 +936,10 @@ export function runReviewDone(opts, { env, out, err }) {
     parsed = parseReviewVerdict(opts['verdict-json']);
   }
 
-  const events = readEvents(env, opts.slug) || [];
-  const priorReviews = events.filter((e) => e.type === 'review' && e.feature === opts.feature);
-  const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
+  // review 行真源 = decisions.log（event=review，run 循环退役后 runs/*.jsonl 无机械写方）：
+  // delta（0=全量首审；≥1=delta 重审）与 unavailable 重试计数都按本 feature 的账本行数。
+  const priorReviews = ledgerRows(cwd, opts.slug).filter((r) => r.event === 'review' && r.feature === opts.feature);
+  const delta = priorReviews.length;
   const attemptsNow = countFixerEvents(env, opts.slug, opts.feature, null, cwd); // attempts 真源 = decisions.log（per-feature cap，见函数注）
   const reviewer = opts.reviewer || null;
   // 本轮 review 的 head 锚（verify 的 delta 复审据此算「上轮审到哪」——机械闭环，见 runVerify）
@@ -1208,28 +947,26 @@ export function runReviewDone(opts, { env, out, err }) {
     try { return git(['rev-parse', 'HEAD'], repo, env).stdout.trim() || null; } catch { return null; }
   })();
   const carryPath = path.join(slugDir, 'carry.md');
-  const evCtx = { slug: opts.slug, batch: opts.batch, cwd, env, err };
   const warnings = [...(parsed.ok ? parsed.warnings : [])];
 
   // --- review_unavailable（I12：不计 infra_fails，不 STOP） ---
   if (!parsed.ok) {
-    const retry = priorReviews.filter((e) => e.verdict === 'unavailable').length + 1;
+    const retry = priorReviews.filter((r) => r.chose === 'unavailable').length + 1;
     const first = retry === 1;
     const next = first ? 'review_retry' : 'next';
     let carryCount = countCarryEntries(carryPath);
     if (!first) {
       const r = appendCarry(carryPath, [`⚠️ review_unavailable ${opts.feature}`]);
       carryCount = r.count;
-      err.write(`⚠️ review_unavailable ${opts.feature}（第 ${retry} 次）→ carry 记 ⚠️ 行，finish 拒 done 除 --accept-unreviewed\n`);
+      err.write(`⚠️ review_unavailable ${opts.feature}（第 ${retry} 次）→ carry 记 ⚠️ 行（收口前 sweep 清零或显式接受）\n`);
     } else {
       err.write(`⚠️ review_unavailable ${opts.feature}（第 1 次）→ review_retry，全量 base..HEAD 重试（首审无 delta 基准）\n`);
     }
-    logEvent('review', {
-      schema: 2, origin: 'batch', feature: opts.feature, verdict: 'unavailable',
-      blocker: [], concern: [], nit: [], topics: [], delta, reviewer, next, retry,
-      reason: 'review_unavailable',
-      ...(reviewedHead ? { head: reviewedHead } : {}),
-    }, evCtx);
+    appendDecision({
+      cwd, slug: opts.slug, feature: opts.feature, event: 'review', situation: 'review-done',
+      chose: 'unavailable', because: `retry:${retry}`, err,
+      delta, reviewer, next, ...(reviewedHead ? { head: reviewedHead } : {}),
+    });
     mirrorProgress(slugDir, `review ${opts.feature} verdict=unavailable retry=${retry} next=${next} (review-done)`, err);
     writeJson(out, {
       next, attempts: attemptsNow, carry_count: carryCount, feature: opts.feature,
@@ -1274,15 +1011,19 @@ export function runReviewDone(opts, { env, out, err }) {
     if (r.skipped > 0) warnings.push(`carry-dedupe:${r.skipped}`);
   }
 
-  logEvent('review', {
-    schema: 2, origin: 'batch', feature: opts.feature, verdict: parsed.verdict,
-    blocker: blockers, concern: concerns, nit: parsed.nit, topics, delta, reviewer, next,
-    ...(reason ? { reason } : {}),
+  // review 行落 decisions.log（B3 同款迁移，jsonl 写点随 run 循环退役）：
+  // situation=review-done 直记（review 结论本身不是分叉；blocker 的 fixer 分叉由下一行 event=fixer 承接）。
+  // head 锚本轮回看 head——verify next:review 时据此算 delta_base（只审增量，见 runVerify 尾部）。
+  appendDecision({
+    cwd, slug: opts.slug, feature: opts.feature, event: 'review', situation: 'review-done',
+    chose: parsed.verdict, because: reason || `next:${next}`, err,
+    blocker_count: blockers.length, concern_count: concerns.length, nit_count: parsed.nit.length,
+    topics, delta, reviewer, next,
     ...(next === 'fixer' ? { attempts } : {}),
     ...(reviewedHead ? { head: reviewedHead } : {}),
-  }, evCtx);
+  });
   if (next === 'fixer') {
-    // B3 迁移：review 类 fixer 决策行落 decisions.log（封顶计数源，不再写 runs/*.jsonl）；
+    // review 类 fixer 决策行落 decisions.log（封顶计数源）；
     // situation 用 classify(kind=review_blocker, blocker) 语义（SSOT=决策表）。
     const situation = classifySituation(cwd, env, { kind: 'review_blocker', hasBlocker: true }, err) || 'review-blocker';
     appendDecision({ cwd, slug: opts.slug, feature: opts.feature, event: 'fixer', situation, chose: 'fixer-round', because: reason, err });
@@ -1753,14 +1494,15 @@ export async function runVerify(opts, { env, out, err }) {
   ].slice(0, 15);
   for (const line of summary) err.write(`${line}\n`);
 
-  // delta 复审机械咽喉（2026-12-04）：上轮 review 事件记有 head 且其后有新 commit → delta_base=上轮 head。
+  // delta 复审机械咽喉（2026-12-04）：上轮 review 行记有 head 且其后有新 commit → delta_base=上轮 head。
   // 编排者只透传 stdout 的 delta_base——「复审只审增量」从 prompt 约束（复刻版实证会被即兴）降为机械输出；
   // 上轮 head == 当前 head（无新 commit，delta diff 会为空）→ 回落批基线全量审。
+  // 真源 = decisions.log review 行（review-done 落 head 锚；jsonl 写方已随 run 循环退役）。
   let deltaBase = opts.base;
   if (next === 'review') {
-    const prior = (readEvents(env, opts.slug) || [])
-      .filter((e) => e.type === 'review' && e.feature === opts.feature
-        && typeof e.head === 'string' && e.head && e.head !== head)
+    const prior = ledgerRows(cwd, opts.slug)
+      .filter((r) => r.event === 'review' && r.feature === opts.feature
+        && typeof r.head === 'string' && r.head && r.head !== head)
       .pop();
     if (prior) deltaBase = prior.head;
   }
@@ -1778,421 +1520,6 @@ export async function runVerify(opts, { env, out, err }) {
     ...(warnings.length ? { warnings } : {}),
     ...(next === 'review' ? { delta_base: deltaBase, ...(deltaBase !== opts.base ? { delta_review: true } : {}) } : {}),
     ...(gateSummaryPath ? { gate_summary_path: gateSummaryPath } : {}),
-  });
-  return 0;
-}
-
-// ---------- finish：I4 前置 / distill 三段式 / lesson 断言（B4b） ----------
-
-/** distill 机械触发（04b）：jsonl 含 gate 红 / fixer / review CONCERNS / infra 任一 → required。 */
-export function distillRequired(events) {
-  return events.some((e) =>
-    (e.type === 'gate' && e.exit !== 0)
-    || e.type === 'fixer'
-    || (e.type === 'review' && e.verdict === 'CONCERNS')
-    || e.type === 'infra');
-}
-
-/** I4 done 四前置（04b）。返回违规清单（空 = 可收口）。 */
-export function donePreconditions({ features, events, carry, acceptUnreviewed }) {
-  const v = [];
-  // ① 全 passes + ② 每 feature gate 终绿且 head==entry.commit（只按 feature_list.json 判）
-  if (features) {
-    const notPassed = features.filter((e) => e.passes !== true).map((e) => e.id);
-    if (notPassed.length > 0) v.push(`PASSES_FALSE: ${notPassed.join(', ')}`);
-    for (const e of features) {
-      const gates = events.filter((ev) => ev.type === 'gate' && ev.feature === e.id);
-      if (gates.length === 0) {
-        // B3 迁移：verify 的 gate 事件不再写 jsonl（决策账本只记红分叉，终绿真值归 flip + 前置①）——
-        // jsonl 无 gate 证据不再拒（NO_GATE_EVENT 退役）；jsonl 仍留有 gate 事件（legacy run）时按下严核。
-        continue;
-      }
-      const last = gates[gates.length - 1];
-      if (last.exit !== 0) v.push(`GATE_RED:${e.id}（最后一条 gate 事件 exit=${last.exit}）`);
-      if (e.commit !== last.head) {
-        v.push(`HEAD_MISMATCH:${e.id}（最后 gate head=${String(last.head || '').slice(0, 8) || '∅'} ≠ entry.commit=${String(e.commit || '').slice(0, 8) || '∅'}）`);
-      }
-    }
-  } else {
-    v.push('NO_FEATURE_LIST: 无 feature_list.json（先由 initializer 产五件套；Markdown 批次表退路已删）');
-  }
-  // ③ carry：`- [ ]` 未清拒（`[~]` defer 合法）；`⚠️ review_unavailable` 需显式 --accept-unreviewed
-  if (carry.open.length > 0) {
-    v.push(`CARRY_OPEN: ${carry.open.length} 条 \`- [ ]\`（fix-now 未清）首条: ${carry.open[0].trim()}`);
-  }
-  if (carry.unreviewed.length > 0 && !acceptUnreviewed) {
-    v.push(`UNREVIEWED: ${carry.unreviewed.length} 条 ⚠️ review_unavailable（显式接受需 --accept-unreviewed）`);
-  }
-  // ④ 无未收敛 fixer：最后一条 fixer 之后必须有 gate pass
-  let lastFixer = -1;
-  events.forEach((e, i) => {
-    if (e.type === 'fixer') lastFixer = i;
-  });
-  if (lastFixer >= 0 && !events.slice(lastFixer + 1).some((e) => e.type === 'gate' && e.exit === 0)) {
-    v.push('FIXER_UNRESOLVED: 最后一条 fixer 事件之后无 gate pass');
-  }
-  return v;
-}
-
-/** 拼 distill prompt（模板 _runtime/distill.prompt.md + 本次 run 上下文）落 `.socai/S/distill.prompt.md`。 */
-function writeDistillPrompt(slugDir, slug, runId, env, err) {
-  const jsonlPath = path.join(logRoot(env), 'runs', `${runId}.jsonl`);
-  const lessonsDir = path.join(logRoot(env), 'lessons');
-  const template = resolveRuntime('distill.prompt.md', process.cwd(), env);
-  let body = '';
-  if (template) {
-    try {
-      body = readFileSync(template, 'utf8');
-    } catch { body = ''; }
-  }
-  if (!body) {
-    err.write('⚠️ distill.prompt.md 模板不可用，用内置最小指引\n');
-    body = [
-      '# distill — 从一次 socai run 蒸馏流程教训（四元组）',
-      '',
-      '你是蒸馏器。读 run jsonl，输出 0..N 条四元组 lesson（症状/根因/修复/防回归断言',
-      '+ frontmatter paradigm_class/trigger_keywords），每条一个 .md 落 lessons 目录；',
-      '全绿无波折 → 输出 0 条。不改任何源码。',
-      '',
-    ].join('\n');
-  }
-  const header = [
-    `# distill — run ${runId}（slug ${slug}）`,
-    '',
-    `- run jsonl：\`${jsonlPath}\``,
-    `- lessons 目录：\`${lessonsDir}\`（每条 lesson 一个 .md）`,
-    '- **本任务不 ingest**：只落 lesson 文件；ingest 由 `socai-batch finish --distill=done --json \'{"distill_files":[…]}\'` 统一执行并计数',
-    '',
-    '---',
-    '',
-  ].join('\n');
-  mkdirSync(slugDir, { recursive: true });
-  const p = path.join(slugDir, 'distill.prompt.md');
-  writeFileSync(p, `${header}${body}${body.endsWith('\n') ? '' : '\n'}`);
-  return p;
-}
-
-/** 蒸馏文件清单：--json 的 distill_files > 扫 lessons/ 新文件（mtime ≥ run_start ts，退 24h 窗口）。 */
-function resolveDistillFiles(list, rootDir, events) {
-  const lessonsDir = path.join(rootDir, 'lessons');
-  if (Array.isArray(list) && list.length > 0) {
-    return list.map((n) => (path.isAbsolute(String(n)) ? String(n) : path.join(lessonsDir, String(n))));
-  }
-  let since = Date.now() - 24 * 3600 * 1000;
-  const start = events.find((e) => e.type === 'run_start');
-  const parsedTs = start && start.ts ? Date.parse(start.ts) : Number.NaN;
-  if (Number.isFinite(parsedTs)) since = parsedTs;
-  let out = [];
-  try {
-    out = readdirSync(lessonsDir)
-      .filter((f) => f.endsWith('.md'))
-      .map((f) => path.join(lessonsDir, f))
-      .filter((p) => {
-        try { return statSync(p).mtimeMs >= since; } catch { return false; }
-      });
-  } catch { /* 无 lessons 目录 */ }
-  return out.sort();
-}
-
-/** bug-memory.sh ingest（只调用不改内部；脚本缺失/失败 → 记入 results，由调用方降级 ingest_failed）。 */
-function ingestLessons(files, cwd, env) {
-  const bugmem = resolveRuntime('bug-memory.sh', cwd, env);
-  const results = [];
-  for (const f of files) {
-    if (!bugmem) {
-      results.push({ file: path.basename(f), ok: false, error: 'bug-memory.sh 不可用' });
-      continue;
-    }
-    let r;
-    try {
-      r = spawnSync('bash', [bugmem, 'ingest', f], { cwd, encoding: 'utf8', timeout: 120_000, env });
-    } catch (e) {
-      results.push({ file: path.basename(f), ok: false, error: e.message });
-      continue;
-    }
-    const ok = r.status === 0;
-    results.push({
-      file: path.basename(f),
-      ok,
-      inserted: ok && /inserted=true/.test(r.stdout || ''),
-      ...(ok ? {} : { error: `${(r.stderr || '').trim()} ${(r.stdout || '').trim()}`.trim().slice(-200) || `exit ${r.status}` }),
-    });
-  }
-  return results;
-}
-
-/** 3 条 lesson 防回归断言机械检查（违规必须出现、不阻塞收口）。 */
-export function lessonAssertions(env, currentRunId, events, featuresTotal) {
-  const rootDir = logRoot(env);
-  const res = [];
-
-  // 1. socai-run-finish-completeness：current/ 无 >48h 无 finish 的指针（排除本次正在收口的 run）
-  const stale = [];
-  try {
-    for (const f of readdirSync(path.join(rootDir, 'current'))) {
-      const pointer = path.join(rootDir, 'current', f);
-      let rid = '';
-      try {
-        rid = readFileSync(pointer, 'utf8').trim();
-      } catch { continue; }
-      if (!rid || rid === currentRunId) continue;
-      let lastTs = null;
-      let finished = false;
-      try {
-        for (const line of readFileSync(path.join(rootDir, 'runs', `${rid}.jsonl`), 'utf8').split('\n')) {
-          if (!line.trim()) continue;
-          try {
-            const e = JSON.parse(line);
-            if (e.ts) lastTs = e.ts;
-            if (e.type === 'run_finish') finished = true;
-          } catch { /* 坏行跳过 */ }
-        }
-      } catch {
-        try { lastTs = statSync(pointer).mtime.toISOString(); } catch { lastTs = null; }
-      }
-      if (finished) continue;
-      const age = lastTs ? Date.now() - Date.parse(lastTs) : Number.NaN;
-      if (Number.isFinite(age) && age > 48 * 3600 * 1000) stale.push(rid);
-    }
-  } catch { /* 无 current 目录 */ }
-  const a1 = { id: 'socai-run-finish-completeness', ok: stale.length === 0 };
-  if (stale.length > 0) a1.violations = stale;
-  res.push(a1);
-
-  // 2. socai-dsh-rate-limit-fallback：jsonl 无同后端 60s 内连续两条 RATE_LIMIT（infra 事件）
-  const rl = [];
-  let prev = null;
-  for (const e of events) {
-    if (e.type !== 'infra') continue;
-    const blob = `${e.backend || ''} ${e.reason || ''} ${e.error || ''} ${e.model || ''} ${e.message || ''}`;
-    if (!/rate.?limit|\b429\b/i.test(blob)) continue;
-    const ts = Date.parse(e.ts || '');
-    const backend = String(e.backend || e.executor || 'unknown');
-    if (prev && prev.backend === backend && Number.isFinite(ts) && Number.isFinite(prev.ts)
-      && ts >= prev.ts && ts - prev.ts <= 60_000) {
-      rl.push(`${backend}@${e.ts || '?'}`);
-    }
-    prev = { ts, backend };
-  }
-  const a2 = { id: 'socai-dsh-rate-limit-fallback', ok: rl.length === 0 };
-  if (rl.length > 0) a2.violations = rl;
-  res.push(a2);
-
-  // 3. socai-plan-review-default：非 trivial run（features_total>1）有 plan-review 事件
-  const nonTrivial = featuresTotal > 1;
-  const hasPlanReview = events.some((e) => e.type === 'plan_review'
-    || (e.type === 'review' && /plan/i.test(`${e.mode || ''} ${e.kind || ''} ${e.phase || ''} ${e.scope || ''}`)));
-  const a3 = { id: 'socai-plan-review-default', ok: !nonTrivial || hasPlanReview };
-  if (nonTrivial && !hasPlanReview) {
-    a3.violations = [`features_total=${featuresTotal}>1 但 jsonl 无 plan-review 事件`];
-  }
-  if (!nonTrivial) a3.note = 'trivial（features_total<=1）豁免';
-  res.push(a3);
-
-  return res;
-}
-
-/**
- * finish：I4 前置 → distill 三段式（prepare 只落 prompt 不收口不 spawn）→ lesson 断言 → run-log finish。
- * 返回退出码（0=跑完，1=前置拒绝/内部错误，2=用法错）。
- */
-export function runFinish(opts, { env, out, err }) {
-  if (!opts.slug) {
-    err.write(`${USAGE}\nfinish: 缺 --slug\n`);
-    return 2;
-  }
-  const status = opts.status || 'done';
-  if (!['done', 'blocked', 'aborted'].includes(status)) {
-    err.write(`${USAGE}\nfinish: --status 须为 done|blocked|aborted\n`);
-    return 2;
-  }
-  if (status !== 'done' && !opts.reason) {
-    err.write(`${USAGE}\nfinish: --status ${status} 必须给 --reason\n`);
-    return 2;
-  }
-  let userJson = {};
-  if (opts.json !== undefined) {
-    try {
-      userJson = JSON.parse(opts.json);
-    } catch (e) {
-      err.write(`${USAGE}\nfinish: --json 不是合法 JSON: ${e.message}\n`);
-      return 2;
-    }
-    if (!userJson || typeof userJson !== 'object' || Array.isArray(userJson)) {
-      err.write(`${USAGE}\nfinish: --json 必须是 JSON 对象\n`);
-      return 2;
-    }
-  }
-  const distillMode = opts.distill || 'prepare';
-  if (!['prepare', 'skip', 'done'].includes(distillMode)) {
-    err.write(`${USAGE}\nfinish: --distill 须为 prepare|skip|done\n`);
-    return 2;
-  }
-
-  const cwd = path.resolve(opts.cwd || process.cwd());
-  const slugDir = path.join(cwd, '.socai', opts.slug);
-  const runId = readRunId(env, opts.slug);
-  if (!runId) {
-    err.write(`finish: 无 current/${opts.slug} 指针（run 未 start 或已 finish）\n`);
-    return 1;
-  }
-  const events = readEvents(env, opts.slug) || [];
-
-  // feature 源：feature_list.json（initializer 五件套）。无 JSON 不退 progress.md（Markdown 批次表退路已删）：
-  // done 前置必拒（NO_FEATURE_LIST）；blocked/aborted 照常收口（中断路径必须 finish 清 current/ 指针）
-  const flPath = path.join(slugDir, 'feature_list.json');
-  let features = null;
-  if (existsSync(flPath)) {
-    let data;
-    try {
-      data = JSON.parse(readFileSync(flPath, 'utf8'));
-    } catch (e) {
-      err.write(`finish: feature_list.json 不是合法 JSON: ${e.message}\n`);
-      return 2;
-    }
-    const v = validateFeatureList(data, { initial: false });
-    if (!v.ok) {
-      for (const msg of v.errors) err.write(`error: ${msg}\n`);
-      err.write(`finish: feature_list.json 校验失败（errors=${v.errors.length}）\n`);
-      return 2;
-    }
-    features = data;
-  }
-
-  const carry = carryStats(path.join(slugDir, 'carry.md'));
-  // 事件形状审计（2026-12-04，conversation-kernel 实证）：复刻版编排者手拼 review 事件用
-  // blockers/concerns/nits 复数键，绕过 review-done 机械写方 → report blockers_caught=0 系统性
-  // 低估。账本是所有决策的输入，污染必须显式暴露（警告不拒绝——拒绝会被加 flag 绕过，
-  // 暴露已足够让报表读者知道该 run 数字不可信）。规则只取零误报两条。
-  const drift = detectEventDrift(events);
-  if (drift.count > 0) {
-    err.write(`⚠️ events_drift:${drift.count} —— ${drift.count} 条事件形状偏离机械写方（手拼嫌疑），该 run 的报表数字不可全信:\n`);
-    for (const d of drift.items.slice(0, 5)) err.write(`  ⚠️ ${d}\n`);
-    if (drift.count > drift.items.length) err.write(`  …共 ${drift.count} 条\n`);
-  }
-  const attemptsTotal = events.filter((e) => e.type === 'fixer').length;
-  const featuresTotal = features ? features.length : 0;
-  const featuresPassed = features ? features.filter((e) => e.passes === true).length : 0;
-
-  // I4 四前置（只有 done 检查；blocked/aborted 无前置）
-  if (status === 'done') {
-    const violations = donePreconditions({
-      features, events, carry, acceptUnreviewed: opts['accept-unreviewed'] === true,
-    });
-    // ⑤ NOT_MERGED（B2 兜底，worktree 流专用）：②的 head==entry.commit 在 worktree 流两端同为
-    // worktree sha 永真——拦不住「未合入却 done」。机械真值按 patch-id：cherry-pick 重写 sha
-    // （worktree commit ≠ 主仓 commit），merge-base --is-ancestor entry.commit 对已合入 entry 也
-    // 恒假；`git cherry HEAD <commit>` 出 `+` 行才是 patch 未进 HEAD。空 commit（重试重写同内容）
-    // 无 patch 可等价 → 单独豁免。非 git 仓不挡（没有 HEAD 可比）；cherry 非 0（commit 不可解析：
-    // 40f 假 sha / gc 后悬空）fail-closed 记 violation——无从验证 ≠ 验证通过（merge 三查拦 pick，
-    // 这里兜账本被手改/绕过）。
-    if (features && git(['rev-parse', 'HEAD'], cwd, env).status === 0) {
-      for (const e of features) {
-        if (e.passes !== true || typeof e.commit !== 'string' || e.commit === '') continue;
-        const ch = git(['cherry', 'HEAD', e.commit], cwd, env);
-        if (ch.status !== 0) {
-          const tail = String(ch.stderr || ch.stdout || '').trim().split('\n').filter(Boolean).pop();
-          violations.push(`NOT_MERGED:${e.id}（git cherry 失败: ${tail || `exit ${ch.status}`}——commit 不可解析，未合入无法证伪，done 拒）`);
-          continue;
-        }
-        const plus = String(ch.stdout || '').split('\n').filter((l) => l.startsWith('+')).map((l) => l.slice(2).trim());
-        const unapplied = plus.some((sha) => git(['diff', '--quiet', `${sha}~`, sha], cwd, env).status !== 0);
-        if (unapplied) {
-          violations.push(`NOT_MERGED:${e.id}（entry.commit patch 不在主仓 HEAD——未合入却 passes，done 即假 done）`);
-        }
-      }
-    }
-    if (violations.length > 0) {
-      err.write(`finish: refuse --status done（I4 前置未满足，done 即真 done）:\n`);
-      for (const x of violations) err.write(`  ✗ ${x}\n`);
-      return 1;
-    }
-  }
-
-  // distill 三段式（socai-batch 不 spawn 任何 agent）
-  let distillValue;
-  let promptPath = null;
-  let distillDetail;
-  if (distillMode === 'done') {
-    const files = resolveDistillFiles(userJson.distill_files, logRoot(env), events);
-    const results = ingestLessons(files, cwd, env);
-    const okCount = results.filter((r) => r.ok).length;
-    const failCount = results.length - okCount;
-    distillValue = okCount > 0 ? `ingested:${okCount}` : (failCount > 0 ? 'ingest_failed' : 'ingested:0');
-    distillDetail = { files: results.length, inserted: results.filter((r) => r.ok && r.inserted).length, failed: failCount };
-    if (failCount > 0) err.write(`⚠️ distill: ${failCount}/${results.length} 条 ingest 失败（降级 ingest_failed 不阻塞收口）\n`);
-  } else if (distillMode === 'skip') {
-    distillValue = 'skipped';
-  } else {
-    const required = distillRequired(events);
-    distillValue = required ? 'required' : 'skipped_clean';
-    if (required) promptPath = writeDistillPrompt(slugDir, opts.slug, runId, env, err);
-  }
-
-  // prepare + required + done → 不收口：编排者 spawn 蒸馏后带 --distill=done 回来（中断由 finish-completeness 断言兜）
-  if (status === 'done' && distillMode === 'prepare' && distillValue === 'required') {
-    err.write(`finish: distill required → prompt 落 ${promptPath}（socai-batch 不 spawn，编排者蒸馏后 --distill=done 收口）\n`);
-    writeJson(out, {
-      next: 'distill',
-      distill: 'required',
-      prompt: promptPath,
-      jsonl: path.join(logRoot(env), 'runs', `${runId}.jsonl`),
-      run_id: runId,
-      carry_open: carry.open.length,
-      unreviewed: carry.unreviewed.length,
-      attempts_total: attemptsTotal,
-      features_total: featuresTotal,
-      features_passed: featuresPassed,
-    });
-    return 0;
-  }
-
-  const assertions = lessonAssertions(env, runId, events, featuresTotal);
-  const finalPayload = {
-    ...userJson,
-    ...(opts.reason ? { reason: opts.reason } : {}),
-    distill: distillValue,
-    carry_open: carry.open.length,
-    attempts_total: attemptsTotal,
-    features_total: featuresTotal,
-    features_passed: featuresPassed,
-    unreviewed: carry.unreviewed.length,
-    lesson_assertions: assertions,
-    ...(distillDetail ? { distill_detail: distillDetail } : {}),
-  };
-
-  // 最终收口：run-log.sh finish（其守卫兜底：done 红 gate 未清 / --json 缺 distill → exit 1）
-  const runLog = resolveRuntime('run-log.sh', cwd, env);
-  if (!runLog) {
-    err.write('finish: run-log.sh 不可用，run_finish 事件未记\n');
-    return 1;
-  }
-  const r = spawnSync('bash', [runLog, 'finish', '--slug', opts.slug, '--status', status, '--json', JSON.stringify(finalPayload)], {
-    cwd, encoding: 'utf8', env,
-  });
-  if (r.status !== 0) {
-    err.write(`finish: run-log finish 被拒（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
-    return 1;
-  }
-
-  err.write(`finish ${opts.slug}: status=${status} distill=${distillValue} carry_open=${carry.open.length} features=${featuresPassed}/${featuresTotal} run=${runId}\n`);
-  for (const a of assertions) {
-    if (!a.ok) err.write(`  ⚠️ lesson 断言违规 ${a.id}: ${(a.violations || []).join('; ')}\n`);
-  }
-  writeJson(out, {
-    next: 'finish',
-    status,
-    distill: distillValue,
-    run_id: runId,
-    ...(drift.count > 0 ? { events_drift: drift.count } : {}),
-    carry_open: carry.open.length,
-    unreviewed: carry.unreviewed.length,
-    attempts_total: attemptsTotal,
-    features_total: featuresTotal,
-    features_passed: featuresPassed,
-    lesson_assertions: assertions,
-    ...(promptPath ? { prompt: promptPath } : {}),
-    ...(opts.reason ? { reason: opts.reason } : {}),
   });
   return 0;
 }
@@ -2244,7 +1571,7 @@ export function runPlanRevise(opts, { env, out, err }) {
   }
 
   // 封顶（读真源 = jsonl，照 countFixerEvents）：超限先于一切落盘/事件，不给无限修订循环留合法入口
-  const prior = countPlanReviseEvents(env, opts.slug, opts.feature);
+  const prior = countPlanReviseEvents(env, opts.slug, opts.feature, cwd);
   if (prior >= PLAN_REVISE_CAP) {
     err.write(`plan-revise: PLAN_REVISE_EXHAUSTED:${opts.feature}（本 run 已 ${prior} 次，每 feature ≤${PLAN_REVISE_CAP} 次）\n`);
     return 1;
@@ -2284,13 +1611,18 @@ export function runPlanRevise(opts, { env, out, err }) {
     err.write(`plan-revise: 落盘失败: ${e.message}\n`);
     return 1;
   }
-  logEvent('plan_revise', {
-    schema: 2, origin: 'batch', feature: opts.feature, revised,
+  // plan_revise 事件迁 decisions.log（jsonl 写方随 run 循环退役；封顶计数 countPlanReviseEvents 同源）：
+  // event=plan / situation=plan-mismatch-whitelist（决策表 situation，choose=plan-revise=recommended）/ revised 带from→to。
+  appendDecision({
+    cwd, slug: opts.slug, feature: opts.feature, event: 'plan',
+    situation: 'plan-mismatch-whitelist', chose: 'plan-revise',
+    because: `whitelist+${entry.spec_sync && entry.spec_sync.exempt ? 'spec_sync' : 'whitelist-only'}`,
+    err, revised,
     change: {
       whitelist: { from: whitelistFrom, to: Array.isArray(entry.whitelist) ? [...entry.whitelist] : null },
       spec_sync: { from: specSyncFrom, to: entry.spec_sync ? structuredClone(entry.spec_sync) : null },
     },
-  }, { slug: opts.slug, batch: opts.batch, cwd, env, err });
+  });
   mirrorProgress(dir, `plan-revise ${opts.feature} ${JSON.stringify(revised)}`, err);
   writeJson(out, {
     ok: true, feature: opts.feature,
@@ -2306,9 +1638,6 @@ export function runPlanRevise(opts, { env, out, err }) {
 function slugDirOf(cwd, slug) {
   return path.join(cwd, '.socai', slug);
 }
-
-/** slug 合法格式——与 run-log.sh slug_ok 同款正则（runRun 写盘前校验用它，防两处漂移）。 */
-const SLUG_OK = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}$/;
 
 /** 从 00-master.md 抽指定小节（目标/非目标/Invariants）正文，cap maxLines；缺文件/缺节 → null。 */
 function masterSection(dir, headingRe, maxLines = 4) {
@@ -2329,10 +1658,10 @@ function masterSection(dir, headingRe, maxLines = 4) {
 }
 
 /**
- * resume（复盘 P3 / 100x 路线 P3）：烂尾恢复状态卡，≤40 行，只读（44% run 无 finish——
- * 每个都是已烧 token 的 100% 浪费；此前靠 progress.md 自由文本 + 人肉对账）。
- * 源：run jsonl（run_start / 最后 gate / fixer 计数）+ feature_list.json（passes/next）
- * + progress.md（batch_base）+ carry.md（open/defer）。stdout 人读卡（文本，非 JSON）。
+ * resume（复盘 P3 / 100x 路线 P3）：烂尾恢复状态卡，≤40 行，只读。
+ * 源（run 循环退役后不读 runs/*.jsonl / current 指针）：run.json（goal/baseline/merge）
+ * + decisions.log（fixer 轮数）+ feature_list.json（passes/next）+ progress.md（batch_base）
+ * + carry.md（open/defer）。stdout 人读卡（文本，非 JSON）。
  */
 export function runResume(opts, { env, out, err }) {
   if (!opts.slug) {
@@ -2346,23 +1675,21 @@ export function runResume(opts, { env, out, err }) {
     return 2;
   }
   const lines = [];
-  const runId = readRunId(env, opts.slug);
-  const events = runId ? (readEvents(env, opts.slug) || []) : [];
-  lines.push(`# resume ${opts.slug}${runId ? ` — ${runId}` : '（无活跃 run 指针，读 .socai 脚手架）'}`);
-  const start = events.find((e) => e.type === 'run_start');
-  if (start) {
-    lines.push(`goal: ${start.goal || '(未记)'}`);
-    lines.push(`mode=${start.mode || '?'} baseline=${start.baseline || '?'} merge=${start.merge || '?'} executor=${start.executor || '?'} host=${start.host || '?'}`);
-  }
-  const lastGate = [...events].reverse().find((e) => e.type === 'gate');
-  if (lastGate) {
-    lines.push(`last gate: feature=${lastGate.feature ?? '?'} next=${lastGate.next ?? '?'}${lastGate.reason ? ` reason=${lastGate.reason}` : ''}`);
+  const runJson = (() => {
+    try { return JSON.parse(readFileSync(path.join(dir, 'run.json'), 'utf-8')); } catch { return null; }
+  })();
+  lines.push(`# resume ${opts.slug}（.socai 脚手架；无 run 指针——循环由编排会话承担）`);
+  if (runJson && typeof runJson === 'object') {
+    if (runJson.goal) lines.push(`goal: ${runJson.goal}`);
+    lines.push(`baseline=${runJson.baseline || '?'} merge=${runJson.merge || '?'} executor=${runJson.executor || '?'} parallel=${runJson.parallel ?? '?'}`);
   }
   const gateFix = countFixerEvents(env, opts.slug, null, 'gate', cwd);
   const reviewFix = countFixerEvents(env, opts.slug, null, 'review', cwd);
   if (gateFix || reviewFix) lines.push(`fixer: gate 类 ${gateFix} 轮 / review 类 ${reviewFix} 轮（各自 cap ${FIXER_CAP}）`);
-  const reviews = events.filter((e) => e.type === 'review' && e.verdict);
-  if (reviews.length) lines.push(`review: ${reviews.length} 条 verdict，最后 ${reviews[reviews.length - 1].verdict}`);
+  const lastReview = ledgerRows(cwd, opts.slug)
+    .filter((r) => r.event === 'review' && r.feature !== undefined)
+    .pop();
+  if (lastReview) lines.push(`review: 最后 ${lastReview.feature} chose=${lastReview.chose ?? '?'} next=${lastReview.next ?? '?'}`);
 
   const flPath = path.join(dir, 'feature_list.json');
   if (existsSync(flPath)) {
@@ -2398,7 +1725,7 @@ export function runResume(opts, { env, out, err }) {
 /**
  * anchor（100x 路线 P3）：每批边界机械输出 ≤20 行 goal/非目标/invariants 锚定卡——
  * 编排者 context 压缩后只剩 progress.md，goal 锚不在场 = 长任务漂移的温床。~200 token/批。
- * 源：run_start.goal + 00-master.md 小节 + feature_list 进度。只读。
+ * 源：run.json goal + 00-master.md 小节 + feature_list 进度。只读（不读 runs/*.jsonl）。
  */
 export function runAnchor(opts, { env, out, err }) {
   if (!opts.slug) {
@@ -2412,9 +1739,10 @@ export function runAnchor(opts, { env, out, err }) {
     return 2;
   }
   const lines = [`# anchor ${opts.slug}`];
-  const events = (() => { try { return readEvents(env, opts.slug) || []; } catch { return []; } })();
-  const start = events.find((e) => e.type === 'run_start');
-  lines.push(`goal: ${start && start.goal ? start.goal : '(run_start 无 goal——以 00-master 为准)'}`);
+  const goal = (() => {
+    try { return String(JSON.parse(readFileSync(path.join(dir, 'run.json'), 'utf-8')).goal || ''); } catch { return ''; }
+  })();
+  lines.push(`goal: ${goal || '(run.json 无 goal——以 00-master 为准)'}`);
   const nonGoals = masterSection(dir, /非目标|non-?goals?/i);
   if (nonGoals) lines.push('非目标:', ...nonGoals.map((l) => `  ${l}`));
   const inv = masterSection(dir, /invariants?|不变量/i);
@@ -2528,605 +1856,6 @@ function doctorIssues(slug, cwd, env) {
 
   return issues;
 }
-
-// ---------- run：脚本化编排初始化段（run-init；不 spawn / 不 verify——归后续 run-loop entry） ----------
-
-/** --from 拷贝清单（script-run 五件套；orig 由 feature_list.json 字节副本另出）。 */
-const RUN_COPY_FILES = ['00-master.md', 'feature_list.json', 'init.sh', 'repo-notes.md', 'run.json'];
-
-/**
- * run 配置合成：`.socai/<slug>/run.json`（schema：goal / mode / baseline / merge / executor{backend,model} /
- * reviewer{backend,model} / parallel / wave_cmd / review_waves，全部可选）+ flag 覆盖（goal/mode/parallel）。
- * baseline 无 flag，json-only；缺省口径 clean-cut（脏树拒绝，最保守）。
- */
-function mergeRunConfig(runJson, opts) {
-  const j = runJson && typeof runJson === 'object' && !Array.isArray(runJson) ? runJson : {};
-  const num = (v) => {
-    if (v === undefined || v === null || v === '') return undefined;
-    const n = Number(v);
-    return Number.isFinite(n) && n >= 0 ? n : undefined;
-  };
-  return {
-    goal: opts.goal || j.goal,
-    mode: opts.mode || j.mode,
-    baseline: j.baseline,
-    merge: j.merge,
-    parallel: num(opts.parallel) ?? num(j.parallel) ?? 1,
-    maxWaves: num(opts['max-waves']) ?? num(j.max_waves) ?? 0,
-    waveCmd: j.wave_cmd,
-    reviewWaves: Array.isArray(j.review_waves) ? j.review_waves : undefined,
-  };
-}
-
-/** 工作树脏路径（git status --porcelain，排除 .socai/——编排账本不算脏）。 */
-function dirtyPaths(cwd, env) {
-  const st = git(['status', '--porcelain'], cwd, env);
-  if (st.status !== 0) return [];
-  return (st.stdout || '')
-    .split('\n')
-    .filter(Boolean)
-    .map((l) => l.slice(3).trim())
-    .filter((p) => p && !p.startsWith('.socai/'));
-}
-
-/** 上次 run STOP/中断留下的 worktree 清理：只清「已无分支」的——STOP 留证的不动（分支还在）。
- * 先 git worktree prune 清 admin 残档（目录已删的注册项）；盘上还在但分支被删的目录 rm 掉再 prune。 */
-function pruneOrphanWorktrees(repo, slug, env) {
-  const wtRoot = path.join(repo, '.socai', slug, 'wt');
-  if (!existsSync(wtRoot)) return;
-  spawnSync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' });
-  let items = [];
-  try {
-    items = listWorktrees(repo);
-  } catch {
-    return;
-  }
-  let dirty = false;
-  const realWtRoot = realpathSync(wtRoot); // git 输出真实路径（macOS /var → /private/var），前缀比对须同一 realpath
-  for (const w of items) {
-    let rel = null;
-    try {
-      rel = path.relative(realWtRoot, realpathSync(w.path));
-    } catch {
-      rel = null; // 目录已被删 → admin 残档，prune 兜底
-    }
-    if (rel === null || !rel || rel.startsWith('..') || path.isAbsolute(rel)) continue; // 只看 .socai/<slug>/wt/ 下
-    if (w.branch
-      && spawnSync('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${w.branch}`], { cwd: repo, encoding: 'utf8' }).status === 0) {
-      continue; // 分支还在 = STOP 留证，不动
-    }
-    rmSync(w.path, { recursive: true, force: true });
-    dirty = true;
-  }
-  if (dirty) spawnSync('git', ['worktree', 'prune'], { cwd: repo, encoding: 'utf8' });
-}
-
-/**
- * run（run-init + run-loop-parallel）：把「编排者跑命令读 next」的初始化段与波循环（波内并行 spawn）
- * 脚本化——
- *   A --from：目标 feature_list.json 不存在且给了 --from → 拷五件套到 .socai/<slug>/（任一缺失 exit 2 点名）
- *     + feature_list.orig.json 字节副本 + init.sh chmod +x；目标 list 已存在 → 整段跳过（重跑不覆盖）。
- *   B doctor：复用 doctorIssues 六检查，issues 非空 → stderr 列 issues、exit 2。
- *   C run-log start：读 run.json（flag 覆盖），缺 goal → exit 2；current/<slug> 无指针 → run-log.sh start
- *     --slug --goal --mode --baseline --merge --executor <backend/model> --host script --target-repo <cwd>，
- *     随后 snapshot-plans --slug --from .socai/<slug>（快照失败 warn 不阻塞）；已有指针 → 不重复 start。
- *   D 分支 socai/<slug>：不在其上才动；切前脏树按 baseline——reuse-head 照切 / wip-anchor-then-branch 先
- *     `git commit -am 'wip(anchor): <slug>'` 再切 / 其余（含缺省 clean-cut）→ exit 1 列脏路径；merge 收口由人。
- *   E --dry-run：selectReadySet(entries, {max: parallel}) → stdout 单行 {next:[ids],remaining,waves:"preview"}，
- *     不 start / 不切分支 / 零模型调用（hooks.runAgent 恒不被调），exit 0。
- *   --init-only：A–D 跑完 stdout 单行 init JSON（--json 的 phase:"init" 形状）exit 0，不进波循环。
- *   F 波循环（run-loop-parallel：波内 ready-set 并行 spawn，波末按数组序串行 merge；--parallel 1 走同一
- *     条路径单元素退化为串行）：启动先清「已无分支」的残留 worktree；每波重读 feature_list.json
- *     （passes/commit 真源在盘上）→ selectReadySet → 波头 batch_base=HEAD + progress.md 追加 wave 行；
- *     f1–f6 波内全部 entry 同时发起（Promise.all，各自 worktree/prompt/spawn）：f1 setupWorktree
- *     (batch_base) → f1.5 init.sh/repo-notes 拷进 worktree（B1：worktree 无 .socai，executor 开工仪式
- *     不落空）→ f2 buildSpawnPrompt 落盘（branch=per-entry worktree 分支 + ledger 行指主仓，B1）→
- *     f3 spawnFeature（INFRA 波内累计，≥2 STOP）→ f4 runVerify（账本 cwd=主仓，git/gate repo=worktree）
- *     读 stdout next → f5 next=fixer 双通道计数 ≤3 轮换 fixer prompt 重验 → f6 next=review 占位照走；
- *     任一 entry STOP 不中途杀——等本波其余全部跑完再整体 STOP。f7–f8 串行、按 ready-set 数组序：
- *     f7 cherry-pick（patch 已在 HEAD → skip pick 走验收；冲突 → rewindEntry 翻回 passes:false +
- *     MERGE_CONFLICT STOP，worktree 留证）+ merge 事件 + teardown → f8 entry.artifact → check-artifact
- *     （红 → rewindEntry + artifact_failed STOP）。B2：STOP 翻回保重试，finish NOT_MERGED 兜底假 done。
- *     波末 checkpoint 两道（cherry-pick 全部完成后、下一波 / 状态卡前）：wave_cmd 全量门（bash -c 于主仓，
- *     非 0 → STOP WAVE_GATE_FAILED:<n> + stderr 尾部 ≤20 行，cherry-pick 不回滚）→ review_waves 含 n →
- *     reviewFeature（占位 entry wave-<n>，verdict 落 .review/wave-<n>.json；blocker → STOP
- *     REVIEW_CHECKPOINT:<n>，无 blocker → review 事件继续，ok:false/infra → warn+infra 事件继续——不是门）。
- *   L 停点：波末 --max-waves 到 → stdout 状态卡 exit 0；readySet 空 → runFinish done（distill 要求则
- *     打印 distill required 后 exit 0；finish 拒绝透传 exit 1）；其余 STOP 一律 stdout 单行
- *     {next:"STOP",reason,feature} + exit 1，worktree 不清。
- * 退出码：0 完成 / 1 前置拒绝、git·run-log 失败与循环 STOP / 2 用法错与 doctor 红。--json → stdout
- * 首行 {ok,phase:"init",branch,run_id,next,remaining,parallel,max_waves,wave_cmd?,review_waves?}；
- * 缺省人读行走 stderr。
- */
-export async function runRun(opts, { env, out, err, hooks = {} }) {
-  if (!opts.slug) {
-    err.write(`${USAGE}\nrun: 缺 --slug\n`);
-    return 2;
-  }
-  // slug 在进 path.join/mkdir/copy/分支名 之前校验（run-log.sh slug_ok 同款）——
-  // `..`/`a/b` 这类不合规 slug 会把 --from 内容写散到目录树外或留半成品，写盘在前、校验在后等于没校验。
-  if (!SLUG_OK.test(opts.slug)) {
-    err.write(`${USAGE}\nrun: 非法 --slug '${opts.slug}'——须匹配 ${SLUG_OK.source}（字母/数字开头，仅字母数字._-，≤81 字符）\n`);
-    return 2;
-  }
-  const cwd = path.resolve(opts.cwd || process.cwd());
-  const dir = slugDirOf(cwd, opts.slug);
-  const dryRun = opts['dry-run'] === true || opts.dryRun === true;
-
-  // 步骤 A：--from 拷五件套（幂等——目标 list 已存在即整段跳过）
-  if (!existsSync(path.join(dir, 'feature_list.json'))) {
-    if (!opts.from) {
-      err.write(`${USAGE}\nrun: .socai/${opts.slug}/feature_list.json 不存在且未给 --from\n`);
-      return 2;
-    }
-    const from = path.resolve(opts.from);
-    const missing = RUN_COPY_FILES.filter((f) => !existsSync(path.join(from, f)));
-    if (missing.length > 0) {
-      err.write(`run: --from 缺文件: ${missing.join(', ')}\n`);
-      return 2;
-    }
-    mkdirSync(dir, { recursive: true });
-    for (const f of RUN_COPY_FILES) copyFileSync(path.join(from, f), path.join(dir, f));
-    copyFileSync(path.join(from, 'feature_list.json'), path.join(dir, 'feature_list.orig.json'));
-    chmodSync(path.join(dir, 'init.sh'), 0o755);
-  }
-
-  // 步骤 B：doctor 六检查（复用 runDoctor 同款逻辑；红 → exit 2）
-  const issues = doctorIssues(opts.slug, cwd, env);
-  if (issues.length > 0) {
-    for (const i of issues) err.write(`run: doctor 红 ${i.code}${i.detail ? ` — ${i.detail}` : ''}\n`);
-    return 2;
-  }
-
-  // run.json + flag → 配置（doctor 已验 list 合法，此处解析不设防）
-  const entries = JSON.parse(readFileSync(path.join(dir, 'feature_list.json'), 'utf-8'));
-  let runJson;
-  try {
-    runJson = JSON.parse(readFileSync(path.join(dir, 'run.json'), 'utf-8'));
-  } catch {
-    runJson = undefined; // 缺/坏 run.json → 全部走缺省（goal 由 --flag 补）
-  }
-  const cfg = mergeRunConfig(runJson, opts);
-  if (cfg.mode && cfg.mode !== 'auto' && cfg.mode !== 'attended') {
-    err.write(`${USAGE}\nrun: --mode 只认 auto|attended，得到 ${cfg.mode}\n`);
-    return 2;
-  }
-  const remaining = entries.filter((e) => e.passes === false).length;
-
-  // 步骤 E：--dry-run 只读预览（在 start/分支 之前短路——零副作用是 dry-run 的本体承诺）
-  if (dryRun) {
-    const set = selectReadySet(entries, { max: cfg.parallel });
-    writeJson(out, { next: set.map((e) => e.id), remaining, waves: 'preview' });
-    return 0;
-  }
-
-  // 步骤 C：run-log start（goal 缺一不可：flag 覆盖 run.json）
-  if (!cfg.goal) {
-    err.write(`${USAGE}\nrun: 缺 --goal（flag 或 run.json.goal）\n`);
-    return 2;
-  }
-  const currentPtr = path.join(logRoot(env), 'current', opts.slug);
-  let runId = '';
-  if (existsSync(currentPtr)) {
-    try {
-      runId = readFileSync(currentPtr, 'utf-8').trim();
-    } catch (e) {
-      err.write(`run: 读 current/${opts.slug} 指针失败（${e.code || e.message}）——手动清理后重试\n`);
-      return 1;
-    }
-  }
-  if (!runId) {
-    const runLog = resolveRuntime('run-log.sh', cwd, env);
-    if (!runLog) {
-      err.write('run: run-log.sh 不可用（$SOCAI_HOME/runtime 与仓内副本都缺），run_start 未记\n');
-      return 1;
-    }
-    const role = (r) => (r && r.backend ? `${r.backend}${r.model ? `/${r.model}` : ''}` : undefined);
-    // run_start 记解析后真路由（config/env/run.json 四层解析结果），run.json 原文由 snapshot-plans 留档
-    const execRoute = loadRunRouting('executor', { env, cwd, runJson });
-    const revRoute = loadRunRouting('reviewer', { env, cwd, runJson });
-    const args = ['start', '--slug', opts.slug, '--goal', cfg.goal, '--host', 'script', '--target-repo', cwd];
-    if (cfg.mode) args.push('--mode', cfg.mode);
-    if (cfg.baseline) args.push('--baseline', cfg.baseline);
-    if (cfg.merge) args.push('--merge', cfg.merge);
-    if (role(execRoute)) args.push('--executor', role(execRoute));
-    if (role(revRoute)) args.push('--reviewer', role(revRoute));
-    const r = spawnSync('bash', [runLog, ...args], { cwd, encoding: 'utf8', env });
-    if (r.status !== 0) {
-      err.write(`run: run-log start 失败（exit ${r.status}）: ${(r.stderr || '').trim()}\n`);
-      return 1;
-    }
-    runId = (r.stdout || '').trim();
-    const snap = spawnSync('bash', [runLog, 'snapshot-plans', '--slug', opts.slug, '--from', dir], { cwd, encoding: 'utf8', env });
-    if (snap.status !== 0) err.write(`⚠️ run: snapshot-plans 失败（exit ${snap.status}）——不阻塞初始化\n`);
-  }
-
-  // 步骤 D：分支 socai/<slug>（已在其上 → 整段跳过；merge 不在本步处理——收口由人）
-  const branch = `socai/${opts.slug}`;
-  const cur = git(['rev-parse', '--abbrev-ref', 'HEAD'], cwd, env);
-  if (cur.status !== 0) {
-    err.write(`run: git rev-parse 失败: ${(cur.stderr || '').trim()}\n`);
-    return 1;
-  }
-  if ((cur.stdout || '').trim() !== branch) {
-    const dirty = dirtyPaths(cwd, env);
-    if (dirty.length > 0) {
-      if (cfg.baseline === 'reuse-head') {
-        err.write(`run: baseline=reuse-head——脏树 ${dirty.length} 个路径照旧带进 ${branch}\n`);
-      } else if (cfg.baseline === 'wip-anchor-then-branch') {
-        const c = git(['commit', '-am', `wip(anchor): ${opts.slug}`], cwd, env);
-        if (c.status !== 0) {
-          err.write(`run: wip anchor commit 失败（exit ${c.status}）: ${(c.stderr || '').trim()}\n`);
-          return 1;
-        }
-      } else {
-        err.write(`run: 工作树脏（${dirty.length} 个路径），先处理或改 baseline（baseline=${cfg.baseline || 'clean-cut'}）:\n`);
-        for (const p of dirty.slice(0, TAIL_MAX)) err.write(`  ${p}\n`);
-        return 1;
-      }
-    }
-    const has = git(['rev-parse', '--verify', `refs/heads/${branch}`], cwd, env);
-    const sw = has.status === 0
-      ? git(['switch', branch], cwd, env)
-      : git(['switch', '-c', branch], cwd, env);
-    if (sw.status !== 0) {
-      err.write(`run: git switch ${branch} 失败: ${(sw.stderr || '').trim()}\n`);
-      return 1;
-    }
-  }
-
-  const set = selectReadySet(entries, { max: cfg.parallel });
-  const result = {
-    ok: true,
-    phase: 'init',
-    slug: opts.slug,
-    branch,
-    run_id: runId,
-    next: set.map((e) => e.id),
-    remaining,
-    parallel: cfg.parallel,
-    max_waves: cfg.maxWaves,
-  };
-  if (cfg.waveCmd !== undefined) result.wave_cmd = cfg.waveCmd;
-  if (cfg.reviewWaves !== undefined) result.review_waves = cfg.reviewWaves;
-  // --init-only：A–D 跑完即出 init JSON exit 0，不进波循环（stdout 恒单行 JSON，同 --dry-run 口径）
-  if (opts['init-only'] === true) {
-    writeJson(out, result);
-    return 0;
-  }
-  if (opts.json === true || opts.json === 'true') writeJson(out, result);
-  else err.write(`run ${opts.slug}: init ok branch=${branch} run=${runId} ready=${result.next.length} remaining=${remaining}\n`);
-
-  // ---------- 步骤 F：波循环（run-loop-parallel）。循环里不放判断：每波重读 feature_list.json
-  // （executor 收工翻的是盘上文件），run 只消费 verify stdout 的 next 与四停点。
-  const slugDir = path.join(cwd, '.socai', opts.slug);
-  const flPath = path.join(slugDir, 'feature_list.json');
-  const readList = () => JSON.parse(readFileSync(flPath, 'utf-8'));
-  pruneOrphanWorktrees(cwd, opts.slug, env); // 上次 STOP/中断残留：分支已删的才清
-
-  const stopExit = (reason, feature) => {
-    writeJson(out, { next: 'STOP', reason, feature });
-    err.write(`run STOP ${feature}: ${reason}\n  worktree 不清（.socai/${opts.slug}/wt/ 留证）；处置后重跑 run 续\n`);
-    return 1;
-  };
-
-  // B2 翻回（保重试）：STOP 时 entry 若已被 executor 翻 passes:true，机械翻回 false + 清 commit——
-  // 否则重跑被 selectReadySet 排除 → readySet 空 → finish done「未合入却 done」。只动 passes/commit
-  // （I8 同款两字段）；与 flipEntry 同锁同原子写（并发读者不见半文件）；翻回失败不遮蔽原 STOP
-  // reason（done 假 done 还有 finish NOT_MERGED 兜底）。
-  const rewindEntry = (id) => {
-    try {
-      const release = acquireListLock(`${flPath}.lock`);
-      try {
-        const cur = readList();
-        const me = Array.isArray(cur) ? cur.find((x) => x && x.id === id) : null;
-        if (me && me.passes === true) {
-          me.passes = false;
-          delete me.commit;
-          writeListAtomic(flPath, cur);
-        }
-      } finally {
-        release();
-      }
-    } catch { /* 盘上 list 读不了/写不了/等锁超时 → 原样 STOP，兜底在 finish */ }
-  };
-
-  // f1–f6 单 entry 可并行段（run-loop-parallel）：worktree→prompt→spawn→verify→fixer 循环。
-  // --parallel N 时波内全部 entry 的本段同时发起（Promise.all，各自 worktree/prompt/spawn）；
-  // --parallel 1 单元素，与串行同一条代码路径。不改 runVerify/spawn 语义——并行只是编排面扇出。
-  // 返回 {ok:true}（验证过、待 merge）| {infra:true}（spawn 失败一次，波内累计）| {stop:{reason,feature}}。
-  // verify delta_base 同口径（fixer 轮 B2）：jsonl 里本 feature 上轮 review 事件 head——verify 只在
-  // next:'review' 时算它（1671-1677），fixer 缩 diff 后 next:'next' 无输出，复审入口就在 run 侧自取。
-  // head 与当前相同则不用（delta diff 会为空，与 verify 回落批基线全量审同口径）。
-  const priorReviewHead = (id, head) => ((readEvents(env, opts.slug) || [])
-    .filter((e) => e.type === 'review' && e.feature === id
-      && typeof e.head === 'string' && e.head && e.head !== head)
-    .pop() || {}).head;
-  const stopOf = (entry) => (reason) => ({ stop: { reason, feature: entry.id } });
-  const runEntrySpawn = async (entry, batchBase) => {
-    const stop = stopOf(entry);
-    // f1 worktree（base=波头 batch_base；INVALID_BASE 等 → STOP）
-    let wt;
-    try {
-      wt = setupWorktree(cwd, opts.slug, entry.id, batchBase).worktree;
-    } catch {
-      return stop(`worktree_failed:${entry.id}`);
-    }
-    // f1.5 账本拷贝进 worktree（B1）：worktree 不带 .socai（gitignore 不 checkout）→ executor 开工
-    // 仪式（跑 init.sh / 读 repo-notes）在 worktree cwd 会落空 → 开工即停 BLOCKER env。拷副本进去；
-    // 正本仍在主仓 ledger（prompt 的 repo-notes 行指主仓绝对路径，追加才持久）。
-    try {
-      const wtLedger = path.join(wt, '.socai', opts.slug);
-      mkdirSync(wtLedger, { recursive: true });
-      for (const f of ['init.sh', 'repo-notes.md']) {
-        const srcP = path.join(slugDir, f);
-        if (existsSync(srcP)) {
-          copyFileSync(srcP, path.join(wtLedger, f));
-          if (f === 'init.sh') chmodSync(path.join(wtLedger, f), 0o755);
-        }
-      }
-    } catch {
-      return stop(`worktree_ledger_copy_failed:${entry.id}`);
-    }
-    // f2 spawn prompt（仓目录 = worktree——executor 在隔离分支干活；分支/账本契约按 worktree 流覆写）
-    let promptPath = path.join(slugDir, `feature-${entry.id}.prompt.md`);
-    writeFileSync(promptPath, buildSpawnPrompt(opts.slug, entry, {
-      cwd: wt,
-      branch: worktreeBranch(opts.slug, entry.id),
-      ledgerDir: slugDir,
-    }));
-    // B2 复审记忆：上轮 review 判 blocker（next:fixer）→ 置位——fixer 缩 diff 后 verify next:'next'
-    // 也不许逃复审（spec：blocker→fixer→delta 复审）。review 过（next）即复位。
-    let reviewFixPending = false;
-    for (;;) {
-      // f3 spawn executor / fixer（throw 一律 INFRA——真假由计数与封顶兜，循环里不判读）
-      try {
-        await spawnFeature({ slug: opts.slug, entry, promptPath, worktree: wt, cwd, runJson, env, hooks });
-      } catch {
-        return { infra: true };
-      }
-      // f4 verify：账本面（.socai/<slug>/、事件、tamper）=主仓 cwd；git/gate 面=worktree repo
-      const vout = [];
-      const vcode = await runVerify(
-        { slug: opts.slug, base: batchBase, feature: entry.id, cwd, repo: wt },
-        { env, out: { write: (s) => vout.push(s) }, err },
-      );
-      if (vcode !== 0) return stop(`verify_exit:${vcode}`);
-      const v = JSON.parse(vout.join(''));
-      if (v.next === 'STOP') return stop(v.reason || 'verify_stop');
-      if (v.next === 'fixer') {
-        // f5 klass 双通道（P2-10）：attempt 真源 = decisions.log fixer 决策行，封顶 FIXER_CAP
-        const klass = String(v.reason || '').startsWith('gate:') ? 'gate' : 'blocker';
-        const attempt = countFixerEvents(env, opts.slug, entry.id, klass, cwd) + 1;
-        if (attempt > FIXER_CAP) return stop(`fixer_exhausted:${klass}`);
-        promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
-        writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
-        continue; // 回 f4：fixer 产物再过一轮 verify（prompt 已换）
-      }
-      // f6 review 轮（run-loop-review-fixer）：verify 判 review（is-high-risk / diff>300 行）或
-      // entry.risk==='high' 或上轮 review 判 blocker（reviewFixPending，B2：fixer 缩 diff 后 verify
-      // next:'next' 也不许逃复审）→ reviewFeature（跨模型 diff-review，git 面=worktree、verdict 账本=主仓
-      // cwd）→ runReviewDone 消费（blocker→fixer / unavailable→review_retry / 无 blocker→next）。run 不加
-      // 判断：决策全部读 review-done stdout 的 next；reviewFeature ok:false（模型挂 / 围栏坏 / diff 失败）
-      // 也照交 review-done——其已把 verdict 文件重写 unavailable 占位（B1 stale），unavailable 由 review-done
-      // 判（I12：不计 infra_fails 不 STOP）。THEATER_RISK 只在 reviewFeature 内打 stderr，不阻塞。
-      if (v.next === 'review' || entry.risk === 'high' || reviewFixPending) {
-        // verify 只在 next:'review' 时算 delta_base（上轮 review head）；无上轮回落 base——
-        // base 原样当 deltaBase 会让首审吃「接续审」假约束（reviewFeature 对 deltaBase 真值即加增量节），
-        // 故 ===batchBase 归一为全量（与 verify「无 delta 回落批基线全量审」同口径）。
-        // B2：fixer 缩 diff 后 verify next:'next' 无 delta_base 输出 → run 侧按 verify 同口径自取
-        // 上轮 review 事件 head（无上轮 / head 同当前 → undefined = 全量审）。
-        let deltaBase = v.delta_base && v.delta_base !== batchBase ? v.delta_base : undefined;
-        if (!deltaBase) deltaBase = priorReviewHead(entry.id, git(['rev-parse', 'HEAD'], wt, env).stdout.trim());
-        let rv = null;
-        let rd = null;
-        for (;;) {
-          const head = git(['rev-parse', 'HEAD'], wt, env).stdout.trim();
-          rv = await reviewFeature({ slug: opts.slug, entry, base: batchBase, head, deltaBase, repo: wt, ledgerCwd: cwd, runJson, env, hooks });
-          const rdOut = [];
-          const rdCode = runReviewDone({ slug: opts.slug, feature: entry.id, cwd, repo: wt }, { env, out: { write: (s) => rdOut.push(s) }, err });
-          if (rdCode !== 0) return stop(`review_done_exit:${rdCode}`); // 兜底（validate/用法红）——防 review-done 裸崩出循环
-          rd = JSON.parse(rdOut.join(''));
-          if (rd.next !== 'review_retry') break;
-          deltaBase = undefined; // reviewer 挂：不重 spawn executor，按 review-done 口径全量 base..HEAD 重审
-        }
-        if (rd.next === 'STOP') return stop(rd.reason || 'fixer_exhausted:review');
-        if (rd.next === 'fixer') {
-          // blocker → fixer prompt（attempt 真源 = blocker 类 fixer 事件，post-log 无 +1——review-done
-          // 已先落本轮事件，其 reviewAttempts = 事件数恰为本轮轮号；封顶判在 review-done，run 不重复计数）
-          // → 回 f3：spawn fixer → f4 verify →（gate 红走 f5 双通道 / 过了再进本段 delta 复审）。
-          reviewFixPending = true; // B2：fixer 后无论 verify 口径如何（diff 缩回阈值内→next:next 也算）必须 delta 复审
-          const attempt = countFixerEvents(env, opts.slug, entry.id, 'review', cwd);
-          promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
-          writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, { reason: rd.reason, gates: [], review: rv.verdict }, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
-          continue;
-        }
-        reviewFixPending = false; // review 过（next）→ 可合并
-      }
-      break; // 低风险不审（直接 merge）/ review 过（next）→ 可合并
-    }
-    return { ok: true };
-  };
-
-  // f7–f8 merge 段：串行、按 ready-set 数组序（cherry-pick 顺序确定，结果不随完成顺序漂移）。
-  // 同波各 entry 的 worktree 同基于波头 batch_base、白名单互不交集——并行段不写主仓树，
-  // merge 是唯一的主仓写者，串行化后与逐 entry 跑完全同语义。
-  const mergeEntry = async (entry, batchBase) => {
-    const stop = stopOf(entry);
-    // f7 merge：entry.commit 以盘上 list 为准（executor 收工翻的是文件，内存 entry 没有它）
-    let fresh = null;
-    try {
-      fresh = readList().find((e) => e && e.id === entry.id) || null;
-    } catch { /* 落盘被外部动过 → commit_missing */ }
-    const commit = fresh && typeof fresh.commit === 'string' && fresh.commit ? fresh.commit : null;
-    if (!commit) return stop(`commit_missing:${entry.id}`);
-    // merge 三查（fail-closed，pick 前拦；worktree 不 teardown 留证）。查 1：commit 必须是纯 sha——
-    // '-n' 之类会被 cherry-pick 当 flag 吞（重写历史/半暂存）；查 2：batch_base..commit 恰一 commit
-    // ——多 commit entry pick 进主仓会把未压的 wip 一起拖进来；rev-list 解析失败同 sha → 同拦。
-    if (!/^[0-9a-f]{7,40}$/.test(commit)) return stop(`INVALID_COMMIT_SHA:${entry.id}`);
-    const rl = spawnSync('git', ['-C', cwd, 'rev-list', '--count', `${batchBase}..${commit}`], { encoding: 'utf8', env });
-    if (rl.status !== 0 || rl.stdout.trim() !== '1') return stop(`NOT_SINGLE_COMMIT:${entry.id}`);
-    // 已合入短路（B2 翻回重试配套）：重试 entry 的 patch 已在主仓 HEAD（或重试 commit 是空树差）
-    // → 再 pick 必「now empty」exit 1 假死（git 实证）→ 跳过 pick 直接走验收；dst=当前 HEAD。
-    // 两端树全等（--quiet 空 diff）→ 其白名单面必等，树校验不必重跑。
-    const noOp = git(['diff', '--quiet', 'HEAD', commit], cwd, env).status === 0;
-    if (!noOp) {
-      const cp = spawnSync('git', ['-C', cwd, 'cherry-pick', commit, '--'], { encoding: 'utf8', env }); // '--' 分隔：commit 不当 flag 解析
-      if (cp.status !== 0) {
-        const msg = `${cp.stdout || ''}\n${cp.stderr || ''}`;
-        const unmerged = spawnSync('git', ['-C', cwd, 'ls-files', '-u'], { encoding: 'utf8', env }); // 未合并 index 探测必须在 --abort 之前——abort 清 index，之后查恒空（分类死码）
-        spawnSync('git', ['-C', cwd, 'cherry-pick', '--abort'], { encoding: 'utf8', env }); // 主仓回滚；worktree 留证
-        if (/conflict/i.test(msg) || (unmerged.status === 0 && unmerged.stdout.trim() !== '')) {
-          rewindEntry(entry.id); // 翻回 passes:false——否则重跑被 readySet 排除 → 假 done（B2）
-          return stop(`MERGE_CONFLICT:${entry.id}`);
-        }
-        // 非冲突失败（index.lock / 对象悬空等）：同翻回保重试；reason 取首条 fatal/error 行
-        // （git 锁失败 stderr 尾行是 epilogue，根因在中段——取尾行无诊断价值）
-        rewindEntry(entry.id);
-        logEvent('flip', { schema: 2, origin: 'batch', feature: entry.id, from: true, to: false, why: 'merge_failed' }, { slug: opts.slug, cwd, env, err });
-        const lines = msg.split('\n').map((l) => l.trim()).filter(Boolean);
-        const fatal = lines.find((l) => /^(fatal|error):/i.test(l)) || lines[0] || 'cherry-pick failed';
-        return stop(`merge_failed:${fatal}`);
-      }
-      // 查 3（pick 后树校验）：entry 的 whitelist 面 pick 后必须与 HEAD 相等——不等 = pick 前主仓
-      // 同文件被并发写者/hook 动过（3-way 合了别人的改动），半合不算合：fail-closed STOP（worktree
-      // 留证人看）。entry 同 B2 翻回保重试——此处 pick 已成、patch-id 已在 HEAD，留 passes:true 时下轮
-      // finish 的 git cherry 查不出 NOT_MERGED → 树校验红被静默跳过直达假 done。按 whitelist 收窄：多 entry
-      // 波 HEAD 已带别人改动，全树 diff 必误杀；无 whitelist 的 entry 自称全仓面 → 全树比。
-      const wl = Array.isArray(fresh.whitelist) ? fresh.whitelist.filter((p) => typeof p === 'string' && p) : [];
-      const treeDiff = wl.length > 0
-        ? spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD', '--', ...wl], { encoding: 'utf8', env })
-        : spawnSync('git', ['-C', cwd, 'diff', '--quiet', commit, 'HEAD'], { encoding: 'utf8', env });
-      if (treeDiff.status !== 0) {
-        rewindEntry(entry.id); // 翻回（B2）：重跑重驱动 entry（重 spawn / 重 pick / 树校验重过），不凭旧 pick 直通 done
-        return stop(`MERGE_VERIFY_FAILED:${entry.id}`);
-      }
-    }
-    logEvent('merge', {
-      schema: 2,
-      origin: 'batch',
-      feature: entry.id,
-      src: commit,
-      dst: git(['rev-parse', 'HEAD'], cwd, env).stdout.trim(),
-    }, { slug: opts.slug, cwd, env, err });
-    teardownWorktree(cwd, opts.slug, entry.id);
-    // f8 artifact 验收（entry.artifact 声明了才跑）
-    if (fresh.artifact) {
-      const specPath = path.join(slugDir, '.verify', `${entry.id}.spec.md`);
-      writeFileSync(specPath, synthesizeSpec(entry.id, fresh, fresh.test_cmd));
-      const checker = resolveRuntime('check-artifact.sh', cwd, env);
-      if (!checker || (spawnSync('bash', [checker, specPath], { cwd, encoding: 'utf8', env }).status ?? 1) !== 0) {
-        rewindEntry(entry.id); // 同 B2：验收红但已翻 passes → 翻回让重跑能重试（改动已合入，重试走 noOp 短路）
-        return stop(`artifact_failed:${entry.id}`);
-      }
-    }
-    return { ok: true };
-  };
-
-  let waves = 0;
-  let infraFails = 0;
-  for (;;) {
-    let cur;
-    try {
-      cur = readList();
-    } catch (e) {
-      err.write(`run: 重读 feature_list.json 失败: ${e.message}\n`);
-      return 1;
-    }
-    const ready = selectReadySet(cur, { max: cfg.parallel });
-    if (ready.length === 0) break; // 空 → 跳收尾
-    waves += 1;
-    const batchBase = git(['rev-parse', 'HEAD'], cwd, env).stdout.trim();
-    if (!batchBase) {
-      err.write('run: git rev-parse HEAD 失败，波循环停\n');
-      return 1;
-    }
-    appendFileSync(path.join(slugDir, 'progress.md'), `wave=${waves} batch_base=${batchBase} entries=${ready.map((e) => e.id).join(',')}\n`);
-    // 并行扇出（run-loop-parallel）：波内全部 entry 的 f1–f6 同时发起；--parallel 1 → 单元素同路径。
-    const outcomes = await Promise.all(ready.map((e) => runEntrySpawn(e, batchBase)));
-    // 收口：merge 串行、ready-set 数组序；任一 STOP 不中途杀——本波其余 entry 照常跑完并收口，波末整体 STOP。
-    let stopInfo = null;
-    let lastInfra = null;
-    for (let i = 0; i < ready.length; i++) {
-      const outcome = outcomes[i];
-      if (outcome.stop) {
-        if (!stopInfo) stopInfo = outcome.stop; // 数组序首个 STOP 为上报口径
-        continue;
-      }
-      if (outcome.infra) {
-        infraFails += 1; // 波内累计（infraFails 跨波持续）
-        lastInfra = ready[i].id;
-        continue; // 单次 infra：entry 留在盘上（passes 仍 false），下一波重试——不解读不重判
-      }
-      const merged = await mergeEntry(ready[i], batchBase);
-      if (merged.stop && !stopInfo) stopInfo = merged.stop;
-    }
-    if (!stopInfo && infraFails >= 2) stopInfo = { reason: `infra_fails:${infraFails}`, feature: lastInfra };
-    if (stopInfo) return stopExit(stopInfo.reason, stopInfo.feature);
-    // ---------- 波末 checkpoint 两道（run-wave-gate-checkpoint）：cherry-pick 全部完成后、下一波（及
-    // --max-waves 状态卡）前。逐 entry 的 verify 看不到跨 entry 的洞（真仓实证：attack description 超预算
-    // 不在任何 entry 白名单里）——全量门与阶段 review 都过了才许进下一波 / 出状态卡（attended 同门）。
-    // 道 1 wave_cmd 全量门：bash -c 于主仓 cwd，非 0 → STOP WAVE_GATE_FAILED:<n>，stderr 附输出尾部
-    // ≤TAIL_MAX 行；worktree 已被 f7 teardown、cherry-pick 不回滚（人看），处置后重跑 run 续。
-    if (cfg.waveCmd) {
-      const g = spawnSync('bash', ['-c', cfg.waveCmd], { cwd, encoding: 'utf8', env, maxBuffer: 64 * 1024 * 1024 });
-      if (g.status !== 0) {
-        err.write(`wave_cmd exit ${g.status}（主仓 cwd）输出尾部:\n`);
-        const lines = `${g.stdout || ''}${g.stderr || ''}`.split('\n').filter((l) => l.trim() !== '');
-        for (const l of lines.slice(-TAIL_MAX)) err.write(`  ${l}\n`);
-        return stopExit(`WAVE_GATE_FAILED:${waves}`, `wave-${waves}`);
-      }
-    }
-    // 道 2 review_waves 阶段检查点：reviewFeature（占位 entry id=wave-<n>，risk:high，verdict 落主仓
-    // ledger 的 .socai/<slug>/.review/wave-<n>.json），diff 区间 = 本波 batch_base..HEAD。blocker 非空 →
-    // STOP REVIEW_CHECKPOINT:<n>（stderr 列 id / severity / file:line / title），无 blocker → 记 review
-    // 事件继续；ok:false / infra → stderr warn + infra 事件继续——检查点不是门（reviewer 挂不阻塞流程），
-    // 与 entry 级 I12 口径一致。封顶/fixer 不在这里：blocker 停给人处置（修 / plan-revise / 接受）。
-    if (Array.isArray(cfg.reviewWaves) && cfg.reviewWaves.includes(waves)) {
-      const cpEntry = { id: `wave-${waves}`, title: `wave ${waves} 阶段审查`, risk: 'high' };
-      const cpHead = git(['rev-parse', 'HEAD'], cwd, env).stdout.trim();
-      const rv = await reviewFeature({ slug: opts.slug, entry: cpEntry, base: batchBase, head: cpHead, repo: cwd, runJson, env, hooks, err });
-      if (rv && rv.ok) {
-        const blockers = Array.isArray(rv.verdict && rv.verdict.blocker) ? rv.verdict.blocker : [];
-        if (blockers.length > 0) {
-          err.write(`REVIEW_CHECKPOINT:${waves} — ${blockers.length} 个 blocker:\n`);
-          for (const b of blockers) err.write(`  ${b && b.id} [${b && b.severity}] ${b && b.file}:${b && b.line} ${b && b.title}\n`);
-          return stopExit(`REVIEW_CHECKPOINT:${waves}`, cpEntry.id);
-        }
-        logEvent('review', {
-          schema: 2, origin: 'batch', feature: cpEntry.id, verdict: rv.verdict.verdict,
-          blocker: [], concern: [], nit: [], topics: [], delta: 0, next: 'next', head: cpHead,
-        }, { slug: opts.slug, cwd, env, err });
-      } else {
-        err.write(`⚠️ run: wave-${waves} 阶段 review 不可用（${(rv && rv.reason) || 'reviewer 失败'}）——检查点不是门，继续\n`);
-        logEvent('infra', { schema: 2, origin: 'batch', feature: cpEntry.id, where: 'review', error: (rv && rv.reason) || 'review_unavailable' },
-          { slug: opts.slug, cwd, env, err });
-      }
-    }
-    if (cfg.maxWaves > 0 && waves >= cfg.maxWaves) {
-      const after = readList();
-      const nxt = selectReadySet(after, { max: cfg.parallel }).map((e) => e.id);
-      const passed = after.filter((e) => e.passes === true).length;
-      writeJson(out, { next: nxt, passes: `${passed}/${after.length}`, waves, infra_fails: infraFails });
-      err.write(`run ${opts.slug}: --max-waves ${cfg.maxWaves} 到——passes ${passed}/${after.length} next=[${nxt.join(',') || '∅'}] infra_fails=${infraFails}\n`);
-      return 0;
-    }
-  }
-
-  // ---------- 收尾：readySet 空 → runFinish done（I4 前置由 runFinish 把关，拒绝即透传 exit 1）
-  const fout = [];
-  const fcode = runFinish({ slug: opts.slug, status: 'done', cwd }, { env, out: { write: (s) => fout.push(s) }, err });
-  if (fcode !== 0) return fcode; // finish 的 stderr 已直连透传
-  const fj = JSON.parse(fout.join('') || '{}');
-  if (fj.next === 'distill') {
-    out.write(`distill required: ${fj.prompt}（蒸馏由人会话 spawn）\n`);
-    return 0;
-  }
-  writeJson(out, { ...fj, slug: opts.slug, waves, infra_fails: infraFails });
-  return 0;
-}
-
-// ---------- report：9 指标从 jsonl 出表（B8，eval 基线对照；jsonl 只读） ----------
 
 const GAP_SPLIT_MIN = 120; // 事件 gap > 2h → 拆 gap_min 不计工时（run 2 的三天中断不算工作时长）
 const REVIEW_INFRA_RE = /review/i; // infra where 命中 → review 类 infra（diff-review / final_diff_review）
@@ -3564,7 +2293,7 @@ function usageTotals(usages) {
     const t = Number(u.tokens);
     if (u.tokens == null || !Number.isFinite(t) || u.usage_missing === true) missingEvents += 1;
     else tokens += t;
-    // cost 对称面：runAgent 只对 /claude/ 后端解析 costUsd（socai-backends.mjs），其余后端恒 null 而 tokens 合法
+    // cost 对称面：spawn 生产端只对 /claude/ 后端解析 costUsd（socai-routing 时代口径），其余后端恒 null 而 tokens 合法
     // → Number(null)=0 是有限数，曾把未知花费当 $0 并入合计（totals.cost_usd 系统性虚低）。两轴各自标注，互不吞并。
     const c = Number(u.costUsd);
     if (u.costUsd == null || !Number.isFinite(c)) costMissingEvents += 1;
@@ -4218,14 +2947,15 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
     out.write(`${USAGE}\n`);
     return 0;
   }
-  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'finish' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor' && cmd !== 'run' && cmd !== 'flip') {
+  // 保留面（review C3 统一，9 子命令）：run 波循环 / finish 守卫已退役（ADR 0003）。
+  if (cmd !== 'plan-next' && cmd !== 'plan-revise' && cmd !== 'verify' && cmd !== 'review-done' && cmd !== 'report' && cmd !== 'resume' && cmd !== 'anchor' && cmd !== 'doctor' && cmd !== 'flip') {
     err.write(`${USAGE}\n`);
     return 2;
   }
   let opts;
   try {
-    // report 的 --json/--all 是布尔 flag；finish 的 --json 取 '{…}' 值——按命令注入，不共用 BOOL_FLAGS
-    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : cmd === 'run' ? ['dry-run', 'json', 'init-only'] : []);
+    // report 的 --json/--all 是布尔 flag，经 extraBool 注入，不共用 BOOL_FLAGS
+    opts = parseFlags(rest, cmd === 'report' ? ['json', 'all'] : cmd === 'plan-next' ? ['ready-set'] : []);
   } catch (e) {
     err.write(`${USAGE}\n${e.message}\n`);
     return 2;
@@ -4238,9 +2968,8 @@ export async function main(argv = process.argv.slice(2), hooks = {}) {
   if (cmd === 'resume') return runResume(opts, { env, out, err });
   if (cmd === 'anchor') return runAnchor(opts, { env, out, err });
   if (cmd === 'doctor') return runDoctor(opts, { env, out, err });
-  if (cmd === 'run') return runRun(opts, { env, out, err, hooks });
   if (cmd === 'flip') return flipEntry(opts, { out, err });
-  return runFinish(opts, { env, out, err });
+  return 2;
 }
 
 // realpathSync 沿 socai-call.mjs:392 模式：经 symlink 调用（~/.local/bin/socai-batch）时

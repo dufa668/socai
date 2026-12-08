@@ -13,7 +13,8 @@
 #       拷贝 goal/00-master/NN-*.spec.md 到 logs/snapshots/<run_id>/plans/
 #   run-log.sh finish [--run-id ID] [--status done|blocked|aborted] [--json '{...}'] [--force]
 #       --json 必带 distill 键（缺 → exit 1）；--status done 且 jsonl 有红 gate 其后同批无 pass → exit 1
-#       refuse（--force 放行）。守卫是兜底，正常收口走 socai-batch finish（I4 前置更严）。
+#       refuse（--force 放行）。守卫是兜底；socai-batch finish 已随 run 循环退役（ADR 0003），
+#       本子命令为 legacy run / eval 流程保留（bug-memory ingest 流程引用，C8 非目标）。
 #   run-log.sh spike   --slug S --hypothesis "<text>" --outcome go|pivot|kill [--duration-min N] [--note "..."]
 #                      [--json '{…}']（附加键透传；与已校验字段冲突 → exit 2 不写）（结案 1 行 → $SOCAI_LOG_ROOT/spikes.jsonl，不碰 runs/ 与 current/）
 #

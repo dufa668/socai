@@ -2,6 +2,10 @@
 
 > 行为契约的人读镜像：agent 行为 GWT 是 SSOT；脚本行为机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 > 协议层 SSOT：.claude/skills/socai/SKILL.md；机械校验：node --test test-fixtures/protocol-baseline.test.mjs。
+> **run 循环契约由 specs/socai/native-orchestration.spec.md 接替（ADR 0003）**：run 波循环（波调度 /
+> worktree / cherry-pick merge / wave_cmd / review_waves）、finish 守卫与 distill 机械触发已退役；
+> 本 spec 只留保留件（plan-next / verify / review-done / flip / report / resume / anchor / doctor）与
+> 与载体无关的编排纪律（baseline / merge / auto / 证伪轨 / 评估基线）。
 
 ## 开工 baseline（三选一，计划会话写进 run.json）
 
@@ -25,14 +29,13 @@ And 收尾只按已选 target 收口（squash 到 target，或 keep-branch 留�
 ## auto 停点
 
 ```GWT
-Given 闸门模式 auto（非 attended）
-When run 波循环自跑
+Given 闸门模式 auto（无人值守）
+When 原生编排循环自跑
 Then 跳过每批 y/n；gate+fixer 自跑；spawn fixer 的唯一触发 = verdict.blocker 非空 ∨ 任一 gate exit≠0（I5，含内置 gate tree_clean/wip_head；concern/nit 永不触发 fixer——disposition fix-now|accept|defer 只 fix-now 进 carry `- [ ]`，defer 进 `- [~]`，accept 只进事件）
 And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，双通道封顶——gate:*/blocker:* 各 cap 3，attempt 真源 = decisions.log，任一类满 → STOP fixer_exhausted:<类>）→ delta 重审；concern 按 disposition 落 carry 或只进事件
-And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续，finish 拒 done（--accept-unreviewed 接受）
-And 停点以 run-loop 节停点清单为准
+And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续（收口前 sweep 清零或由人显式接受）
+And 停点以 native-orchestration spec「## 停点」5 类为准
 And 不停：仅因 is-high-risk 命中或 risk: high
-And attended = --max-waves 1：波末出状态卡 exit 0 等人看过再跑，不在波内问 y/n
 ```
 
 ## auto 无人值守（默认推荐路线，禁问）
@@ -55,7 +58,7 @@ And 一律走默认推荐路线，假设记 progress.md：
 
 ```GWT
 Given 子 plan risk: high 且属打包 / SEA / 权限 / sidecar 类
-When run 派写手
+When 编排会话派写手
 Then 须满足其一：配了 roles.executor_high_risk，或子 plan 声明了产物验收字段（完整语义见 B05）
 And 只记账 HIGH_RISK_WEAK_EXECUTOR=1 不算完成
 ```
@@ -64,28 +67,21 @@ And 只记账 HIGH_RISK_WEAK_EXECUTOR=1 不算完成
 
 ```GWT
 Given 任一子 plan 含独占行 acceptance.artifact: kind=app-size max=<N>M measure=du-app [path=<dir>]
-When 全批 done 收尾（或该批 gate 后）
-Then run 必须对每份声明了字段的子 plan 跑 bash .claude/skills/socai/_runtime/check-artifact.sh <子plan>
+When 该批 verify 后 / 收口前
+Then 必须对每份声明了字段的子 plan 跑 bash .claude/skills/socai/_runtime/check-artifact.sh <子plan>
 And 量的是 mount 后安装 .app 的 du -sm，≤ max 才过（--check / staging 数字不得顶替）
-And 脚本非 0（超标或找不到 .app/.dmg）→ 停，回 fixer 或喊人（auto 停点「产物验收失败」即此命令非 0）
+And 脚本非 0（超标或找不到 .app/.dmg）→ 停，回 fixer 或喊人（停点 artifact_failed 即此命令非 0）
 And 子 plan 无 acceptance.artifact 字段 → exit 0（跳过），不阻塞收口
 ```
 
 ## 执行日志（$SOCAI_LOG_ROOT，默认 ~/.local/share/socai/logs）
 
 ```GWT
-Given /socai 开工且 run-log.sh 可用
-When run 落定 slug / baseline / merge / executor / reviewer（后三者取 run.json）
-Then run 必须 `run-log.sh start` → 计划落盘后 `snapshot-plans --from .socai/<slug>` → recall event → 收尾 `finish --status done|blocked|aborted`；任何中断路径（blocked/放弃/会话将断）都必须 finish 清 current/ 指针
-And 开工 start 前 current/<slug> 已存在 → 报有烂尾 run，先 finish 或续跑；日志不得 commit 进目标仓
-And 事件 schema（字段集 / origin / topics / schema:1 映射）以 test-fixtures/run-log.test.mjs 与 usage-event.test.mjs 为准
-```
-
-```GWT
 Given runs/ 下已有 jsonl
 When `socai-batch report [--run <id> | --all | --last N] [--json]`
 Then report 从 jsonl 实算 9 指标 + 价值字段与跨 run summary；公式与除零口径以 socai-batch.test.mjs / exec-report.test.mjs 为准；jsonl 100% 只读，人读表到 stderr、`--json` 到 stdout
 And `--slug` 且 decisions.log 在 → 输入改决策账本+feature_list+hook-denies（token/duration 归 transcript）
+And run 循环退役后 jsonl 不再有循环机械写方（socai-call plan-review/usage 事件与 legacy run 仍写）；编排分叉账 = decisions.log（I-2），事件 schema 以 test-fixtures/run-log.test.mjs 与 usage-event.test.mjs 为准
 ```
 
 ## 证伪前后取舍（/socai-spike vs /socai）
@@ -117,20 +113,17 @@ Then 锚点落 repo-notes.md（计划会话不碰源码——零渗漏铁律不�
 ```GWT
 Given 改 prompt / gate / 流程（含 SKILL、executor/reviewer 协议、socai-batch 口径）前后
 When 想知道「改完了没有 / 改好没有」
-Then 各跑一条真实 run 并 `socai-batch report --last 1 --json`，对照 `docs/socai-eval-baseline.md`（总时长、review/轮、fixer/轮、人工介入）
-And 基线数字只能来自 report 对真实 jsonl 的实算，禁止手抄推算占位
+Then 各跑一条真实编排并 `socai-batch report --slug <slug> --json`（原生口径 = 决策账本 + feature_list；token/duration 由 transcript 度量），对照 `docs/socai-eval-baseline.md`
+And legacy jsonl 面（--run/--all/--last）沿用旧基线数字的实算与对照
+And 基线数字只能来自 report 对真账本 / jsonl 的实算，禁止手抄推算占位
 And 实测与基线冲突 → 以实测为准更新基线文档，不回头改代码或推算
 And `unfinished:true` 的 run 不进时长对照；`exec_fallback:true` 的 exec 列不可比
 ```
 
 ## 收尾蒸馏（distill，自进化闭环）
 
-```GWT
-Given 本 run jsonl 含 gate 红 / fixer / CONCERNS / infra / 假绿标 任一（触发判定见 socai-batch.test.mjs）
-When 收尾（run_finish 前评估）
-Then 收尾会话 spawn 蒸馏器（模板 _runtime/distill.prompt.md）→ `finish --distill=done` 收口；质量闸（四元组 lesson / 防回归断言 / trigger_keywords / 根因未核实标「待核」）见 distill.prompt.md
-And 全绿无波折 → 豁免蒸馏，finish --json 记 distill=skipped_clean
-```
+> run 循环的 finish --distill 机械触发已退役（ADR 0003）：蒸馏器 spawn 与 lesson 落盘由编排会话按
+> bug-memory 流程执行（模板 _runtime/distill.prompt.md；ingest 走 `bug-memory.sh ingest`）。
 
 ```GWT
 Given 目标仓没有 vendored bug-memory.sh
@@ -177,18 +170,8 @@ And auto 模式下非 trivial 目标无合法 JSON → STOP，不降级 markdown
 
 ```GWT
 Given feature_list.json 已过 validator 门
-When run 跑每批循环
-Then 四动词机械推进：plan-next（选下一条 + 落 .socai/<slug>/feature-<id>.prompt.md）→ spawn executor（开工仪式）→ verify（gate）→ review-done（verdict 消费）；机械口径以 socai-batch.test.mjs 为准
-```
-
-## run 脚本循环（socai-script-orchestrator：run-init 初始化 + run-loop-serial 串行闭环）
-
-```GWT
-Given 五件套齐且 goal 可得（--goal 或 run.json），要脚本跑循环
-When `socai-batch.mjs run --slug <slug> --parallel 1`（非 dry-run）
-Then 初始化（--from 拷五件套 / doctor / run-log start / 分支）后进波循环：启动清「已无分支」残留 worktree；每波重读 feature_list.json 取 ready-set，波头记 batch_base 追 progress wave 行；逐 entry worktree → spawn → verify（账本面主仓 cwd，git/gate 面 worktree）→ fixer ≤3 轮换 prompt 重验（attempt 真源 = jsonl fixer 事件）→ cherry-pick 三查（纯 sha / 恰一 commit / `--` 分隔）+ pick 后 whitelist 树校验（不等 = 半合拒）+ merge + teardown → artifact 走 check-artifact
-And 停点一律 stdout 单行 {next:"STOP",reason,feature} + exit 1：波内停点 worktree 留证（spawn INFRA ≥2 / fixer_exhausted / INVALID_COMMIT_SHA / NOT_SINGLE_COMMIT / MERGE_VERIFY_FAILED / MERGE_CONFLICT（--abort 回滚）/ 非冲突失败（翻回 + flip 事件）/ artifact_failed）；波末 WAVE_GATE_FAILED:<n>（wave_cmd 全量门非 0，cherry-pick 不回滚）/ REVIEW_CHECKPOINT:<n>（review_waves 阶段审 blocker，cherry-pick 同不回滚，检查点非门 infra/warn 继续）；--max-waves 到 → 状态卡 exit 0 不收口
-And readySet 空 → runFinish done 收口（distill required 则打印 prompt 路径等人）；循环里不放判断——run 只读 verify 的 next 与停点
+When 原生编排会话跑每批循环
+Then 四动词机械推进：plan-next（选下一条 + 落 .socai/<slug>/feature-<id>.prompt.md）→ 编排会话按 prompt spawn executor（开工仪式）→ verify（gate）→ review-done（verdict 消费）；机械口径以 socai-batch.test.mjs 为准
 ```
 
 ```GWT
@@ -207,25 +190,15 @@ And 收工向 repo-notes.md 追加 ≤10 行（新发现 / 坑 / 测试命令）
 And 返回 ≤6 行摘要 + 一行 `E2E: pass <cmd>` | `E2E: n/a`
 ```
 
-## 脚本编排者 run
-
-```GWT
-Given 五件套 + run.json
-When socai-batch run
-Then doctor 非 0 exit 2；每波 ready-set ≤ parallel；每 entry worktree + cherry-pick 三查+树校验，冲突 STOP；停点 exit 1；next:none 调 finish；不调 plan-revise、不解读摘要
-And risk:high/risk.high → review→review-done：blocker→fixer→delta 复审；低风险直接 merge
-And review 判过 blocker → fixer 后必须 delta 复审（verify 判 next 也审，delta_base=上轮 review head），不许未复审即 merge
-And reviewFeature infra（模型挂/diff 失败）重写 .review/<id>.json 为 unavailable 占位，review-done 不吃上轮 verdict（旧 CONCERNS 烧 fixer / 旧 APPROVE 未审即 merge 是数据假）
-```
-
 ## review verdict 协议（I6，mechanical-loop B1）
 
 ```GWT
 Given reviewer 或 socai-call diff-review 产出 review 结论
-When run 机械消费 verdict
-Then 报告末尾必有 `socai-verdict` JSON 围栏；spawn prompt 给 verdict_path 时 reviewer 先落盘围栏 JSON 再输出（run 只传路径、不转录）
+When review-done 机械消费 verdict
+Then 报告末尾必有 `socai-verdict` JSON 围栏；spawn prompt 给 verdict_path 时 reviewer 先落盘围栏 JSON 再输出（编排会话只传路径、不转录）
 And spawn prompt 给 delta_base 时只审 delta_base..HEAD，不重复上轮 concern
-And run 透传 gate_summary_path（.review/<feature>.gate-summary.md），reviewer 先读 gate 真值再审，已绿 gate 不重复报
+And verify stdout 的 gate_summary_path（.review/<feature>.gate-summary.md）原样透传给 reviewer，reviewer 先读 gate 真值再审，已绿 gate 不重复报
+And review_done 前 reviewer 不可用 / 围栏坏 → verdict 文件按 unavailable 重写不吃 stale 结论（旧 CONCERNS 烧 fixer / 旧 APPROVE 未审即收口是数据假）
 And parser 容错 / severity 升降级 / 字段兼容以 test-fixtures/review-verdict.test.mjs 为准；reviewer 对抗清单与 unsure 纪律见 .claude/agents/socai-reviewer.md
 ```
 
@@ -233,20 +206,9 @@ And parser 容错 / severity 升降级 / 字段兼容以 test-fixtures/review-ve
 
 ```GWT
 Given reviewer 已按 B1 协议落盘 verdict
-When run 跑 `node socai-batch.mjs review-done --slug S --feature <id>`
+When 编排会话跑 `node socai-batch.mjs review-done --slug S --feature <id>`
 Then stdout 单行 JSON 的 `next` 即决策：blocker>0 → fixer；concern 按 disposition 落 carry 或只进事件；reviewer 不可用按 review_retry → 第 2 次 carry 记 ⚠️ 后继续
-And carry 行格式与事件字段以 test-fixtures/socai-batch.test.mjs 为准
-```
-
-## finish 守卫（I4：done 即真 done，mechanical-loop B4b）
-
-```GWT
-Given 要收尾
-When `node socai-batch.mjs finish --slug S --status done|blocked|aborted`
-Then done 即真 done：四前置（全 passes / 每 feature gate 终绿且 head 匹配 / carry 无开口 / 最后一条 fixer 之后有 gate pass）任一不满足 → exit 1 列出哪条，不收口不记 run_finish
-And 无 feature_list.json → done 前置必拒（NO_FEATURE_LIST；Markdown 退路已删）；blocked|aborted 无前置但 --reason 必填，仍须能 finish 清 current/ 指针
-And passes:true 的 entry.commit 必核：`git cherry HEAD <commit>` 非 0 或出 `+` 行 → NOT_MERGED 拒（无从验证 ≠ 验证通过）
-And 四前置逐条判定与拒绝码以 test-fixtures/socai-batch.test.mjs 为准
+And review 结论与 fixer 决策都落 decisions.log（event=review / event=fixer；verify 的 delta_base 读 review 行 head 锚）；carry 行格式与账本行字段以 test-fixtures/socai-batch.test.mjs 为准
 ```
 
 ## feature_list 契约（I7，mechanical-loop B1）

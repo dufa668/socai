@@ -3,6 +3,9 @@
 > 行为契约的人读镜像；机械口径以 test-fixtures/*.test.mjs 为准，冲突改文档不改代码。
 > 机械校验：`node --test test-fixtures/file-whitelist-exempt.test.mjs`（白名单豁免）。
 > 后批只追加新节，不得重写已钉 GWT。
+> run 循环的门场景（波末全量门 / cherry-pick merge 三查+树校验）已随 run 循环退役
+> （ADR 0003；门单点化由 specs/socai/native-orchestration.spec.md「## 门单点化」承接）——本 spec
+> 只钉目标仓内 gate（pre-commit / ratchet / CI 的机械校验面）。
 
 ## 文件白名单自动豁免（check-file-whitelist.sh）
 
