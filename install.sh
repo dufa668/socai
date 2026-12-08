@@ -71,7 +71,7 @@ write_file() {
 
 place_bin() {
   # place_bin NAME SRC DEST — bin 安装：软链优先；copy 退路按入口分型（C1）：
-  #   socai-call 相对 import socai-backends.mjs 与 _runtime/review-verdict.mjs → copy 时两件随行，否则 bin 断链；
+  #   socai-call 相对 import socai-routing.mjs 与 _runtime/review-verdict.mjs → copy 时两件随行，否则 bin 断链；
   #   socai-batch 静态 import 仓内 .claude/ 相对路径（feature-list / review-verdict），copy 后必断 →
   #   报错 exit 1（不许产出跑不起来的 bin；提示手动 ln 或改用 socai-call）。
   name=$1
@@ -91,10 +91,11 @@ place_bin() {
     fi
     cp "$src" "$dest"
     chmod +x "$dest"
-    cp "$REPO/socai-backends.mjs" "$bin_dir/socai-backends.mjs"
+    cp "$REPO/socai-routing.mjs" "$bin_dir/socai-routing.mjs"
+    rm -f "$bin_dir/socai-backends.mjs" # wave4 ①：bin 随行件 backends→routing，清旧装机残拷（socai-call 已不 import 它）
     mkdir -p "$bin_dir/.claude/skills/socai/_runtime"
     cp "$REPO/.claude/skills/socai/_runtime/review-verdict.mjs" "$bin_dir/.claude/skills/socai/_runtime/review-verdict.mjs"
-    printf "  %s (copy) <- %s（socai-backends.mjs + review-verdict.mjs 随行）\n" "$dest" "$src"
+    printf "  %s (copy) <- %s（socai-routing.mjs + review-verdict.mjs 随行）\n" "$dest" "$src"
     return 0
   fi
   printf "  skip (exists, not symlink): %s\n" "$dest"

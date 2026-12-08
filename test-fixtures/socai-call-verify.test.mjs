@@ -4,7 +4,7 @@
 // 「未知命令」exit 2。本测试锁 dispatch 识别 + 表格输出 + 连通汇总退出码。
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -51,4 +51,41 @@ test('verify: 全 backend 探活成功 → exit 0；探针 fail → exit 1（连
   const bad = runCall(t, ['verify'], { env: { MA_FAKE_EXIT: '1', MA_FAKE_FAIL_AGENT: 'all' } });
   assert.equal(bad.status, 1, '任一 probe fail → exit 1');
   assert.match(bad.stdout, /fail/, 'fail 行仍在表里（不静默）');
+});
+
+test('wave4① 抽取契约：tmp 只放 socai-call.mjs + socai-routing.mjs + review-verdict.mjs（无 socai-backends.mjs）→ verify 仍跑通', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'socai-call-decoupled-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(path.join(dir, 'socai-call.mjs'), readFileSync(CALL, 'utf8'));
+  writeFileSync(path.join(dir, 'socai-routing.mjs'), readFileSync(path.join(root, 'socai-routing.mjs'), 'utf8'));
+  const rtDir = path.join(dir, '.claude', 'skills', 'socai', '_runtime');
+  mkdirSync(rtDir, { recursive: true });
+  writeFileSync(
+    path.join(rtDir, 'review-verdict.mjs'),
+    readFileSync(path.join(root, '.claude', 'skills', 'socai', '_runtime', 'review-verdict.mjs'), 'utf8'),
+  );
+  const r = spawnSync(process.execPath, [path.join(dir, 'socai-call.mjs'), 'verify'], {
+    cwd: dir,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      MA_AGENT_BIN_CLAUDE: FAKE_AGENT,
+      MA_AGENT_BIN_KIMI: FAKE_AGENT,
+      MA_AGENT_BIN_CODEX: FAKE_AGENT,
+      MA_AGENT_BIN_CURSOR: FAKE_AGENT,
+      SOCAI_RUN_SLUG: '',
+    },
+    timeout: 120_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  assert.ok(!/ERR_MODULE_NOT_FOUND/.test(r.stderr), `无 socai-backends.mjs 的环境 socai-call 不得断链: ${r.stderr}`);
+  assert.equal(r.status, 0, `verify 应 exit 0（stdout: ${r.stdout} stderr: ${r.stderr}）`);
+  assert.match(r.stdout, /^backend\s+status\s+reason/m, 'routing 自足供给 renderVerifyTable');
+});
+
+test('node --check socai-call.mjs / socai-routing.mjs（接线语法完整）', () => {
+  for (const f of ['socai-call.mjs', 'socai-routing.mjs']) {
+    const r = spawnSync(process.execPath, ['--check', path.join(root, f)], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${f} --check 红: ${r.stderr}`);
+  }
 });

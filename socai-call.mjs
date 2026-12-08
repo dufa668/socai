@@ -2,7 +2,9 @@
 /**
  * socai-call — v3 多模型薄壳入口（v2 /ma skill 也用 plan-review）。
  *
- * 复用 socai-backends.mjs 的 runAgent / resolveRouting（I9：spawn 收敛单点，不重造）。
+ * 复用 socai-routing.mjs 的 runAgent / resolveRouting（I9：spawn 收敛单点，不重造）。
+ * wave4 ①：import 源自 socai-backends.mjs 换成 socai-routing.mjs（B3 断链修复）——backends 退役
+ * 不带走本文件；符号名与行为零变化。
  * 三条命令，对应 v3 里需要 shell-out 到外部模型的三个角色：
  *  - plan-review：强模型按两层 5 维审计划（第一关方向生死早停）（v2/v3 通用）。
  *  - diff-review：强模型对抗式审一批 git diff（v3 高风险批次 review）。
@@ -38,7 +40,7 @@ import {
   NATIVE_SESSION_FAMILY, backendFamily, extractRiskField,
   EXTERNAL_EXECUTOR_BACKENDS,
   verifyAll, renderVerifyTable,
-} from './socai-backends.mjs';
+} from './socai-routing.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
 
 /** B1 verdict 协议（I6）：re-export 供编排者/测试统一从 socai-call 取解析契约。 */
@@ -145,7 +147,7 @@ function logPlanReviewEvent({ slug, report, rt, r, cwd, env, err }) {
 
 /**
  * usage 事件机械写入（exec-observability：exec / diff-review 每次调用完成后落 token/cost）。
- * runAgent 已解析 usage/costUsd（socai-backends），此前在 exec/review 路径被丢弃 → 报表看不到花费。
+ * runAgent 已解析 usage/costUsd（socai-routing），此前在 exec/review 路径被丢弃 → 报表看不到花费。
  * 与 logPlanReviewEvent 同协议：有 slug 且 $SOCAI_LOG_ROOT/current/<slug> 有活跃 run 才写；否则静默跳过。
  * usage 为空（kimi 等不暴露）也落事件，标 usage_missing=true；写失败只 stderr warn，不改退出码。
  */
@@ -177,7 +179,7 @@ function logUsageEvent({ slug, cmd, context, rt, r, cwd, env, err }) {
   }
 }
 
-/** 读 JSON 文件，失败返回 null（socai.mjs 的 loadJsonSafe 在 socai-backends 未 export，本地实现）。 */
+/** 读 JSON 文件，失败返回 null（socai.mjs 的 loadJsonSafe 在 socai-routing 未 export，本地实现）。 */
 function loadJsonSafe(p) {
   try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
 }
@@ -193,7 +195,7 @@ function findRepoRoot() {
 
 /**
  * 加载某角色的 routing 三元组 { backend, model, fallback }。
- * 复用 socai-backends 的 resolveRouting（四层配置：默认 profile < 全局 < 项目(I10 剔主观) < env）。
+ * 复用 socai-routing 的 resolveRouting（四层配置：默认 profile < 全局 < 项目(I10 剔主观) < env）。
  * executor 可传 risk（'high'|'low'|null）：high 且配了 roles.executor_high_risk 才升级写手。
  */
 export function loadRouting(role, { env = process.env, cwd, risk = null } = {}) {
