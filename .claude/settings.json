@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/dufa/www/socai/.claude/hooks/pre-tool-use.no-ask.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
