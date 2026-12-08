@@ -97,6 +97,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { validateFeatureList } from './.claude/skills/socai/_runtime/feature-list.mjs';
 import { parseReviewVerdict } from './.claude/skills/socai/_runtime/review-verdict.mjs';
+import { appendRecord, readLog, unknownSituationId } from './.claude/skills/socai/_runtime/decisions-log.mjs';
 import { runAgent, backendFamily } from './socai-backends.mjs';
 import { setupWorktree, teardownWorktree, listWorktrees, worktreeBranch } from './socai-worktree.mjs';
 import { adaptiveReviewTimeoutSec, buildDiffReviewPrompt, capDiff, loadRouting } from './socai-call.mjs';
@@ -886,31 +887,28 @@ function readRunId(env, slug) {
 }
 
 /**
- * attempts 真源 = jsonl：当前 run 已有 fixer 事件数（读不到 → 0）。
+ * attempts 真源 = decisions.log（B3 迁移，原 runs/*.jsonl 经 run-log.sh——删循环后指针失效恒 0）：
+ * 当前 slug 已有 fixer 决策行数（账本读不到 → 0）。
  * 传 feature 时只数该 feature 的（cap 语义 = skill「每批 N」per-batch 封顶，2026-12-02 修正：
  * run 级总量对多批计划不可行——一个复杂批就能烧光全局预算，后续批一律 STOP 假阳性）。
+ * 双通道（复盘 P2-10，b6-3 假耗尽形态）：gate 类行（situation gate-red-*，verify 红触发）与
+ * review 类行（situation review-blocker）独立计数——混计让「gate 折腾 4 轮 + review 2 轮」提前假耗尽。
  */
-export function countFixerEvents(env, slug, feature = null, klass = null) {
-  const runId = readRunId(env, slug);
-  if (!runId) return 0;
+export function countFixerEvents(env, slug, feature = null, klass = null, cwd = process.cwd()) {
+  void env; // 决策账本在 <cwd>/.socai/<slug>/decisions.log，不再经 $SOCAI_LOG_ROOT / current 指针
+  let rows;
   try {
-    const lines = readFileSync(path.join(logRoot(env), 'runs', `${runId}.jsonl`), 'utf8').split('\n');
-    return lines.filter((l) => {
-      if (!l.trim()) return false;
-      try {
-        const e = JSON.parse(l);
-        if (e.type !== 'fixer') return false;
-        if (feature && e.feature !== feature) return false;
-        // 双通道（复盘 P2-10，b6-3 假耗尽形态）：gate 修复（reason=gate:*）与 review 修复
-        //（reason=blocker:*）独立计数——混计让「gate 折腾 4 轮 + review 2 轮」提前假耗尽。
-        if (klass === 'gate') return String(e.reason || '').startsWith('gate:');
-        if (klass === 'review') return String(e.reason || '').startsWith('blocker:');
-        return true;
-      } catch { return false; }
-    }).length;
+    rows = withLedgerCwd(cwd, () => readLog(slug)).rows;
   } catch {
     return 0;
   }
+  return rows.filter(({ rec }) => {
+    if (rec.event !== 'fixer') return false;
+    if (feature && rec.feature !== feature) return false;
+    if (klass === 'gate') return String(rec.situation || '').startsWith('gate-red-');
+    if (klass === 'review') return String(rec.situation || '').startsWith('review-blocker');
+    return true;
+  }).length;
 }
 
 /**
@@ -947,6 +945,51 @@ function logEvent(type, payload, { slug, batch, cwd, env, err }) {
   if (r.status !== 0) {
     err.write(`⚠️ run-log ${type} 事件失败: ${(r.stderr || '').trim() || `exit ${r.status}`}\n`);
   }
+}
+
+// ---------- decisions.log 决策账本（B3 迁移：verify/review-done 的 gate/fixer 决策落账） ----------
+
+/** 临时切 cwd 执行 fn（decisions-log.mjs 账本路径是 cwd 相对；verify/review-done 的 --cwd 主仓语义靠它对齐），finally 还原。 */
+function withLedgerCwd(cwd, fn) {
+  const prev = process.cwd();
+  process.chdir(cwd);
+  try {
+    return fn();
+  } finally {
+    process.chdir(prev);
+  }
+}
+
+/** 追加一条决策行（锁 + 原子替换复用 decisions-log.mjs）；cwd 不可进 / 写失败都降级 stderr 警告不拦。 */
+function appendDecision({ cwd, slug, feature, event, situation, chose, because, err }) {
+  let e;
+  try {
+    e = withLedgerCwd(cwd, () => appendRecord(slug, { situation, chose, because, alternates: [], feature, event }));
+  } catch (ce) {
+    e = ce.message;
+  }
+  if (e) err.write(`⚠️ decisions.log append 失败: ${e}\n`);
+}
+
+/**
+ * classify 机械分类（decisions.mjs CLI，SSOT = 决策表；不让 socai-batch 自读正则）。
+ * 返回 situation id；runtime 缺 / 非 0 → null（调用方自决兜底 id 或跳过落账）。
+ */
+function classifySituation(cwd, env, { kind, textFile, hasBlocker }, err) {
+  const cli = resolveRuntime('decisions.mjs', cwd, env);
+  if (!cli) {
+    err.write(`⚠️ decisions.mjs 不可用（$SOCAI_HOME/runtime 与仓内副本都缺），classify ${kind} 降级\n`);
+    return null;
+  }
+  const args = ['classify', '--kind', kind];
+  if (textFile !== undefined) args.push('--text-file', textFile);
+  if (hasBlocker) args.push('--has-blocker');
+  const r = spawnSync(process.execPath, [cli, ...args], { cwd, encoding: 'utf8', timeout: 30_000, env });
+  if (r.status !== 0) {
+    err.write(`⚠️ classify ${kind} 失败: ${(r.stderr || '').trim() || `exit ${r.status}`}\n`);
+    return null;
+  }
+  return (r.stdout || '').trim() || null;
 }
 
 // ---------- review-done / finish：jsonl 与 carry 读取 ----------
@@ -1158,7 +1201,7 @@ export function runReviewDone(opts, { env, out, err }) {
   const events = readEvents(env, opts.slug) || [];
   const priorReviews = events.filter((e) => e.type === 'review' && e.feature === opts.feature);
   const delta = priorReviews.length; // 0 = 全量首审；≥1 = delta 重审
-  const attemptsNow = countFixerEvents(env, opts.slug, opts.feature); // attempts 真源 = jsonl（per-feature cap，见函数注）
+  const attemptsNow = countFixerEvents(env, opts.slug, opts.feature, null, cwd); // attempts 真源 = decisions.log（per-feature cap，见函数注）
   const reviewer = opts.reviewer || null;
   // 本轮 review 的 head 锚（verify 的 delta 复审据此算「上轮审到哪」——机械闭环，见 runVerify）
   const reviewedHead = (() => {
@@ -1205,8 +1248,8 @@ export function runReviewDone(opts, { env, out, err }) {
   const carryAdds = [];
   if (blockers.length > 0) {
     attempts = attemptsNow + 1;
-    // 双通道封顶（复盘 P2-10）：review 类修复只数 blocker:* 前缀，与 gate 类各自 cap 3
-    const reviewAttempts = countFixerEvents(env, opts.slug, opts.feature, 'review') + 1;
+    // 双通道封顶（复盘 P2-10）：review 类修复只数 review-blocker situation 行，与 gate 类各自 cap 3
+    const reviewAttempts = countFixerEvents(env, opts.slug, opts.feature, 'review', cwd) + 1;
     if (reviewAttempts > FIXER_CAP) {
       next = 'STOP';
       reason = 'fixer_exhausted:review';
@@ -1239,7 +1282,10 @@ export function runReviewDone(opts, { env, out, err }) {
     ...(reviewedHead ? { head: reviewedHead } : {}),
   }, evCtx);
   if (next === 'fixer') {
-    logEvent('fixer', { schema: 2, origin: 'batch', feature: opts.feature, reason, attempts }, evCtx);
+    // B3 迁移：review 类 fixer 决策行落 decisions.log（封顶计数源，不再写 runs/*.jsonl）；
+    // situation 用 classify(kind=review_blocker, blocker) 语义（SSOT=决策表）。
+    const situation = classifySituation(cwd, env, { kind: 'review_blocker', hasBlocker: true }, err) || 'review-blocker';
+    appendDecision({ cwd, slug: opts.slug, feature: opts.feature, event: 'fixer', situation, chose: 'fixer-round', because: reason, err });
   }
   mirrorProgress(
     slugDir,
@@ -1645,9 +1691,9 @@ export async function runVerify(opts, { env, out, err }) {
   let reason;
   let attempts;
   if (fail) {
-    attempts = countFixerEvents(env, opts.slug, opts.feature) + 1; // 真源 = jsonl（per-feature，总量进 stdout）
+    attempts = countFixerEvents(env, opts.slug, opts.feature, null, cwd) + 1; // 真源 = decisions.log fixer 决策行（per-feature，总量进 stdout）
     // 双通道封顶（复盘 P2-10）：gate 类修复独立 cap——此前 verify 路径无 STOP，b6-3 烧 6 轮的形态
-    const gateAttempts = countFixerEvents(env, opts.slug, opts.feature, 'gate') + 1;
+    const gateAttempts = countFixerEvents(env, opts.slug, opts.feature, 'gate', cwd) + 1;
     if (gateAttempts > FIXER_CAP) {
       next = 'STOP';
       reason = 'fixer_exhausted:gate';
@@ -1673,26 +1719,29 @@ export async function runVerify(opts, { env, out, err }) {
     }
   }
 
-  const failCount = gates.filter((g) => g.exit !== 0).length;
-  const gatePayload = {
-    schema: 2,
-    origin: 'batch',
-    feature: opts.feature,
-    head,
-    exit: fail ? 1 : 0,
-    fail: failCount,
-    gates,
-    risk,
-    tamper,
-    next,
-    ...(reason ? { reason } : {}),
-    ...(attempts !== undefined ? { attempts } : {}),
-  };
-  logEvent('gate', gatePayload, { slug: opts.slug, batch: opts.batch, cwd, env, err });
-  if (next === 'fixer') {
-    logEvent('fixer', {
-      schema: 2, origin: 'batch', feature: opts.feature, reason, attempts,
-    }, { slug: opts.slug, batch: opts.batch, cwd, env, err });
+  // --- 决策落账（B3 迁移）：verify 红才落 decisions.log（绿 verify 无分叉不落行；gate/fixer 事件不再写 runs/*.jsonl）。
+  // situation 用 decisions.mjs classify 语义（SSOT=决策表）：gate 红 → kind=gate_red + 尾部文本命中超时类
+  //（超时/timed out/ETIMEDOUT/hung…）→ gate-red-timeout-shape，否则 gate-red-real-regression；
+  // 封顶停点 → kind=fixer_exhausted → fixer-exhausted。fixer 行紧随（封顶计数源，situation 同 gate 行）。
+  if (fail) {
+    let situation;
+    if (next === 'STOP') {
+      situation = classifySituation(cwd, env, { kind: 'fixer_exhausted' }, err) || 'fixer-exhausted';
+    } else {
+      const tailFile = path.join(slugDir, '.verify', `${opts.feature}.gate-tail.txt`);
+      try {
+        mkdirSync(path.dirname(tailFile), { recursive: true });
+        writeFileSync(tailFile, gates.flatMap((g) => g.tail || []).join('\n'));
+        situation = classifySituation(cwd, env, { kind: 'gate_red', textFile: tailFile }, err) || 'gate-red-real-regression';
+      } catch (e) {
+        err.write(`⚠️ gate tail 落盘失败，classify 降级 real-regression: ${e.message}\n`);
+        situation = 'gate-red-real-regression';
+      }
+    }
+    appendDecision({ cwd, slug: opts.slug, feature: opts.feature, event: 'gate', situation, chose: next === 'STOP' ? 'stop' : 'fixer', because: reason, err });
+    if (next === 'fixer') {
+      appendDecision({ cwd, slug: opts.slug, feature: opts.feature, event: 'fixer', situation, chose: 'fixer-round', because: reason, err });
+    }
   }
 
   // --- 输出：stderr 摘要 ≤15 行 + stdout 单行 JSON ---
@@ -1754,7 +1803,8 @@ export function donePreconditions({ features, events, carry, acceptUnreviewed })
     for (const e of features) {
       const gates = events.filter((ev) => ev.type === 'gate' && ev.feature === e.id);
       if (gates.length === 0) {
-        v.push(`NO_GATE_EVENT:${e.id}（passes:true 但 jsonl 无该 feature 的 gate 事件）`);
+        // B3 迁移：verify 的 gate 事件不再写 jsonl（决策账本只记红分叉，终绿真值归 flip + 前置①）——
+        // jsonl 无 gate 证据不再拒（NO_GATE_EVENT 退役）；jsonl 仍留有 gate 事件（legacy run）时按下严核。
         continue;
       }
       const last = gates[gates.length - 1];
@@ -2308,8 +2358,8 @@ export function runResume(opts, { env, out, err }) {
   if (lastGate) {
     lines.push(`last gate: feature=${lastGate.feature ?? '?'} next=${lastGate.next ?? '?'}${lastGate.reason ? ` reason=${lastGate.reason}` : ''}`);
   }
-  const gateFix = countFixerEvents(env, opts.slug, null, 'gate');
-  const reviewFix = countFixerEvents(env, opts.slug, null, 'review');
+  const gateFix = countFixerEvents(env, opts.slug, null, 'gate', cwd);
+  const reviewFix = countFixerEvents(env, opts.slug, null, 'review', cwd);
   if (gateFix || reviewFix) lines.push(`fixer: gate 类 ${gateFix} 轮 / review 类 ${reviewFix} 轮（各自 cap ${FIXER_CAP}）`);
   const reviews = events.filter((e) => e.type === 'review' && e.verdict);
   if (reviews.length) lines.push(`review: ${reviews.length} 条 verdict，最后 ${reviews[reviews.length - 1].verdict}`);
@@ -2845,9 +2895,9 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
       const v = JSON.parse(vout.join(''));
       if (v.next === 'STOP') return stop(v.reason || 'verify_stop');
       if (v.next === 'fixer') {
-        // f5 klass 双通道（P2-10）：attempt 真源 = jsonl fixer 事件，封顶 FIXER_CAP
+        // f5 klass 双通道（P2-10）：attempt 真源 = decisions.log fixer 决策行，封顶 FIXER_CAP
         const klass = String(v.reason || '').startsWith('gate:') ? 'gate' : 'blocker';
-        const attempt = countFixerEvents(env, opts.slug, entry.id, klass) + 1;
+        const attempt = countFixerEvents(env, opts.slug, entry.id, klass, cwd) + 1;
         if (attempt > FIXER_CAP) return stop(`fixer_exhausted:${klass}`);
         promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
         writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, v, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
@@ -2886,7 +2936,7 @@ export async function runRun(opts, { env, out, err, hooks = {} }) {
           // 已先落本轮事件，其 reviewAttempts = 事件数恰为本轮轮号；封顶判在 review-done，run 不重复计数）
           // → 回 f3：spawn fixer → f4 verify →（gate 红走 f5 双通道 / 过了再进本段 delta 复审）。
           reviewFixPending = true; // B2：fixer 后无论 verify 口径如何（diff 缩回阈值内→next:next 也算）必须 delta 复审
-          const attempt = countFixerEvents(env, opts.slug, entry.id, 'review');
+          const attempt = countFixerEvents(env, opts.slug, entry.id, 'review', cwd);
           promptPath = path.join(slugDir, `fixer-${entry.id}.prompt.md`);
           writeFileSync(promptPath, buildFixerPrompt(opts.slug, entry, { reason: rd.reason, gates: [], review: rv.verdict }, { attempt, cap: FIXER_CAP, cwd: wt, ledgerDir: slugDir }));
           continue;
@@ -3951,7 +4001,99 @@ function valueSummaryLines(summary) {
 }
 
 /** report 主流程：选 run → 逐条算 → 人读表 stderr + REPORT.md 覆盖写 +（--json）stdout 单行。 */
+/**
+ * 原生编排 report（B3 断链修复）：输入 = .socai/<slug>/decisions.log + feature_list.json
+ *（status/commit/finished_at）+ hook-denies.log 行数。指标：attempts（fixer 行数）/ infra_fails
+ *（event=infra 行数）/ hook_denies / decisions_total / unknown_ratio / passed·stopped·aborted 计数 /
+ * finished_at 跨度；token/duration 依赖 spawn usage（run 循环独占），原生编排下由 Claude Code
+ * transcript 度量，report 不再提供——输出 note 标注。
+ * decisions.log 不存在 → 返回 null（调用方回落 legacy jsonl 路径）；否则 exit 0。
+ */
+function runNativeReport(opts, { out, err }) {
+  const cwd = path.resolve(opts.cwd || process.cwd());
+  const slugDir = path.join(cwd, '.socai', opts.slug);
+  if (!existsSync(path.join(slugDir, 'decisions.log'))) return null;
+  let rows = [];
+  let bad = [];
+  try {
+    ({ rows, bad } = withLedgerCwd(cwd, () => readLog(opts.slug)));
+  } catch (e) {
+    err.write(`⚠️ report: decisions.log 读失败（按空账本计）: ${e.message}\n`);
+  }
+  const unknownId = unknownSituationId(); // 决策表 unknown 兜底 id（表路径模块相对，不随 cwd）
+  const byEvent = (event) => rows.filter(({ rec }) => rec.event === event).length;
+  const unknown = rows.filter(({ rec }) => rec.situation === unknownId).length;
+  const decisionsTotal = rows.length;
+  const hookDenies = (() => {
+    try {
+      return readFileSync(path.join(slugDir, 'hook-denies.log'), 'utf8').split('\n').filter((l) => l.trim()).length;
+    } catch {
+      return 0; // hook 未装 / 未拦过 → 0（降级不 fail）
+    }
+  })();
+  let features = [];
+  try {
+    const fl = JSON.parse(readFileSync(path.join(slugDir, 'feature_list.json'), 'utf8'));
+    if (Array.isArray(fl)) features = fl;
+  } catch { /* feature_list 缺/坏 → 状态计数全 0（只报账本面，不 fail） */ }
+  const statusCount = (name) => features.filter((e) => e && e.status === name).length;
+  const finished = features
+    .map((e) => (e && typeof e.finished_at === 'string' ? Date.parse(e.finished_at) : NaN))
+    .filter((t) => Number.isFinite(t));
+  const metrics = {
+    decisions_total: decisionsTotal,
+    bad_lines: bad.length,
+    attempts: byEvent('fixer'),
+    infra_fails: byEvent('infra'),
+    hook_denies: hookDenies,
+    unknown,
+    unknown_ratio: decisionsTotal === 0 ? 0 : Math.round((unknown / decisionsTotal) * 100) / 100,
+    passed: statusCount('passed'),
+    stopped: statusCount('stopped'),
+    aborted: statusCount('aborted'),
+    features_total: features.length,
+    finished_span_min: finished.length >= 2
+      ? Math.round(((Math.max(...finished) - Math.min(...finished)) / 60_000) * 10) / 10
+      : null,
+  };
+  const note = 'token/duration 由 Claude Code transcript 度量，report 不再提供（原生编排无 spawn usage 事件）';
+  const span = metrics.finished_span_min === null ? 'n/a' : `${metrics.finished_span_min}min`;
+  err.write(`socai report（native）— slug=${opts.slug}：决策账本 ${decisionsTotal} 行（bad ${metrics.bad_lines}）\n`);
+  err.write(`  attempts(fixer)=${metrics.attempts} · infra_fails=${metrics.infra_fails} · hook_denies=${metrics.hook_denies}`
+    + ` · unknown=${metrics.unknown}/${decisionsTotal}（${metrics.unknown_ratio}）\n`);
+  err.write(`  features total=${metrics.features_total} passed=${metrics.passed} stopped=${metrics.stopped}`
+    + ` aborted=${metrics.aborted} · finished 跨度 ${span}\n`);
+  err.write(`  ⚠️ ${note}\n`);
+  try {
+    writeFileSync(path.join(slugDir, 'REPORT.md'), [
+      `# report（native）— ${opts.slug}`,
+      '',
+      `- decisions_total: ${metrics.decisions_total}（bad_lines ${metrics.bad_lines}）`,
+      `- attempts(fixer): ${metrics.attempts}`,
+      `- infra_fails: ${metrics.infra_fails}`,
+      `- hook_denies: ${metrics.hook_denies}`,
+      `- unknown: ${metrics.unknown}/${decisionsTotal}（ratio ${metrics.unknown_ratio}）`,
+      `- features: total=${metrics.features_total} passed=${metrics.passed} stopped=${metrics.stopped} aborted=${metrics.aborted}`,
+      `- finished_at 跨度: ${span}`,
+      '',
+      `> ${note}`,
+      '',
+    ].join('\n'));
+    err.write(`report: REPORT.md → ${path.join('.socai', opts.slug, 'REPORT.md')}\n`);
+  } catch (e) {
+    err.write(`⚠️ report: REPORT.md 写失败: ${e.message}\n`);
+  }
+  if (opts.json === true) writeJson(out, { mode: 'native', slug: opts.slug, metrics, note });
+  return 0;
+}
+
 export function runReport(opts, { env, out, err }) {
+  // B3 迁移：--slug 且 <cwd>/.socai/<slug>/decisions.log 在 → 原生编排指标（决策账本 + feature_list +
+  // hook-denies.log）；账本缺 → 回落下方 legacy runs/*.jsonl 路径（--run/--all/--last 语义不变）。
+  if (opts.slug !== undefined) {
+    const native = runNativeReport(opts, { out, err });
+    if (native !== null) return native;
+  }
   const root = logRoot(env);
   const runsDir = path.join(root, 'runs');
   const files = existsSync(runsDir)

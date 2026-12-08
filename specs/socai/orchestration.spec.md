@@ -28,7 +28,7 @@ And 收尾只按已选 target 收口（squash 到 target，或 keep-branch 留�
 Given 闸门模式 auto（非 attended）
 When run 波循环自跑
 Then 跳过每批 y/n；gate+fixer 自跑；spawn fixer 的唯一触发 = verdict.blocker 非空 ∨ 任一 gate exit≠0（I5，含内置 gate tree_clean/wip_head；concern/nit 永不触发 fixer——disposition fix-now|accept|defer 只 fix-now 进 carry `- [ ]`，defer 进 `- [~]`，accept 只进事件）
-And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，双通道封顶——gate:*/blocker:* 各 cap 3，任一类满 → STOP fixer_exhausted:<类>）→ delta 重审；concern 按 disposition 落 carry 或只进事件
+And review CONCERNS 不再自动修一轮再审（blocker 才修）：blocker → fixer（reason=blocker:<ids>，双通道封顶——gate:*/blocker:* 各 cap 3，attempt 真源 = decisions.log，任一类满 → STOP fixer_exhausted:<类>）→ delta 重审；concern 按 disposition 落 carry 或只进事件
 And reviewer 不可用不计 infra_fails 也不 STOP（I12）：review-done 第 1 次 → review_retry 全量重试；第 2 次 → carry 记 ⚠️ review_unavailable 后继续，finish 拒 done（--accept-unreviewed 接受）
 And 停点以 run-loop 节停点清单为准
 And 不停：仅因 is-high-risk 命中或 risk: high
@@ -85,6 +85,7 @@ And 事件 schema（字段集 / origin / topics / schema:1 映射）以 test-fix
 Given runs/ 下已有 jsonl
 When `socai-batch report [--run <id> | --all | --last N] [--json]`
 Then report 从 jsonl 实算 9 指标 + 价值字段与跨 run summary；公式与除零口径以 socai-batch.test.mjs / exec-report.test.mjs 为准；jsonl 100% 只读，人读表到 stderr、`--json` 到 stdout
+And `--slug` 且 decisions.log 在 → 输入改决策账本+feature_list+hook-denies（token/duration 归 transcript）
 ```
 
 ## 证伪前后取舍（/socai-spike vs /socai）

@@ -84,6 +84,14 @@ function readEvents(logRoot, runId) {
     .map((l) => JSON.parse(l));
 }
 
+/** decisions.log 决策账本行（B3：verify/review-done 的 gate/fixer 决策落 <cwd>/.socai/<slug>/decisions.log）。 */
+function readDecisions(cwd, slug) {
+  return readFileSync(path.join(cwd, '.socai', slug, 'decisions.log'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
 /** 红→绿仓：check.js 断言 answer===42；base 版 0（红）、HEAD 版 42（绿）——喂真 check-test-gate 的 FAIL_TO_PASS。
  *  extraIgnore：追加进 base 版 .gitignore（fixture 里 untracked 的 vendored gate/runtime 副本不算脏树）。 */
 function mkRedGreenRepo({ extraIgnore = '' } = {}) {
@@ -520,14 +528,8 @@ test('verify: 全绿低风险（真 gate + FAIL_TO_PASS）→ next:next + 事件
     assert.ok(!j.gates.find((g) => g.name === 'hack_count'), 'hack_count 已砍（0/72 零拦截纯摩擦，2026-12-03）');
     assert.ok(j.gates.find((g) => g.name === 'spec_sync' && g.result === 'n/a'));
 
-    const gate = readEvents(logRoot, runId).filter((e) => e.type === 'gate').pop();
-    assert.equal(gate.schema, 2);
-    assert.equal(gate.origin, 'batch');
-    assert.equal(gate.feature, 'fix-answer', 'feature 走 --json payload');
-    assert.equal(gate.head, git(dir, ['rev-parse', 'HEAD']).stdout.trim(), '事件带 head sha');
-    assert.equal(gate.exit, 0);
-    assert.equal(gate.batch, '2');
-    assert.equal(gate.next, 'next');
+    // B3 迁移：绿 verify 无分叉 → decisions.log 不落行（gate 事件不再写 runs/*.jsonl）
+    assert.equal(existsSync(path.join(dir, '.socai', 'run1', 'decisions.log')), false, '绿 verify 不落 decisions.log');
 
     // B2 真值闭环：next:"next" 既不落 gate-summary 文件也不带 gate_summary_path
     assert.ok(!('gate_summary_path' in j), 'next:next 不带 gate_summary_path');
@@ -642,7 +644,7 @@ test('verify: 目标仓 specs/ 存在 → spec-sync 真跑（真 gate + LT_DIFF_
   }
 });
 
-test('verify: test_gate fail → next:fixer + fixer 事件 reason:gate:test_gate attempts（真源 jsonl）', () => {
+test('verify: test_gate fail → next:fixer + decisions.log gate/fixer 行（reason:gate:test_gate，attempts 真源 = fixer 决策行）', () => {
   const { dir, base } = mkRedGreenRepo();
   writeFeatureList(dir, 'run2', { orig: [ENTRY] });
   const logRoot = mkTmp('socai-batch-log-');
@@ -660,27 +662,52 @@ test('verify: test_gate fail → next:fixer + fixer 事件 reason:gate:test_gate
     assert.equal(j1.next, 'fixer');
     assert.equal(j1.reason, 'gate:test_gate');
     assert.equal(j1.attempts, 1);
-    const ev1 = readEvents(logRoot, runId);
-    const fixer1 = ev1.filter((e) => e.type === 'fixer').pop();
-    assert.equal(fixer1.reason, 'gate:test_gate');
-    assert.equal(fixer1.attempts, 1);
-    assert.equal(fixer1.feature, 'fix-answer');
-    assert.equal(fixer1.origin, 'batch');
-    assert.equal(fixer1.schema, 2);
-    const gate1 = ev1.filter((e) => e.type === 'gate').pop();
-    assert.equal(gate1.next, 'fixer');
-    assert.equal(gate1.exit, 1);
+    const rows1 = readDecisions(dir, 'run2');
+    const gateRow1 = rows1.filter((r) => r.event === 'gate').pop();
+    assert.equal(gateRow1.situation, 'gate-red-real-regression', '红 gate classify（尾部无超时词）→ gate-red-real-regression');
+    assert.equal(gateRow1.chose, 'fixer');
+    assert.equal(gateRow1.because, 'gate:test_gate');
+    assert.equal(gateRow1.feature, 'fix-answer');
+    const fixerRows1 = rows1.filter((r) => r.event === 'fixer');
+    assert.equal(fixerRows1.length, 1);
+    assert.equal(fixerRows1[0].situation, 'gate-red-real-regression', 'fixer 行沿用 gate 行的 classify situation');
+    assert.equal(fixerRows1[0].because, 'gate:test_gate');
+    assert.equal(fixerRows1[0].feature, 'fix-answer');
+    assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'gate' || e.type === 'fixer'), false, 'verify 的 gate/fixer 事件不再写 runs/*.jsonl（B3）');
 
-    // 第二轮 fail：attempts 真源 = jsonl 已有 fixer 事件数
+    // 第二轮 fail：attempts 真源 = decisions.log 已有 fixer 决策行数
     const r2 = runBatch(
       ['verify', '--slug', 'run2', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
       { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
     );
     const j2 = JSON.parse(r2.stdout);
     assert.equal(j2.next, 'fixer');
-    assert.equal(j2.attempts, 2, 'attempts 从 jsonl 数，不是重置');
-    const fixer2 = readEvents(logRoot, runId).filter((e) => e.type === 'fixer').pop();
-    assert.equal(fixer2.attempts, 2);
+    assert.equal(j2.attempts, 2, 'attempts 从 decisions.log 数，不是重置');
+    assert.equal(readDecisions(dir, 'run2').filter((r) => r.event === 'fixer').length, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logRoot, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('verify: 红 gate 尾部含超时词（ETIMEDOUT）→ decisions.log gate 行 situation=gate-red-timeout-shape（classify 语义）', () => {
+  const { dir, base } = mkRedGreenRepo();
+  writeFeatureList(dir, 'run2t', { orig: [ENTRY] });
+  const logRoot = mkTmp('socai-batch-log-');
+  const home = mkFakeHome({
+    'check-test-gate.sh': '#!/usr/bin/env bash\necho "test gate: ETIMEDOUT after 30s hung" >&2\nexit 1\n',
+  });
+  try {
+    const r = runBatch(
+      ['verify', '--slug', 'run2t', '--base', base, '--feature', 'fix-answer', '--gate-timeout', '30'],
+      { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot, SOCAI_HOME: home } },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).next, 'fixer');
+    const gateRow = readDecisions(dir, 'run2t').filter((r2) => r2.event === 'gate').pop();
+    assert.equal(gateRow.situation, 'gate-red-timeout-shape', '尾部文本命中 ETIMEDOUT → classify 落 gate-red-timeout-shape');
+    assert.equal(gateRow.because, 'gate:test_gate');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
@@ -769,8 +796,9 @@ test('verify: wip_head（非治理 commit 的 wip(batch):）→ 非阻塞 warn�
     assert.equal(wip.result, 'warn');
     assert.match(wip.tail.join(' '), /real work/);
     assert.doesNotMatch(wip.tail.join(' '), /gov notes/, 'plans/ 治理 commit 不卡 wip_head');
-    const ev = readEvents(logRoot, runId);
-    assert.ok(!ev.some((e) => e.type === 'fixer' && e.reason === 'gate:wip_head'), 'wip 不再烧 fixer 轮');
+    const drows = readDecisions(dir, 'run4');
+    assert.ok(!drows.some((r) => r.event === 'fixer' && r.because === 'gate:wip_head'), 'wip 不再烧 fixer 轮');
+    assert.ok(drows.some((r) => r.event === 'fixer'), 'verify 红仍落 decisions.log（红因 PASSES_NOT_FLIPPED，非 wip）');
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(logRoot, { recursive: true, force: true });
@@ -1229,9 +1257,9 @@ test('verify/review-done --repo: git 在 worktree 跑，.socai/<slug>/ 仍从主
       'synthesizeSpec 落主仓 .socai/<slug>/.verify/',
     );
     assert.ok(!existsSync(path.join(wtDir, '.socai')), 'worktree 不落 .socai');
-    const gate = readEvents(logRoot, runId).filter((e) => e.type === 'gate').pop();
-    assert.equal(gate.feature, 'repo-flag', 'gate 事件照记（run-log 走主仓）');
-    assert.equal(gate.head, wtSha, 'gate 事件 head = worktree sha');
+    // B3 迁移：绿 verify 不落 decisions.log（gate 事件不再写 jsonl）；worktree/主仓分工已由上方 stdout 断言覆盖
+    assert.equal(existsSync(path.join(mainDir, '.socai', 'rp1', 'decisions.log')), false, '绿 verify 不落 decisions.log（账本面主仓）');
+    assert.equal(existsSync(path.join(wtDir, '.socai')), false, 'worktree 仍不落任何账本');
 
     // review-done --repo：reviewedHead 同取 worktree HEAD（verify 的 delta 复审据此算增量）
     const approve = JSON.stringify({ verdict: 'APPROVE', blocker: [], concern: [], nit: [], topics: ['repo'] });
@@ -1281,7 +1309,7 @@ function carryPathOf(dir, slug) {
   return path.join(dir, '.socai', slug, 'carry.md');
 }
 
-test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts 真源 jsonl 含 gate 触发的）；第 4 次 → STOP fixer_exhausted', () => {
+test('review-done: blocker>0 → decisions.log fixer 行（situation=review-blocker，attempts 真源 = fixer 决策行）；第 4 次 → STOP fixer_exhausted', () => {
   const dir = mkTmp('socai-batch-rd-');
   const logRoot = mkTmp('socai-batch-log-');
   writeFeatureList(dir, 'rd1', { orig: [ENTRY] });
@@ -1307,15 +1335,16 @@ test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts �
     assert.equal(review1.delta, 0, 'delta=0 = 全量首审');
     assert.ok(Array.isArray(review1.blocker) && review1.blocker[0].id === 'b1');
     assert.ok(Array.isArray(review1.topics) && review1.topics.length <= 5);
-    const fixer1 = ev1.filter((e) => e.type === 'fixer').pop();
-    assert.equal(fixer1.reason, 'blocker:b1', 'I5：fixer 事件 reason 必须 gate:<name>|blocker:<id>');
-    assert.equal(fixer1.attempts, 1);
-    assert.equal(fixer1.feature, 'fix-answer');
-    assert.equal(fixer1.origin, 'batch');
+    const fixerRows = readDecisions(dir, 'rd1').filter((r) => r.event === 'fixer');
+    assert.equal(fixerRows.length, 1, 'review-done 的 fixer 决策行落 decisions.log（B3，不再写 jsonl）');
+    assert.equal(fixerRows[0].situation, 'review-blocker', 'classify(kind=review_blocker, blocker) → review-blocker');
+    assert.equal(fixerRows[0].because, 'blocker:b1', 'I5：fixer 决策行 because 必须 gate:<name>|blocker:<id>');
+    assert.equal(fixerRows[0].feature, 'fix-answer');
+    assert.equal(readEvents(logRoot, runId).some((e) => e.type === 'fixer'), false, 'fixer 事件不再写 runs/*.jsonl');
 
-    // 第 2/3 次 attempts 从 jsonl 数；第 4 次 → STOP，不再记 fixer 事件
+    // 第 2/3 次 attempts 从 decisions.log 数；第 4 次 → STOP，不再追加 fixer 行
     const r2 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
-    assert.equal(JSON.parse(r2.stdout).attempts, 2, 'attempts 真源 = jsonl（含 gate 触发的 fixer）');
+    assert.equal(JSON.parse(r2.stdout).attempts, 2, 'attempts 真源 = decisions.log fixer 决策行');
     const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
     assert.equal(JSON.parse(r3.stdout).attempts, 3);
     const r4 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
@@ -1323,7 +1352,7 @@ test('review-done: blocker>0 → fixer 事件 reason:blocker:<ids>（attempts �
     const j4 = JSON.parse(r4.stdout);
     assert.equal(j4.next, 'STOP');
     assert.equal(j4.reason, 'fixer_exhausted:review', '双通道：review 类耗尽带通道后缀');
-    assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, '封顶 3，第 4 次不记 fixer 事件');
+    assert.equal(readDecisions(dir, 'rd1').filter((r) => r.event === 'fixer').length, 3, '封顶 3，第 4 次不追加 fixer 行');
     const progress = readFileSync(path.join(dir, '.socai', 'rd1', 'progress.md'), 'utf8');
     assert.match(progress, /review fix-answer verdict=CONCERNS blocker=1 concern=0 nit=0 next=fixer/, 'progress.md 镜像一行');
   } finally {
@@ -1365,7 +1394,8 @@ test('review-done: concern disposition — accept 不进 carry / defer → [~] /
     assert.ok(j.warnings.includes('no-disposition:c4'), `warnings=${JSON.stringify(j.warnings)}`);
     assert.ok(j.warnings.includes('invalid-disposition:c5'));
     const evs = readEvents(logRoot, runId);
-    assert.equal(evs.filter((e) => e.type === 'fixer').length, 0, '无 fixer 事件');
+    assert.equal(evs.filter((e) => e.type === 'fixer').length, 0, '无 fixer 事件（jsonl）');
+    assert.equal(existsSync(path.join(dir, '.socai', 'rd2', 'decisions.log')), false, 'concern 不触发 fixer → 无 decisions.log 行');
     const review = evs.filter((e) => e.type === 'review').pop();
     assert.equal(review.concern.length, 5, 'concern 全量进事件');
     assert.equal(review.concern[0].disposition, 'accept');
@@ -1488,6 +1518,7 @@ test('review-done: 垃圾 verdict 第 1 次 → review_retry（全量，无 delt
     assert.ok(evs.some((e) => e.type === 'review' && e.verdict === 'unavailable' && e.next === 'next'), 'unavailable 事件');
     assert.equal(evs.some((e) => e.type === 'infra'), false, 'reviewer 不可用不计 infra_fails（I12）');
     assert.equal(evs.some((e) => e.type === 'fixer'), false, 'reviewer 不可用不触发 fixer');
+    assert.equal(existsSync(path.join(dir, '.socai', 'rd5', 'decisions.log')), false, 'reviewer 不可用不落 fixer 决策行');
 
     const r3 = runBatch(args, { cwd: dir, env: { SOCAI_LOG_ROOT: logRoot } });
     assert.equal(JSON.parse(r3.stdout).carry_count, 1, '⚠️ 行去重不重复追加');
@@ -1589,7 +1620,7 @@ test('finish: 全 passes + gate 全 pass（head==entry.commit）+ carry 空 → 
   }
 });
 
-test('finish: NO_GATE_EVENT（passes:true 无 gate 事件）/ HEAD_MISMATCH（head≠entry.commit）/ GATE_RED → exit 1 列出哪条', () => {
+test('finish: B3 后 passes:true 无 jsonl gate 证据 → 放行（终绿真值归 flip+前置①）；jsonl 有 gate 事件时 HEAD_MISMATCH / GATE_RED 仍拒', () => {
   const a = mkDoneRun('fn2', { entries: [doneEntry('f1', 'aaaa1111')], gates: [] });
   const b = mkDoneRun('fn3', {
     entries: [doneEntry('f1', 'aaaa1111')],
@@ -1601,8 +1632,7 @@ test('finish: NO_GATE_EVENT（passes:true 无 gate 事件）/ HEAD_MISMATCH（he
   });
   try {
     const ra = runBatch(['finish', '--slug', 'fn2', '--status', 'done'], { cwd: a.dir, env: { SOCAI_LOG_ROOT: a.logRoot } });
-    assert.equal(ra.status, 1, 'passes:true 无 gate 事件须拒');
-    assert.match(ra.stderr, /NO_GATE_EVENT:f1/);
+    assert.equal(ra.status, 0, 'B3 迁移：verify gate 事件不再写 jsonl → 无证据不拒（NO_GATE_EVENT 退役）');
     const rb = runBatch(['finish', '--slug', 'fn3', '--status', 'done'], { cwd: b.dir, env: { SOCAI_LOG_ROOT: b.logRoot } });
     assert.equal(rb.status, 1, 'head 不匹配须拒');
     assert.match(rb.stderr, /HEAD_MISMATCH:f1/);
@@ -2575,7 +2605,7 @@ test('report 口径修正: schema:1 顶层 diff_lines/files 为 legacy fallback 
 
 // ---------- 双通道 fixer 封顶（复盘 P2-10：gate 修 / blocker 修独立 cap 3） ----------
 
-test('verify: gate 类第 4 次 → STOP fixer_exhausted:gate（此前 verify 路径无 STOP，b6-3 烧 6 轮形态）', () => {
+test('verify: gate 类第 4 次 → STOP fixer_exhausted:gate（封顶计数 = decisions.log fixer 决策行）', () => {
   const { dir, base } = mkRedGreenRepo();
   writeFeatureList(dir, 'run-gcap', { orig: [ENTRY] });
   const logRoot = mkTmp('socai-batch-log-');
@@ -2594,7 +2624,12 @@ test('verify: gate 类第 4 次 → STOP fixer_exhausted:gate（此前 verify �
     const j4 = JSON.parse(r4.stdout);
     assert.equal(j4.next, 'STOP');
     assert.equal(j4.reason, 'fixer_exhausted:gate');
-    assert.equal(readEvents(logRoot, runId).filter((e) => e.type === 'fixer').length, 3, 'gate 类封顶 3');
+    const drows = readDecisions(dir, 'run-gcap');
+    assert.equal(drows.filter((r) => r.event === 'fixer').length, 3, 'gate 类封顶 3（decisions.log fixer 决策行）');
+    const stopRow = drows.filter((r) => r.event === 'gate').pop();
+    assert.equal(stopRow.situation, 'fixer-exhausted', 'STOP 行 classify(kind=fixer_exhausted) → fixer-exhausted');
+    assert.equal(stopRow.chose, 'stop');
+    assert.equal(stopRow.because, 'fixer_exhausted:gate');
   } finally {
     cleanup(dir, logRoot, home);
   }
@@ -4006,7 +4041,7 @@ async function runLoop(fx, hooks, extra = {}) {
   return { code, out: out.join(''), err: errT.join('') };
 }
 
-test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺序=entry 序；wt 清空；残留清；事件含 spawn/gate/merge/run_finish；report 2/2', async (t) => {
+test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺序=entry 序；wt 清空；残留清；jsonl 事件含 spawn/merge/run_finish；report legacy 路径 exit 0（feature 指标降级）', async (t) => {
   const fx = mkRunFixture(t, { list: LOOP_LIST });
   // 上次 run 的残留：分支已删的 worktree（update-ref -d 绕过 checked-out 守卫）→ 本次启动应清
   const staleDir = path.join(fx.repo, '.socai', 's', 'wt', 'stale');
@@ -4047,9 +4082,12 @@ test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺�
   const runId = readdirSync(path.join(fx.logRoot, 'runs')).find((f) => f.endsWith('.jsonl')).replace(/\.jsonl$/, '');
   const events = readEvents(fx.logRoot, runId);
   const types = events.map((e) => e.type);
-  for (const ty of ['spawn', 'gate', 'merge', 'run_finish']) {
+  for (const ty of ['spawn', 'merge', 'run_finish']) {
     assert.equal(types.includes(ty), true, `jsonl 含 ${ty}`);
   }
+  // B3 迁移：verify 的 gate 事件不再写 jsonl；全绿 loop 无分叉 → decisions.log 也不落行
+  assert.equal(types.includes('gate'), false, 'verify gate 事件不再进 jsonl');
+  assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'decisions.log')), false, '全绿 loop 不落 decisions.log');
   const merges = events.filter((e) => e.type === 'merge');
   assert.equal(merges.length, 2);
   assert.equal(merges[0].feature, 'loop-a', 'merge 按 entry 序');
@@ -4059,8 +4097,11 @@ test('run loop: --parallel 1 串行闭环——2 entry 全过；cherry-pick 顺�
   const rep = runBatch(['report', '--slug', 's', '--json'], { cwd: fx.repo, env: runRunEnv(fx) });
   assert.equal(rep.status, 0, rep.stderr);
   const rj = JSON.parse(rep.stdout);
-  assert.equal(rj.runs[0].features_passed, 2, 'report features_passed 2');
-  assert.equal(rj.runs[0].features_total, 2, 'report features_total 2');
+  // B3 迁移：verify gate 事件不再写 jsonl（全绿 loop 也不落 decisions.log）→ legacy jsonl report
+  // 的 feature 指标对 native-era loop 降级 0（仍 exit 0 不崩；native 指标走 decisions.log 路径）
+  assert.equal(rj.count, 1);
+  assert.equal(rj.runs[0].features_passed, 0, 'gate 证据已迁 decisions.log → legacy features_passed 降级 0');
+  assert.equal(rj.runs[0].features_total, 0, 'legacy features_total 同降级');
 });
 
 test('run loop: spawn INFRA 两次 → STOP infra_fails exit 1，worktree 留证', async (t) => {
@@ -4648,17 +4689,16 @@ test('run loop review: risk:high + auth/ → reviewer CONCERNS(b1) → fixer(blo
   const events = readEvents(fx.logRoot, lastRunId(fx));
   assert.deepEqual(
     events.map((e) => (e.type === 'spawn' ? `spawn:${e.role}` : e.type)),
-    ['run_start', 'plan_snapshot', 'spawn:executor', 'gate', 'spawn:reviewer', 'review', 'fixer', 'spawn:executor', 'gate', 'spawn:reviewer', 'review', 'merge'],
-    'jsonl 事件序：executor→gate→reviewer→review→fixer→fixer spawn→gate→reviewer→review→merge',
+    ['run_start', 'plan_snapshot', 'spawn:executor', 'spawn:reviewer', 'review', 'spawn:executor', 'spawn:reviewer', 'review', 'merge'],
+    'jsonl 事件序：executor→reviewer→review→（fixer 决策行在 decisions.log）→executor→reviewer→review→merge',
   );
-  const [g1] = events.filter((e) => e.type === 'gate');
   const [r1, r2] = events.filter((e) => e.type === 'review');
-  assert.equal(g1.next, 'review', 'verify 判 review（is-high-risk 路径规则）');
   assert.equal(r1.verdict, 'CONCERNS');
-  assert.equal(r1.next, 'fixer');
-  const fixer = events.find((e) => e.type === 'fixer');
-  assert.equal(fixer.reason, 'blocker:b1', 'fixer 事件 reason 含 blocker:b1');
-  assert.equal(fixer.attempts, 1);
+  assert.equal(r1.next, 'fixer', 'verify 判 review（is-high-risk 路径规则）→ review-done 判 fixer');
+  const fixerRows = readDecisions(fx.repo, 's').filter((r) => r.event === 'fixer');
+  assert.deepEqual(fixerRows.map((r) => r.because), ['blocker:b1'], 'fixer 决策行 because 含 blocker:b1');
+  assert.equal(fixerRows[0].situation, 'review-blocker');
+  assert.equal(fixerRows[0].feature, 'rev-a');
   assert.equal(r2.verdict, 'APPROVE');
   assert.equal(r2.next, 'next');
   assert.equal(r2.delta, 1, '第 2 轮 = delta 复审（上轮已审 1 次）');
@@ -4687,9 +4727,9 @@ test('run loop review: reviewer 连续 blocker → review-done 第 4 次判 fixe
   assert.deepEqual(JSON.parse(out.split('\n').filter(Boolean).pop()), { next: 'STOP', reason: 'fixer_exhausted:review', feature: 'rev-a' });
   assert.equal(hooks.calls.filter((c) => !c.reviewer).length, 4, 'executor 1 + review fixer 3');
   assert.equal(hooks.calls.filter((c) => c.reviewer).length, 4, 'reviewer 4 次（第 4 次 verdict 触封顶）');
-  const fixers = readEvents(fx.logRoot, lastRunId(fx)).filter((e) => e.type === 'fixer');
-  assert.deepEqual(fixers.map((e) => e.reason), ['blocker:b1', 'blocker:b1', 'blocker:b1']);
-  assert.deepEqual(fixers.map((e) => e.attempts), [1, 2, 3]);
+  const fixers = readDecisions(fx.repo, 's').filter((r) => r.event === 'fixer');
+  assert.deepEqual(fixers.map((r) => r.because), ['blocker:b1', 'blocker:b1', 'blocker:b1'], 'review 类封顶 3（decisions.log fixer 决策行）');
+  assert.ok(fixers.every((r) => r.situation === 'review-blocker'), 'review 类 fixer 行 situation = review-blocker');
   assert.equal(existsSync(path.join(fx.repo, '.socai', 's', 'wt', 'rev-a')), true, 'STOP worktree 留证');
 });
 
@@ -4720,7 +4760,7 @@ test('run loop review: 低风险（risk 缺省 + diff 不触规则）不审—�
   const { code, err } = await runLoop(fx, hooks, { json: true });
   assert.equal(code, 0, `err: ${err}`);
   const events = readEvents(fx.logRoot, lastRunId(fx));
-  assert.equal(events.find((e) => e.type === 'gate').next, 'next', 'verify 判 next（不审）');
+  assert.match(err, /verify loop-a [^\n]*→ next:next/, 'verify 判 next（不审；gate 判定经 stderr 行，事件已迁 decisions.log）');
   assert.equal(events.some((e) => e.type === 'review'), false, '无 review 事件');
   assert.equal(events.some((e) => e.type === 'spawn' && e.role === 'reviewer'), false, '无 reviewer spawn');
   assert.equal(events.filter((e) => e.type === 'merge').length, 1, '低风险直接 merge');
@@ -4733,9 +4773,8 @@ test('run loop review: entry.risk:high 而 is-high-risk 低 → verify next:next
   const { code, out, err } = await runLoop(fx, hooks, { json: true });
   assert.equal(code, 0, `err: ${err}\nout: ${out}`);
   const events = readEvents(fx.logRoot, lastRunId(fx));
-  const g = events.find((e) => e.type === 'gate');
-  assert.equal(g.next, 'next', 'is-high-risk 判低 → verify next:next');
-  assert.equal(g.risk.high, false);
+  assert.match(err, /verify force-a [^\n]*→ next:next/, 'is-high-risk 判低 → verify next:next（gate 判定经 stderr 行）');
+  assert.match(err, /tamper:ok risk:low/, 'is-high-risk 判低 → risk:low');
   const reviews = events.filter((e) => e.type === 'review');
   assert.equal(reviews.length, 1, 'entry.risk:high → 仍 review');
   assert.equal(reviews[0].verdict, 'APPROVE');
@@ -4756,9 +4795,9 @@ test('run loop review B1 stale: round2 reviewer 挂 → verdict 文件被重写 
     'round1 真审 CONCERNS → round2/3 挂 → unavailable×2（B1 旧行为 round2 读盘上旧 CONCERNS → fixer×N）',
   );
   assert.deepEqual(
-    events.filter((e) => e.type === 'fixer').map((e) => e.attempts),
-    [1],
-    '只烧 round1 那一轮 fixer',
+    readDecisions(fx.repo, 's').filter((r) => r.event === 'fixer').map((r) => r.because),
+    ['blocker:b1'],
+    '只烧 round1 那一轮 fixer（decisions.log 决策行；round2/3 unavailable 不烧）',
   );
   assert.equal(
     readFileSync(path.join(fx.repo, '.socai', 's', '.review', 'rev-a.json'), 'utf8'),
@@ -4780,10 +4819,11 @@ test('run loop review B2 逃逸: 低 risk 大 diff 进审 → blocker fixer 缩 
   const { code, out, err } = await runLoop(fx, hooks, { json: true });
   assert.equal(code, 0, `err: ${err}\nout: ${out}`);
   const events = readEvents(fx.logRoot, lastRunId(fx));
-  const gates = events.filter((e) => e.type === 'gate');
-  assert.equal(gates[0].risk.high, true, '首审由 diff>300 行触发（feature_list 无 risk:high）');
-  assert.equal(gates[0].next, 'review');
-  assert.equal(gates[1].next, 'next', 'fixer 缩 diff 后 verify 判 next——复入复审靠 run 记「上轮判 blocker」，非 verify 口径');
+  const verifies = err.split('\n').filter((l) => l.startsWith('verify esc-a'));
+  assert.equal(verifies.length, 2, '两轮 verify（gate 判定经 stderr 行，事件已迁 decisions.log）');
+  assert.match(verifies[0], /→ next:review/);
+  assert.match(err.split('\n').find((l) => l.startsWith('tamper:ok')), /risk:high/, '首审由 diff>300 行触发（feature_list 无 risk:high）');
+  assert.match(verifies[1], /→ next:next/, 'fixer 缩 diff 后 verify 判 next——复入复审靠 run 记「上轮判 blocker」，非 verify 口径');
   const reviews = events.filter((e) => e.type === 'review');
   assert.equal(reviews.length, 2, 'fixer 后仍复审（B2 旧行为：verify next:next → break → 直接 merge，零复审）');
   assert.equal(reviews[0].next, 'fixer');
@@ -4794,7 +4834,8 @@ test('run loop review B2 逃逸: 低 risk 大 diff 进审 → blocker fixer 缩 
   assert.equal(revCalls.length, 2);
   assert.match(revCalls[1].prompt, /增量审查约束/, '复审带「只审增量」约束');
   assert.equal(revCalls[1].prompt.includes(reviews[0].head), true, '复审 diff 起点 = 上轮 review 事件 head（verify 不出 delta_base 时 run 侧同口径自取）');
-  assert.deepEqual(events.filter((e) => e.type === 'fixer').map((e) => e.attempts), [1]);
+  assert.deepEqual(readDecisions(fx.repo, 's').filter((r) => r.event === 'fixer').map((r) => r.because), ['blocker:b1'],
+    'fixer 决策行恰 1 条（decisions.log）');
   assert.equal(events.filter((e) => e.type === 'merge').length, 1, '复审 APPROVE → 才许 merge');
 });
 
@@ -4868,8 +4909,8 @@ test('run loop review checkpoint: reviewer APPROVE → 记 review 事件（featu
   const events = readEvents(fx.logRoot, lastRunId(fx));
   assert.deepEqual(
     events.map((e) => (e.type === 'spawn' ? `spawn:${e.role}` : e.type)).filter((t2, i, a) => t2 !== a[i - 1]),
-    ['run_start', 'plan_snapshot', 'spawn:executor', 'gate', 'merge', 'spawn:reviewer', 'review', 'run_finish'],
-    '事件序：merge 之后才波末 review（检查点在 cherry-pick 全部完成后）',
+    ['run_start', 'plan_snapshot', 'spawn:executor', 'merge', 'spawn:reviewer', 'review', 'run_finish'],
+    '事件序：merge 之后才波末 review（检查点在 cherry-pick 全部完成后；verify gate 判定已迁 decisions.log）',
   );
   const rev = events.find((e) => e.type === 'review');
   assert.equal(rev.feature, 'wave-1', 'review 事件 feature=wave-<n>');
