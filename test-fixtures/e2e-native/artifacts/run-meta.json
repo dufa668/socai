@@ -1,0 +1,20 @@
+{
+  "slug": "e2e-native",
+  "main_git_head": "3d41bbe3c2a5988bf34708e6bffb3c2c726c6927",
+  "prompt": "按 /socai 跑 .socai/e2e-native 计划",
+  "permission_flag": "--dangerously-skip-permissions",
+  "model_flag": "(未设——继承会话默认)",
+  "stall_timeout_min": 2,
+  "outer_timeout_s": 900,
+  "started_ts": 1796777780,
+  "finished_ts": 1796778411,
+  "duration_s": 631,
+  "claude_rc": 0,
+  "timed_out": false,
+  "session_id": "03e5acc2-ca05-4791-a9d0-36ef3017d5be",
+  "transcript_main_found": true,
+  "transcript_subagents_n": 4,
+  "transcript_nested_n": 0,
+  "transcript_project_dir": "/Users/dufa/.claude/projects/-private-tmp-e2e-native-RfOxBp-repo",
+  "clone": "/tmp/e2e-native.RfOxBp/repo"
+}

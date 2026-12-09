@@ -1,0 +1,23 @@
+clone git log（executor 落稿）:
+f7257d0 test(e2e-native): e2e-always-green——mock 恒绿 entry 收工落稿（done/ ISO 时间戳）
+489d2bd test(e2e-native): flaky-first-red——executor 自证 test-first 循环（首跑红→再跑绿）
+240966b chore(e2e-assembly): hook command 改写为 clone 内路径（drive.sh 装配，非运行时依赖）
+3d41bbe wip(batch): e2e-native fixtures+drive+assert（真跑前置稿；收口压一个最终 commit）
+dd55abc fix(native-auto): wave4 review B1+C1——删 socai-worktree.mjs 死代码；tamperDiff 豁免集对齐 progress 写集
+ca31ce4 feat(native-auto): skill-md-lint-and-retire-socai-run——contract ③ 重拆收口（不删 socai-run/：gate 脚本 SSOT 留守）
+7472485 feat(native-auto): run-loop-retire——contract ② 删 socai-batch run 波循环与 finish 守卫（ADR 0003）
+b5e31dc feat(native-auto): routing-extract-and-backends-retire——抽 socai-routing.mjs 给 socai-call（B3 断链修复）
+d7767bc feat(native-auto): docs-and-install-migrate——AGENTS.md/guide 迁原生循环口径（/socai 四步=计划→校验→原生编排循环（会话按决策表跑，标记文件开 hook）→report；socai-batch 行改机械件 verify/flip/plan-next/plan-revise/review-done/report/doctor；删 backends run-spawn 行；AGENTS 2018B≤2048、guide 8076B≤8192，加行删行零抬预算）+ 六停点残留清为 5 类新集合（W2-N3）+ 现状/边界加心跳=mtime 非定时器/unknown 占比 audit 报/parallel 恒 1；ADR 0003（WHY=复盘两定性结论 进度不可见+壳可替代、6 条否决、后果四件：hook 拦截范围/标记文件开关/parallel=1/run 循环退役功能清单引 review 对账）；install.sh 新增 install_hooks→node scripts/install-hooks.mjs（用户级幂等，node 缺席跳过不炸 set -eu）；门 docs-native.test.mjs 11 用例：停点 5 类以 decisions.default.json stop 集合为 oracle、install-hooks 真跑 tmp HOME 验注册+幂等、I-7 wave_cmd 范围扫（.claude/docs/specs/scripts；白名单外 3 文件钉 wave4 待删清单）、AGENTS/guide/ADR/install 四守卫+4 组变异自证
+9b28a0d feat(native-auto): parallel-by-disk——disk-bench.sh 磁盘基准（find 3000 文件 >8s→slow，失败亦 slow，30s 上限 watch-dog stdio 落 /dev/null 防管道拖尾）+ guide「跑」节 disk_profile 文档（parallel 恒 1，并行另立项不接调度）
+6f8f9da feat(native-auto): executor-progress-handshake——executor 收工三件套→四件套（第 4 件 progress write 回写 status/commit/finished_at，一行 112B）+ 并行纪律去 .socai/<slug>/wt/ 引用改「cwd = 任务分支（无 worktree）」（parallel=1，review C1）；17 锚全保（protocol-baseline B7 绿），3002B ≤3072 预算；门 = executor-progress.test.mjs 5 用例（write 命令形状以 progress.mjs 真跑 tmp 账本为 oracle + 三变异自证）
+c6acac3 feat(native-auto): native-orchestration-skill——SKILL.md 迁原生编排策略（Agent spawn + mtime 心跳 + classify 决断 + 每批回写 + 标记文件开关）
+afc58cb feat(native-auto): verify-report-rewire——verify/report/fixer 封顶改读 decisions.log（B3 断链修复）
+69764f3 feat(native-auto): native-orchestration-spec——编排契约 spec 落地（I-1~I-8 GWT / 停点 5 类 SSOT / classify 三条规则）
+cc058ca feat(native-auto): no-ask-hook——PreToolUse hook 机器保证 expand：拦 AskUserQuestion/ExitPlanMode，标记文件 .socai/*/auto 开关（env 开关假——hook 只见启动期 env），deny 理由指向 decisions classify options[0] 并落 hook-denies.log；install-hooks.mjs 幂等合并注册（用户级/--project，坏 JSON 不覆盖，原子写）；README 1864B 记开法/指纹/非 prompt 约定证据；14 用例门含 L2 claude -p 对照臂真跑探针（transcript reason 指纹判别，permission_denials 单凭 tool_name 不判别——实跑坐实）
+6052afe feat(native-auto): decisions-log-progress——decisions-log.mjs（append/count/audit）+ progress.mjs（write/check/render）expand
+b098a21 feat(native-auto): decisions-schema-validator——决策表 expand：decisions.mjs（validate+classify 机械分类）+ default.json 原样拷贝
+31e4c35 docs(run): repo-memory 编排复盘归档——三段 A/B 账本（socai-batch vs 直编 vs takeover）+ 裁撤建议；native-auto 计划证据源
+988da02 fix(batch): merge-guard 修 review 二项——MERGE_VERIFY_FAILED 同 B2 翻回保重试（pick 已成 patch-id 在 HEAD，留 passes:true 下轮 cherry 查不出 NOT_MERGED 假 done）；未合并 index 探测挪到 --abort 前（abort 清 index 后查恒空，locale 文案冲突误报 merge_failed）
+648ac76 feat(batch): merge-guard-hardening——merge 三查+pick 后树校验+非冲突失败翻回；finish cherry 非 0 = NOT_MERGED
+clone git status:
+auto 标记残留: no
